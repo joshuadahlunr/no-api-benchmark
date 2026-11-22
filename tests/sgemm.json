@@ -1,0 +1,7 @@
+{
+  "test": "sgemm",
+  "description": "C = A * B for n x n float matrices, 16x16 shared-memory tiles",
+  "warmup": 5,
+  "frames": 50,
+  "matrix": {"n": [256, 512, 1024]}
+}

@@ -4,6 +4,7 @@
     scripts/run_all.py                         # every backend in build/bin, every test in tests/
     scripts/run_all.py --backends vulkan --tests drawcalls --repeats 5
     scripts/run_all.py --quick                 # few frames, to check that everything runs
+    scripts/run_all.py --build build build-ablations   # add the no-api ablation rows (NAB_NOAPI_ABLATIONS=ON)
 
 Each (backend, parameter set) is run in its own process, --repeats times. Repeats go round-robin
 over the whole matrix rather than back to back, so slow drift (thermals, background load) spreads
@@ -33,7 +34,7 @@ STATUS_EXIT = {0: "ok", 2: "verify_failed", 3: "unsupported"}
 
 def git(*args: str, cwd: Path = ROOT) -> str:
     try:
-        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.rstrip()
     except (OSError, subprocess.CalledProcessError):
         return ""
 
@@ -196,7 +197,9 @@ def slug(text: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--build", default=str(ROOT / "build"), help="CMake build directory (default: build)")
+    ap.add_argument("--build", nargs="+", default=[str(ROOT / "build")],
+                    help="CMake build directories whose bin/nab-* are run (default: build); "
+                         "a backend built in more than one is an error")
     ap.add_argument("--backends", nargs="*", help="backend names (default: every bin/nab-*)")
     ap.add_argument("--tests", nargs="*", help="test names (default: every tests/*.json)")
     ap.add_argument("--repeats", type=int, default=3, help="process launches per configuration (default 3)")
@@ -206,14 +209,25 @@ def main() -> int:
     ap.add_argument("--cpus", help="pin every benchmark process to these CPUs, e.g. '2' or '2,3' (Linux). "
                                    "Needed on hybrid CPUs, where the scheduler otherwise moves the thread between "
                                    "performance and efficiency cores mid-run")
+    ap.add_argument("--timeout", type=float, default=600,
+                    help="seconds one process may run before it is killed and recorded as status 'timeout'; "
+                         "later repeats of that configuration are skipped (default 600)")
     ap.add_argument("--allow-noisy", action="store_true",
                     help="run even when the machine isn't set up for stable timings (turbo, unlocked clocks, busy processes); "
                          "the warnings are recorded in the results")
     args = ap.parse_args()
 
-    bin_dir = Path(args.build) / "bin"
-    exes = sorted(p for p in bin_dir.glob("nab-*") if p.is_file() and os.access(p, os.X_OK))
-    backends = {p.name.removeprefix("nab-"): p for p in exes}
+    bin_dirs = [Path(b) / "bin" for b in args.build]
+    backends = {}
+    for bin_dir in bin_dirs:
+        for p in sorted(bin_dir.glob("nab-*")):
+            if not (p.is_file() and os.access(p, os.X_OK)):
+                continue
+            name = p.name.removeprefix("nab-")
+            if name in backends:
+                sys.exit(f"backend {name} is built in both {backends[name].parent} and {bin_dir}")
+            backends[name] = p
+    bin_dir = ", ".join(str(b) for b in bin_dirs)
     if args.backends:
         missing = [b for b in args.backends if b not in backends]
         if missing:
@@ -237,6 +251,7 @@ def main() -> int:
         "started": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "quick": args.quick,
         "repeats": repeats,
+        "timeout_s": args.timeout,
         "repo": repo_state(),
         "host": {"platform": platform.platform(), "python": platform.python_version()},
         "gpu_clocks_before": gpu_clock_state(),
@@ -259,6 +274,7 @@ def main() -> int:
         print("warning: the repository has uncommitted changes; results will be marked dirty", file=sys.stderr)
 
     runs, failures, done = [], 0, 0
+    timed_out: set[tuple] = set()  # configurations not run again after timing out once
     with tempfile.TemporaryDirectory(prefix="nab-") as tmp:
         out_json = Path(tmp) / "run.json"
         for repeat in range(repeats):
@@ -274,9 +290,24 @@ def main() -> int:
                     cmd += ["--device", args.device]
                 done += 1
                 label = f"[{done}/{total}] {backend} {name} " + " ".join(f"{k}={v}" for k, v in params.items())
+                key = (backend, name, tuple(params.items()))
+                if key in timed_out:
+                    print(f"{label}: skipped, timed out in an earlier repeat")
+                    continue
                 out_json.unlink(missing_ok=True)
-                proc = subprocess.run(cmd, capture_output=True, text=True,
-                                      preexec_fn=(lambda: os.sched_setaffinity(0, pin)) if pin else None)
+                try:
+                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout,
+                                          preexec_fn=(lambda: os.sched_setaffinity(0, pin)) if pin else None)
+                except subprocess.TimeoutExpired:
+                    # Recorded rather than dropped, so a configuration too slow to finish shows up in the results
+                    timed_out.add(key)
+                    runs.append({"backend": backend, "test": name, "params": {k: str(v) for k, v in params.items()},
+                                 "status": "timeout", "repeat": repeat, "exit_code": None,
+                                 "detail": f"did not finish {cmd[cmd.index('--warmup') + 1]} warmup + "
+                                           f"{cmd[cmd.index('--frames') + 1]} frames within {args.timeout:g} s"})
+                    print(f"{label}: timeout: {runs[-1]['detail']}")
+                    failures += 1
+                    continue
                 if out_json.exists():
                     result = json.loads(out_json.read_text())
                 else:

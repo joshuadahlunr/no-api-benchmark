@@ -1,4 +1,6 @@
 #pragma once
+
+#include <string>
 // no-api on its WebGPU backend: what the shared no-api tests (backends/noapi/) need from it.
 //
 // The device comes from the same creation code as the raw Dawn baseline (backends/common/
@@ -29,6 +31,7 @@ public:
 	wgpudev::Device device;
 	GpuQueue* queue = nullptr;
 	DeviceInfo info;
+	std::string suffix;  // "-<ablation>" in an ablation build (see apply_ablations), else empty
 };
 
 // Two GPU timestamps around one frame's work; one per frame in flight
@@ -37,7 +40,16 @@ public:
 	explicit FrameTimer(Context& ctx) : timestamps_(ctx.device) {}
 
 	void begin(GpuCommandBuffer* cmd) { timestamps_.begin(cmd->encoder); }  // before the render pass
-	void end(GpuCommandBuffer* cmd) { timestamps_.end(cmd->encoder); }      // after it, before gpuSubmit
+	// After it, before gpuSubmit. no-api keeps a compute pass open until submission and a timestamp
+	// can't be written inside one, so an open one is ended here, as gpuSubmit would have
+	void end(GpuCommandBuffer* cmd) {
+		if(cmd->compute_pass) {
+			wgpuComputePassEncoderEnd(cmd->compute_pass);
+			wgpuComputePassEncoderRelease(cmd->compute_pass);
+			cmd->compute_pass = nullptr;
+		}
+		timestamps_.end(cmd->encoder);
+	}
 	void submitted() { timestamps_.submitted(); }                           // after gpuSubmit, untimed
 	double read_ns() { return timestamps_.read_ns(); }
 

@@ -1,6 +1,6 @@
-#include "noapi_backend.h"
+#include "common.h"
 
-#include <nab/tests/drawcalls.h>
+#include <nab/tests/all.h>
 
 #include <VkBootstrap.h>
 
@@ -38,6 +38,7 @@ Context::Context(const BackendOptions& options) {
 	};
 	device = vkdev::create_device(options, req);
 
+	suffix = apply_ablations();
 	queue = gpuCreateQueue(device.instance, device.physical_device, device.device, device.queue, device.queue_family);
 	if(!queue) throw std::runtime_error("gpuCreateQueue failed");
 	// Unsupported or emulated paths would mean the test isn't measuring what it says it is
@@ -49,6 +50,7 @@ Context::Context(const BackendOptions& options) {
 	info = device.info;
 	info.extra["framework"] = "no-api";
 	info.extra["noapi_backend"] = "vulkan";
+	record_ablations(queue, info);
 	auto caps = gpuGetCapabilitiesEXT(queue);
 	info.extra["noapi_mesh_shaders"] = caps.mesh_shaders ? "true" : "false";
 	info.extra["noapi_descriptor_heap_in_any_memory"] = caps.descriptor_heap_in_any_memory ? "true" : "false";
@@ -107,12 +109,18 @@ class NoapiVulkanBackend final : public Backend {
 public:
 	explicit NoapiVulkanBackend(const BackendOptions& options) : ctx_(options) {}
 
-	std::string name() const override { return "noapi-vulkan"; }
+	std::string name() const override { return "noapi-vulkan" + ctx_.suffix; }
 	DeviceInfo device_info() const override { return ctx_.info; }
-	std::vector<std::string> tests() const override { return {drawcalls::kName}; }
+	std::vector<std::string> tests() const override { return all_tests(); }
 
 	std::unique_ptr<Test> create_test(const std::string& test, const Params& params) override {
 		if(test == drawcalls::kName) return noapi::create_drawcalls(ctx_, params);
+		if(compute::is_compute(test)) return noapi::create_compute(ctx_, test, params);
+		if(test == binding_changes::kName) return noapi::create_binding_changes(ctx_, params);
+		if(test == create_destroy::kName) return noapi::create_create_destroy(ctx_, params);
+		if(test == transfer::kName) return noapi::create_transfer(ctx_, params);
+		if(test == postprocess::kName) return noapi::create_postprocess(ctx_, params);
+		if(test == pipeline_create::kName) return noapi::create_pipeline_create(ctx_, params);
 		throw Unsupported("noapi-vulkan backend does not implement '" + test + "'");
 	}
 

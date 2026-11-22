@@ -3,7 +3,11 @@ add_library(nab-harness STATIC
 	src/main.cpp
 	src/host_info.cpp
 	src/verify.cpp
+	tests/common.cpp
+	tests/compute_plan.cpp
 	tests/drawcalls.cpp
+	tests/kernels.cpp
+	tests/microbenchmarks.cpp
 )
 target_include_directories(nab-harness
 	PUBLIC include

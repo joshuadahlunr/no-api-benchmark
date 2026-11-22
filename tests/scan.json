@@ -1,0 +1,7 @@
+{
+  "test": "scan",
+  "description": "Exclusive prefix sum of n uint32: block scans, a scan of the block sums, add back",
+  "warmup": 10,
+  "frames": 200,
+  "matrix": {"n": [262144, 1048576]}
+}

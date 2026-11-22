@@ -137,6 +137,12 @@ void write_stats(nab::JsonWriter& j, std::string_view name, const nab::Stats& s)
 		.end_object();
 }
 
+// Time to first frame, split into its parts: device and framework setup, the test's own setup
+// (buffers, pipelines), and recording + submitting the first frame
+struct Startup {
+	double backend_ns = 0, test_ns = 0, first_frame_ns = 0, to_first_frame_ns = 0;
+};
+
 struct Outcome {
 	std::string status = "error";  // ok | verify_failed | unsupported | error
 	std::string detail;
@@ -154,11 +160,15 @@ int exit_code(const std::string& status) {
 }  // namespace
 
 int main(int argc, char** argv) {
+	using clock = std::chrono::steady_clock;
+	const auto process_start = clock::now();
 	auto opts = parse_args(argc, argv);
 
 	std::unique_ptr<nab::Backend> backend;
+	Startup startup;
 	try {
 		backend = nab::create_backend(opts.backend);
+		startup.backend_ns = std::chrono::duration<double, std::nano>(clock::now() - process_start).count();
 	} catch(const std::exception& e) {
 		std::fprintf(stderr, "failed to create backend: %s\n", e.what());
 		return 1;
@@ -171,14 +181,15 @@ int main(int argc, char** argv) {
 
 	Outcome r;
 	try {
+		const auto test_start = clock::now();
 		auto test = backend->create_test(opts.test, opts.params);
+		startup.test_ns = std::chrono::duration<double, std::nano>(clock::now() - test_start).count();
 		if(auto unused = opts.params.unused(); !unused.empty()) {
 			std::string names;
 			for(auto& u: unused) names += (names.empty() ? "" : ", ") + u;
 			throw std::invalid_argument("unknown parameter(s) for " + opts.test + ": " + names);
 		}
 
-		using clock = std::chrono::steady_clock;
 		const uint64_t total = opts.warmup + opts.frames;
 		r.cpu.reserve(opts.frames);
 		r.frame.reserve(opts.frames);
@@ -191,6 +202,10 @@ int main(int argc, char** argv) {
 			auto t0 = clock::now();
 			auto f = test->frame(i);
 			auto t1 = clock::now();
+			if(i == 0) {
+				startup.first_frame_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+				startup.to_first_frame_ns = std::chrono::duration<double, std::nano>(t1 - process_start).count();
+			}
 			if(i >= opts.warmup) {
 				r.cpu.push_back(f.cpu_ns);
 				r.frame.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
@@ -260,6 +275,10 @@ int main(int argc, char** argv) {
 		write_stats(j, "gpu_ns", nab::compute_stats(r.gpu));
 		write_stats(j, "frame_ns", nab::compute_stats(r.frame));
 		j.end_object();
+		j.key("startup").begin_object()
+			.field("backend_ns", startup.backend_ns).field("test_ns", startup.test_ns)
+			.field("first_frame_ns", startup.first_frame_ns).field("to_first_frame_ns", startup.to_first_frame_ns)
+			.end_object();
 		if(opts.samples) {
 			j.key("samples").begin_object();
 			j.array("cpu_ns", r.cpu).array("gpu_ns", r.gpu).array("frame_ns", r.frame);

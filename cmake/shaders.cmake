@@ -8,12 +8,18 @@ set(NAB_SHADER_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../shaders/common")
 get_filename_component(NAB_SHADER_COMMON_DIR "${NAB_SHADER_COMMON_DIR}" ABSOLUTE)
 set(NAB_EMBED_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/embed.cmake")
 
-# nab_slang_spirv(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier>)
+# nab_slang_spirv(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier> [NO_INVERT_Y])
 #
 # Compiles one entry point to SPIR-V and embeds it in <SYMBOL>.h as
 #   alignas(4) static const unsigned char <SYMBOL>[];
+# NO_INVERT_Y is for frameworks that flip Y themselves with a negative viewport (LightweightVK), where
+# inverting it in the shader as well would turn every image upside down.
 function(nab_slang_spirv target)
-	cmake_parse_arguments(A "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	cmake_parse_arguments(A "NO_INVERT_Y" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	set(invert_y -fvk-invert-y)
+	if(A_NO_INVERT_Y)
+		set(invert_y "")
+	endif()
 	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
 	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 	set(spv "${out_dir}/${A_SYMBOL}.spv")
@@ -23,7 +29,7 @@ function(nab_slang_spirv target)
 		OUTPUT "${spv}" "${hdr}"
 		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
 		COMMAND "${NAB_SLANGC}" "${src}"
-			-target spirv -profile spirv_1_5 -fvk-invert-y
+			-target spirv -profile spirv_1_5 ${invert_y}
 			-entry "${A_ENTRY}" -stage "${A_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
 			-o "${spv}"

@@ -1,4 +1,6 @@
 #pragma once
+
+#include <string>
 // no-api on its Vulkan backend: what the shared no-api tests (backends/noapi/) need from it.
 //
 // The device comes from the same selection and creation code as the raw Vulkan baseline
@@ -30,6 +32,7 @@ public:
 	vkdev::Device device;
 	GpuQueue* queue = nullptr;
 	DeviceInfo info;
+	std::string suffix;  // "-<ablation>" in an ablation build (see apply_ablations), else empty
 };
 
 // Two GPU timestamps around one frame's work; one per frame in flight

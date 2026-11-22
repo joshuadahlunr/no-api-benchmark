@@ -1,0 +1,7 @@
+{
+  "test": "sort",
+  "description": "LSD radix sort of n uint32 keys, 4 bits per pass: histogram, scan, scatter (40 dispatches)",
+  "warmup": 10,
+  "frames": 100,
+  "matrix": {"n": [262144, 1048576]}
+}

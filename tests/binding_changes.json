@@ -1,0 +1,11 @@
+{
+  "test": "binding_changes",
+  "description": "The drawcalls grid with a pipeline and/or texture switch on every draw, cycling through 16 of each",
+  "warmup": 20,
+  "frames": {"min": 50, "max": 500, "budget_param": "draws", "budget": 5000000},
+  "matrix": {
+    "draws": [1000, 10000],
+    "variant": ["pipeline", "texture", "both"],
+    "distinct": [16]
+  }
+}

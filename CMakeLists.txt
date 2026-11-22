@@ -10,6 +10,21 @@ option(NAB_BACKEND_NOAPI_VULKAN "Build the no-api/Vulkan backend" ON)
 option(NAB_ENABLE_WEBGPU "Configure no-api's WebGPU backend (builds Dawn from source; slow)" OFF)
 option(NAB_BACKEND_WEBGPU_DAWN "Build the raw WebGPU (Dawn) baseline backend; needs NAB_ENABLE_WEBGPU" ON)
 option(NAB_BACKEND_NOAPI_WEBGPU "Build the no-api/WebGPU backend; needs NAB_ENABLE_WEBGPU" ON)
+# Frameworks that vendor their own copies of shared dependencies (volk, VMA, glslang) can't live in one
+# CMake project, so each build directory builds one group and run_all.py takes several of them:
+#   core             raw Vulkan, raw Dawn, no-api/Vulkan, no-api/WebGPU
+#   noapi-ablations  no-api built with its ablations, and only the ablated no-api backends, so the
+#                    as-shipped rows in core never carry the ablation code
+#   lightweightvk    LightweightVK, through its own dependency setup (its recommended path)
+set(NAB_BUILD_GROUP "core" CACHE STRING "Which backends this build directory builds: core, noapi-ablations or lightweightvk")
+set_property(CACHE NAB_BUILD_GROUP PROPERTY STRINGS core noapi-ablations lightweightvk)
+if(NOT NAB_BUILD_GROUP MATCHES "^(core|noapi-ablations|lightweightvk)$")
+	message(FATAL_ERROR "NAB_BUILD_GROUP must be core, noapi-ablations or lightweightvk, not '${NAB_BUILD_GROUP}'")
+endif()
+set(NAB_NOAPI_ABLATIONS OFF)
+if(NAB_BUILD_GROUP STREQUAL "noapi-ablations")
+	set(NAB_NOAPI_ABLATIONS ON)
+endif()
 # One switch for every benchmarked library, so no framework gets an optimization the others don't
 option(NAB_ENABLE_LTO "Build every benchmarked library and backend with LTO" OFF)
 
@@ -45,19 +60,27 @@ set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
 set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
 set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 
+add_subdirectory(harness)
+
+if(NAB_BUILD_GROUP STREQUAL "lightweightvk")
+	include(cmake/lightweightvk.cmake)
+	add_subdirectory(backends/lightweightvk)
+	return()
+endif()
+
 set(NOAPI_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
 set(NOAPI_ENABLE_WEBGPU ${NAB_ENABLE_WEBGPU} CACHE BOOL "" FORCE)
 set(NOAPI_ENABLE_LTO ${NAB_ENABLE_LTO} CACHE BOOL "" FORCE)
+set(NOAPI_ENABLE_ABLATIONS ${NAB_NOAPI_ABLATIONS} CACHE BOOL "" FORCE)
 add_subdirectory(third_party/no-api)
 
 # ---------------------------------------------------------------------------
 # Benchmark
 # ---------------------------------------------------------------------------
 
-add_subdirectory(harness)
 add_subdirectory(backends/common)
 
-if(NAB_BACKEND_VULKAN)
+if(NAB_BACKEND_VULKAN AND NOT NAB_NOAPI_ABLATIONS)
 	add_subdirectory(backends/vulkan)
 endif()
 
@@ -65,7 +88,7 @@ if(NAB_BACKEND_NOAPI_VULKAN)
 	add_subdirectory(backends/noapi-vulkan)
 endif()
 
-if(NAB_ENABLE_WEBGPU AND NAB_BACKEND_WEBGPU_DAWN)
+if(NAB_ENABLE_WEBGPU AND NAB_BACKEND_WEBGPU_DAWN AND NOT NAB_NOAPI_ABLATIONS)
 	add_subdirectory(backends/webgpu-dawn)
 endif()
 

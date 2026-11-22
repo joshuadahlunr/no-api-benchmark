@@ -1,0 +1,10 @@
+{
+  "test": "dispatch_chain",
+  "description": "Chains of one-workgroup compute dispatches, with (dependent) or without (independent) a barrier between each pair",
+  "warmup": 20,
+  "frames": {"min": 100, "max": 500, "budget_param": "dispatches", "budget": 200000},
+  "matrix": {
+    "dispatches": [1, 10, 100, 1000],
+    "variant": ["dependent", "independent"]
+  }
+}

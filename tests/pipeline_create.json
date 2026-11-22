@@ -1,0 +1,10 @@
+{
+  "test": "pipeline_create",
+  "description": "Create and destroy one compute or graphics pipeline per frame, never cached (cold) or always the same (warm)",
+  "warmup": 5,
+  "frames": 100,
+  "matrix": {
+    "kind": ["compute", "graphics"],
+    "cache": ["cold", "warm"]
+  }
+}

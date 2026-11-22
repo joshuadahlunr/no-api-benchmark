@@ -1,0 +1,9 @@
+{
+  "test": "postprocess",
+  "description": "A chain of full-screen 1024x1024 passes, each sampling the previous one's output",
+  "warmup": 20,
+  "frames": 300,
+  "matrix": {
+    "passes": [1, 4, 16]
+  }
+}

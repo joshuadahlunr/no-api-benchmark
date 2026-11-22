@@ -15,5 +15,12 @@ struct VerifyResult {
 VerifyResult verify(const std::string& test, const Params& params, const Image& image);
 
 VerifyResult verify_drawcalls(const Params& params, const Image& image);
+VerifyResult verify_dispatch_chain(const Params& params, const Image& image);
+VerifyResult verify_binding_changes(const Params& params, const Image& image);
+VerifyResult verify_create_destroy(const Params& params, const Image& image);
+VerifyResult verify_transfer(const Params& params, const Image& image);
+VerifyResult verify_postprocess(const Params& params, const Image& image);
+VerifyResult verify_pipeline_create(const Params& params, const Image& image);
+VerifyResult verify_kernel(const std::string& test, const Params& params, const Image& image);
 
 }  // namespace nab

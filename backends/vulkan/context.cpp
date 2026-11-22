@@ -112,12 +112,70 @@ Buffer Context::readback_buffer(VkDeviceSize size) {
 	return result;
 }
 
+Buffer Context::device_buffer(VkDeviceSize size, VkBufferUsageFlags usage) {
+	Buffer result;
+	VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
+	VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+	NAB_VK(vmaCreateBuffer(allocator, &info, &alloc, &result.buffer, &result.allocation, nullptr));
+	result.size = size;
+	return result;
+}
+
+Buffer Context::staging_buffer(VkDeviceSize size) {
+	Buffer result;
+	VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+	VmaAllocationCreateInfo alloc{
+		.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+		.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+	};
+	VmaAllocationInfo out{};
+	NAB_VK(vmaCreateBuffer(allocator, &info, &alloc, &result.buffer, &result.allocation, &out));
+	result.mapped = out.pMappedData;
+	result.size = size;
+	return result;
+}
+
+std::vector<uint8_t> Context::read_buffer(const Buffer& buffer, VkDeviceSize size) {
+	Buffer staging = readback_buffer(size);
+	submit_and_wait([&](VkCommandBuffer cmd) {
+		VkMemoryBarrier2 before{
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+			.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+			.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+		};
+		VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &before};
+		vkCmdPipelineBarrier2(cmd, &dep);
+		VkBufferCopy region{.size = size};
+		vkCmdCopyBuffer(cmd, buffer.buffer, staging.buffer, 1, &region);
+		VkMemoryBarrier2 to_host{
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+			.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+			.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+		};
+		VkDependencyInfo dep2{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &to_host};
+		vkCmdPipelineBarrier2(cmd, &dep2);
+	});
+	NAB_VK(vmaInvalidateAllocation(allocator, staging.allocation, 0, VK_WHOLE_SIZE));
+	std::vector<uint8_t> out(size);
+	std::memcpy(out.data(), staging.mapped, size);
+	destroy(staging);
+	return out;
+}
+
 void Context::destroy(Buffer& buffer) {
 	if(buffer.buffer) vmaDestroyBuffer(allocator, buffer.buffer, buffer.allocation);
 	buffer = {};
 }
 
 Image Context::create_render_target(uint32_t width, uint32_t height, VkFormat format) {
+	return create_image(width, height, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+}
+
+Image Context::create_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage) {
 	Image result;
 	result.format = format;
 	result.width = width;
@@ -131,7 +189,7 @@ Image Context::create_render_target(uint32_t width, uint32_t height, VkFormat fo
 		.arrayLayers = 1,
 		.samples = VK_SAMPLE_COUNT_1_BIT,
 		.tiling = VK_IMAGE_TILING_OPTIMAL,
-		.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+		.usage = usage,
 		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 	};
 	VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
@@ -155,6 +213,10 @@ void Context::destroy(Image& image) {
 }
 
 nab::Image Context::read_image(const Image& image) {
+	return read_image(image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+nab::Image Context::read_image(const Image& image, VkImageLayout layout) {
 	if(image.format != VK_FORMAT_R8G8B8A8_UNORM)
 		throw std::runtime_error("read_image only handles R8G8B8A8_UNORM");
 	const VkDeviceSize size = (VkDeviceSize)image.width * image.height * 4;
@@ -163,11 +225,11 @@ nab::Image Context::read_image(const Image& image) {
 	submit_and_wait([&](VkCommandBuffer cmd) {
 		VkImageMemoryBarrier2 to_src{
 			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-			.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-			.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+			.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
 			.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
 			.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			.oldLayout = layout,
 			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
 			.image = image.image,
 			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
@@ -202,6 +264,59 @@ nab::Image Context::read_image(const Image& image) {
 	return out;
 }
 
+void Context::upload_image(const Image& image, const void* rgba, VkImageLayout final_layout) {
+	const VkDeviceSize size = (VkDeviceSize)image.width * image.height * 4;
+	Buffer staging = staging_buffer(size);
+	std::memcpy(staging.mapped, rgba, size);
+	NAB_VK(vmaFlushAllocation(allocator, staging.allocation, 0, VK_WHOLE_SIZE));
+	submit_and_wait([&](VkCommandBuffer cmd) {
+		VkImageMemoryBarrier2 to_dst{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+			.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+			.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+			.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.image = image.image,
+			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		};
+		VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_dst};
+		vkCmdPipelineBarrier2(cmd, &dep);
+		VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {image.width, image.height, 1}};
+		vkCmdCopyBufferToImage(cmd, staging.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		VkImageMemoryBarrier2 to_final{
+			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+			.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+			.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+			.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			.newLayout = final_layout,
+			.image = image.image,
+			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+		};
+		VkDependencyInfo dep2{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_final};
+		vkCmdPipelineBarrier2(cmd, &dep2);
+	});
+	destroy(staging);
+}
+
+VkSampler Context::create_nearest_sampler() {
+	VkSamplerCreateInfo info{
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_NEAREST,
+		.minFilter = VK_FILTER_NEAREST,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+		.maxLod = 0.0f,
+	};
+	VkSampler sampler;
+	NAB_VK(vkCreateSampler(device, &info, nullptr, &sampler));
+	return sampler;
+}
+
 VkShaderModule Context::create_shader(const unsigned char* spirv, size_t size) {
 	VkShaderModuleCreateInfo info{
 		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -211,6 +326,29 @@ VkShaderModule Context::create_shader(const unsigned char* spirv, size_t size) {
 	VkShaderModule module;
 	NAB_VK(vkCreateShaderModule(device, &info, nullptr, &module));
 	return module;
+}
+
+VkPipeline Context::create_compute_pipeline(VkPipelineLayout layout, const unsigned char* spirv, size_t size,
+	const uint32_t* specialization) {
+	VkShaderModule module = create_shader(spirv, size);
+	VkSpecializationMapEntry entry{.constantID = 0, .offset = 0, .size = sizeof(uint32_t)};
+	VkSpecializationInfo spec{.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(uint32_t), .pData = specialization};
+	VkComputePipelineCreateInfo info{
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.stage = VK_SHADER_STAGE_COMPUTE_BIT,
+			.module = module,
+			.pName = "main",
+			.pSpecializationInfo = specialization ? &spec : nullptr,
+		},
+		.layout = layout,
+	};
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+	vkDestroyShaderModule(device, module, nullptr);
+	if(r != VK_SUCCESS) fail(r, "vkCreateComputePipelines");
+	return pipeline;
 }
 
 void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record) {

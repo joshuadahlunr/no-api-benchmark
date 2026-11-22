@@ -16,6 +16,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace nab::vk {
 
@@ -67,15 +68,33 @@ public:
 	Buffer upload_buffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage);
 	// Host-visible, persistently mapped buffer the GPU writes and the CPU reads
 	Buffer readback_buffer(VkDeviceSize size);
+	// Uninitialized device-local buffer
+	Buffer device_buffer(VkDeviceSize size, VkBufferUsageFlags usage);
+	// Host-visible, persistently mapped buffer the CPU writes sequentially and the GPU reads (staging)
+	Buffer staging_buffer(VkDeviceSize size);
+	// Copies the first `size` bytes of a buffer (with TRANSFER_SRC usage) to the CPU; waits for the GPU
+	std::vector<uint8_t> read_buffer(const Buffer& buffer, VkDeviceSize size);
 	void destroy(Buffer& buffer);
 
 	Image create_render_target(uint32_t width, uint32_t height, VkFormat format);
+	// 2D image with a view, any usage
+	Image create_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
+	// Fills an RGBA8 image (with TRANSFER_DST usage) through a staging copy and leaves it in
+	// `final_layout`; waits for the copy
+	void upload_image(const Image& image, const void* rgba, VkImageLayout final_layout);
+	// Copies an RGBA8 image currently in `layout` (with TRANSFER_SRC usage) to the CPU
+	nab::Image read_image(const Image& image, VkImageLayout layout);
+	VkSampler create_nearest_sampler();
 	void destroy(Image& image);
 
 	// Copies a render target (in COLOR_ATTACHMENT_OPTIMAL) to tightly packed RGBA8 on the CPU
 	nab::Image read_image(const Image& image);
 
 	VkShaderModule create_shader(const unsigned char* spirv, size_t size);
+	// A compute pipeline from one SPIR-V module (entry point "main", as slangc names it), optionally
+	// with one 32-bit specialization constant at constant_id 0
+	VkPipeline create_compute_pipeline(VkPipelineLayout layout, const unsigned char* spirv, size_t size,
+		const uint32_t* specialization = nullptr);
 
 	// Records, submits and waits for a one-off command buffer
 	void submit_and_wait(const std::function<void(VkCommandBuffer)>& record);

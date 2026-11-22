@@ -1,0 +1,7 @@
+{
+  "test": "reduce",
+  "description": "Sum of n uint32: per-workgroup partials, then one workgroup over the partials",
+  "warmup": 10,
+  "frames": 200,
+  "matrix": {"n": [1048576, 16777216]}
+}

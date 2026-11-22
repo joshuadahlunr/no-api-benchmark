@@ -31,11 +31,6 @@ namespace {
 
 constexpr uint32_t kFramesInFlight = 2;
 
-template<size_t N>
-WGPUStringView text(const unsigned char (&source)[N]) { return {reinterpret_cast<const char*>(source), N}; }
-
-uint64_t align_up(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
-
 class Drawcalls final : public Test {
 public:
 	Drawcalls(wgpudev::Device& device, const Params& params) : dev_(device), cfg_(drawcalls::parse(params)) {

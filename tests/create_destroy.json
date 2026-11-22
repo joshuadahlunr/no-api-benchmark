@@ -1,0 +1,10 @@
+{
+  "test": "create_destroy",
+  "description": "Create and destroy 100 resources per frame: 64 KiB GPU buffers or 256x256 RGBA8 sampled textures",
+  "warmup": 10,
+  "frames": 200,
+  "matrix": {
+    "kind": ["buffer", "texture"],
+    "count": [100]
+  }
+}

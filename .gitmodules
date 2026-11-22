@@ -4,3 +4,6 @@
 [submodule "third_party/no-api"]
 	path = third_party/no-api
 	url = https://github.com/doir-lang/no-api
+[submodule "third_party/lightweightvk"]
+	path = third_party/lightweightvk
+	url = https://github.com/corporateshark/lightweightvk.git
