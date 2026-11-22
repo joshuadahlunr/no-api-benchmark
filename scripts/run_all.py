@@ -39,10 +39,32 @@ def git(*args: str, cwd: Path = ROOT) -> str:
         return ""
 
 
+def patched_submodules() -> dict[str, list[str]]:
+    """Submodules whose only changes are exactly their committed patches (patches/<name>-*.patch, applied by
+    the build), by path. Such a tree is the pinned commit plus disclosed patches, so it is not dirty."""
+    out = {}
+    for path in (ROOT / "third_party").iterdir():
+        patches = sorted((ROOT / "patches").glob(f"{path.name}-*.patch"))
+        if not patches or not git("status", "--porcelain", "--untracked-files=no", cwd=path):
+            continue
+        # The working tree's diff has to be the patches' diff exactly; blob ids ("index" lines) are left out,
+        # since they depend on the patch having been made against this very commit
+        def hunks(text: str) -> list[str]:
+            return [l for l in text.splitlines() if not l.startswith("index ")]
+        actual = subprocess.run(["git", "diff"], cwd=path, capture_output=True, text=True).stdout
+        if hunks(actual) == hunks("".join(p.read_text() for p in patches)):
+            out[f"third_party/{path.name}"] = [p.stem.removeprefix(path.name + "-") for p in patches]
+    return out
+
+
 def repo_state() -> dict:
+    patched = patched_submodules()
+    changes = [line for line in git("status", "--porcelain", "--untracked-files=no").splitlines()
+               if line[3:] not in patched]
     return {
         "commit": git("rev-parse", "HEAD"),
-        "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "dirty": bool(changes),
+        "patched": patched,
         "submodules": {
             line.split()[1]: line.split()[0].lstrip("+-U")
             for line in git("submodule", "status", "--recursive").splitlines()

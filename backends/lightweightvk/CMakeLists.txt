@@ -16,7 +16,7 @@ target_link_libraries(nab-lightweightvk PRIVATE LVKLibrary)
 set_target_properties(nab-lightweightvk PROPERTIES CXX_STANDARD 20)
 execute_process(COMMAND git -C ${PROJECT_SOURCE_DIR}/third_party/lightweightvk describe --tags --always
 	OUTPUT_VARIABLE nab_lvk_version OUTPUT_STRIP_TRAILING_WHITESPACE)
-target_compile_definitions(nab-lightweightvk PRIVATE NAB_LVK_VERSION="${nab_lvk_version}")
+target_compile_definitions(nab-lightweightvk PRIVATE NAB_LVK_VERSION="${nab_lvk_version}" NAB_LVK_PATCHES="${NAB_LVK_PATCHES}")
 
 nab_slang_spirv(nab-lightweightvk SOURCE shaders/drawcalls.slang ENTRY vsPush     STAGE vertex   SYMBOL drawcalls_vs_push NO_INVERT_Y)
 nab_slang_spirv(nab-lightweightvk SOURCE shaders/drawcalls.slang ENTRY vsInstance STAGE vertex   SYMBOL drawcalls_vs_instance NO_INVERT_Y)

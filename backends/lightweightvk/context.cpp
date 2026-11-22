@@ -54,6 +54,7 @@ Context::Context(const BackendOptions& options) {
 	info.driver_info = driver.driverInfo;
 	info.extra["framework"] = "lightweightvk";
 	info.extra["lvk_version"] = NAB_LVK_VERSION;
+	info.extra["lvk_patches"] = NAB_LVK_PATCHES;  // local patches, see cmake/lightweightvk.cmake
 	ctx = std::move(vk);
 }
 

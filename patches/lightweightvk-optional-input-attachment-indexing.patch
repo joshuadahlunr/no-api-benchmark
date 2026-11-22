@@ -1,0 +1,13 @@
+diff --git a/lvk/vulkan/VulkanClasses.cpp b/lvk/vulkan/VulkanClasses.cpp
+index 8fbd633..23b0456 100644
+--- a/lvk/vulkan/VulkanClasses.cpp
++++ b/lvk/vulkan/VulkanClasses.cpp
+@@ -8601,7 +8601,7 @@ lvk::Result lvk::VulkanContext::initContext(const HWDeviceDesc& desc) {
+       .shaderFloat16 = VK_TRUE,
+       .shaderInt8 = VK_TRUE,
+       .descriptorIndexing = VK_TRUE,
+-      .shaderInputAttachmentArrayDynamicIndexing = VK_TRUE,
++      .shaderInputAttachmentArrayDynamicIndexing = vkFeatures12_.shaderInputAttachmentArrayDynamicIndexing, // enable if supported
+       .shaderUniformTexelBufferArrayDynamicIndexing = VK_TRUE,
+       .shaderStorageTexelBufferArrayDynamicIndexing = VK_TRUE,
+       .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
