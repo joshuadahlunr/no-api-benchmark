@@ -69,7 +69,10 @@ paper/                  # LaTeX (acmart sigconf)
 
 ## Implementation phases
 1. Harness, CMake superbuild with submodules, results JSON format, raw Vulkan backend for one microbenchmark (draw-call throughput) end to end, including plotting.
-2. **Pilot**: raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + one competitor (lightweightvk) on all tests. Find which tests separate the frameworks and support design claims, then fix the final test list and choose Fig. B.
+2. **Pilot**: raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + one competitor (lightweightvk). Find which tests separate the frameworks and support design claims, then fix the final test list and choose Fig. B. Done in two steps, so the expensive large workloads are only written for tests that make the cut:
+   - **2a**: microbenchmarks, startup and compute kernels only. These are cheap to implement on every backend and decide most of the test list and Fig. B.
+   - **2b**: large workloads (Sponza, Cornell, Bistro, GPT-2), for the same pilot backends, once 2a has settled the list.
+   The pilot can run on the Intel machine; NVIDIA numbers need a second machine and wait for phase 4 unless one is available earlier.
 3. Remaining backends (largest effort: large workloads × 8 frameworks).
 4. Full runs on NVIDIA, Intel and Apple; figures; writing.
 

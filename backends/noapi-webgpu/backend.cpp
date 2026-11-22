@@ -1,0 +1,65 @@
+#include "noapi_backend.h"
+
+#include <nab/tests/drawcalls.h>
+
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+namespace nab {
+
+namespace noapi {
+
+Context::Context(const BackendOptions& options) : device(wgpudev::create_device(options)) {
+	queue = gpuCreateQueue(device.adapter, device.device, device.limits);
+	if(!queue) {
+		wgpudev::destroy_device(device);
+		throw std::runtime_error("gpuCreateQueue failed");
+	}
+	// Unsupported or emulated paths would mean the test isn't measuring what it says it is
+	gpuSetDiagnosticCallbackEXT(queue, +[](GpuQueue*, GPU_DIAGNOSTIC kind, GpuStringView message, void*) {
+		std::fprintf(stderr, "[no-api %s] %.*s\n", kind == GPU_DIAGNOSTIC_UNSUPPORTED ? "unsupported" : "emulated",
+			(int)message.size(), message.data());
+	}, nullptr);
+
+	info = device.info;
+	info.extra["framework"] = "no-api";
+	info.extra["noapi_backend"] = "webgpu";
+}
+
+Context::~Context() {
+	if(queue) {
+		gpuWaitIdleEXT(queue);
+		gpuFreeQueue(queue);
+	}
+	wgpudev::destroy_device(device);
+}
+
+}  // namespace noapi
+
+namespace {
+
+class NoapiWebGPUBackend final : public Backend {
+public:
+	explicit NoapiWebGPUBackend(const BackendOptions& options) : ctx_(options) {}
+
+	std::string name() const override { return "noapi-webgpu"; }
+	DeviceInfo device_info() const override { return ctx_.info; }
+	std::vector<std::string> tests() const override { return {drawcalls::kName}; }
+
+	std::unique_ptr<Test> create_test(const std::string& test, const Params& params) override {
+		if(test == drawcalls::kName) return noapi::create_drawcalls(ctx_, params);
+		throw Unsupported("noapi-webgpu backend does not implement '" + test + "'");
+	}
+
+private:
+	noapi::Context ctx_;
+};
+
+}  // namespace
+
+std::unique_ptr<Backend> create_backend(const BackendOptions& options) {
+	return std::make_unique<NoapiWebGPUBackend>(options);
+}
+
+}  // namespace nab

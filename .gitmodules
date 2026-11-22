@@ -1,0 +1,6 @@
+[submodule "third_party/stb"]
+	path = third_party/stb
+	url = https://github.com/nothings/stb
+[submodule "third_party/no-api"]
+	path = third_party/no-api
+	url = https://github.com/doir-lang/no-api

@@ -1,0 +1,10 @@
+{
+  "test": "drawcalls",
+  "description": "Draw-call throughput: N separately drawn quads, each with its own vertices and per-draw data",
+  "warmup": 50,
+  "frames": {"min": 50, "max": 1000, "budget_param": "draws", "budget": 50000000},
+  "matrix": {
+    "draws": [100, 1000, 10000, 100000],
+    "variant": ["native", "push", "baseinstance", "indirect"]
+  }
+}

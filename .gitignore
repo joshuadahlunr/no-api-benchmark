@@ -1,0 +1,10 @@
+/build*/
+/.cache/
+/assets/data/
+__pycache__/
+*.pyc
+
+# Smoke-test runs are never data; real runs under results/ are committed
+/results/**/*-quick.json
+# Regenerated from committed results by scripts/plots.py
+/paper/figures/
