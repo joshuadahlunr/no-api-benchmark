@@ -17,8 +17,15 @@ Context::Context(const BackendOptions& options) {
 	req.api_minor = 3;
 	req.features13.synchronization2 = VK_TRUE;
 	req.features13.dynamicRendering = VK_TRUE;
+	// Descriptor indexing, for bistro's gpu variant's bindless textures; core in 1.2 and on every 1.3 desktop driver
+	req.features12.runtimeDescriptorArray = VK_TRUE;
+	req.features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
 	req.optional_features.multiDrawIndirect = VK_TRUE;
 	req.optional_features.drawIndirectFirstInstance = VK_TRUE;
+	// BC for bistro's textures; ETC2 and ASTC too, so the device matches no-api/Vulkan's
+	req.optional_features.textureCompressionBC = VK_TRUE;
+	req.optional_features.textureCompressionETC2 = VK_TRUE;
+	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
 	device_ = vkdev::create_device(options, req);
 
 	instance = device_.instance;

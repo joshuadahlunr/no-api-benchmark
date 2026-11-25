@@ -1,10 +1,9 @@
 #include <nab/scene.h>
+#include <nab/ktx2.h>
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
 #define STB_IMAGE_IMPLEMENTATION
-#define STBI_NO_HDR
-#define STBI_NO_LINEAR
 #include <stb_image.h>
 
 #include <algorithm>
@@ -80,6 +79,15 @@ Scene load_gltf(const std::string& path) {
 					const cgltf_image& im = data->images[i];
 					if(!im.uri) { errors[i] = "embedded images are not supported"; continue; }
 					std::string file = dir + "/" + im.uri;
+					bool ktx2 = (im.mime_type && std::string_view(im.mime_type) == "image/ktx2") || file.ends_with(".ktx2");
+					if(ktx2) {
+						try {
+							auto k = ktx2::read(file);
+							if(k.layers != 1 || k.faces != 1 || k.depth != 1) { errors[i] = file + ": a scene texture has to be a single 2D image"; continue; }
+							images[i] = {k.width, k.height, false, {}, k.vk_format, std::move(k.levels)};
+						} catch(const std::exception& e) { errors[i] = e.what(); }
+						continue;
+					}
 					int x, y, n;
 					stbi_uc* px = stbi_load(file.c_str(), &x, &y, &n, 4);
 					if(!px) { errors[i] = std::format("cannot decode {}: {}", file, stbi_failure_reason()); continue; }
@@ -95,8 +103,10 @@ Scene load_gltf(const std::string& path) {
 	// it is some material's base color
 	std::map<size_t, uint32_t> image_texture;
 	auto texture_of = [&](const cgltf_texture_view& view, uint32_t fallback, bool srgb) -> uint32_t {
-		if(!view.texture || !view.texture->image) return fallback;
-		size_t image = (size_t)(view.texture->image - data->images);
+		// A KTX2 image is reached through KHR_texture_basisu, which leaves the core source unset when there's no fallback
+		const cgltf_image* source = view.texture ? (view.texture->image ? view.texture->image : view.texture->basisu_image) : nullptr;
+		if(!source) return fallback;
+		size_t image = (size_t)(source - data->images);
 		auto [it, added] = image_texture.try_emplace(image, (uint32_t)s.textures.size());
 		if(added) s.textures.push_back(images[image]);
 		if(srgb) s.textures[it->second].srgb = true;
@@ -113,12 +123,22 @@ Scene load_gltf(const std::string& path) {
 		out.normal_texture = texture_of(m.normal_texture, kDefaultNormal, false);
 		out.metallic = pbr.metallic_factor;
 		out.roughness = pbr.roughness_factor;
+		// Bistro packs occlusion, roughness and metalness into its KHR_materials_specular texture, the
+		// channels a metallic-roughness texture uses. Its factors were never meant to scale that map
+		// (the source renderer, Falcor, ignores them), so the texture alone decides.
+		if(!pbr.metallic_roughness_texture.texture && m.has_specular && m.specular.specular_texture.texture) {
+			out.metal_rough_texture = texture_of(m.specular.specular_texture, kDefaultWhite, false);
+			out.metallic = out.roughness = 1.0f;
+			out.flags |= kOcclusionInRed;
+		}
 		out.alpha_cutoff = m.alpha_cutoff;
 		out.flags = (m.alpha_mode == cgltf_alpha_mode_mask ? kAlphaMask : 0) | (m.double_sided ? kDoubleSided : 0);
 		s.materials.push_back(out);
 	}
 	if(s.materials.empty()) s.materials.push_back({{1, 1, 1, 1}});
 	for(auto& m: s.materials) {
+		const Texture& base = s.textures[m.base_color_texture];
+		if(base.compressed() && ktx2::format_info(base.vk_format).srgb) m.flags |= kBaseColorLinear;
 		auto lg = [&](uint32_t t) { return mip_count(s.textures[t].width, s.textures[t].height) - 1; };
 		m.texture_log2_size = lg(m.base_color_texture) | (lg(m.normal_texture) << 8) | (lg(m.metal_rough_texture) << 16);
 	}

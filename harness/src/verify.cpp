@@ -9,6 +9,7 @@
 #include <nab/tests/kernels.h>
 #include <nab/tests/pipeline_create.h>
 #include <nab/tests/postprocess.h>
+#include <nab/tests/bistro.h>
 #include <nab/tests/sponza.h>
 #include <nab/tests/transfer.h>
 
@@ -23,6 +24,7 @@ VerifyResult verify(const std::string& test, const Params& params, const Image& 
 	if(test == postprocess::kName) return verify_postprocess(params, image);
 	if(test == pipeline_create::kName) return verify_pipeline_create(params, image);
 	if(test == sponza::kName) return verify_sponza(params, image, reference);
+	if(test == bistro::kName) return verify_bistro(params, image, reference);
 	if(test == cornell::kName) return verify_cornell(params, image);
 	if(test == gpt2::kName) return verify_gpt2(params, image);
 	if(kernels::is_kernel(test)) return verify_kernel(test, params, image);

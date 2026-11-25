@@ -1,0 +1,16 @@
+{
+  "test": "bistro",
+  "description": "Bistro Exterior (bistro-lite, BC7 KTX2), the sponza frame: sun shadow pass + forward PBR pass at 16:9, culled per frame on the CPU (variant=cpu, a draw call each) or on the GPU (variant=gpu, indirect draws); needs assets/fetch.py bistro",
+  "warmup": 20,
+  "frames": 200,
+  "reference_backend": "vulkan",
+  "matrix": {
+    "variant": [
+      "cpu",
+      "gpu"
+    ],
+    "height": [
+      1080
+    ]
+  }
+}

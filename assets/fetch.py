@@ -11,6 +11,7 @@ so a run can only ever see the exact bytes the results were produced with. Files
 the right hash are not downloaded again.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import sys
@@ -29,27 +30,32 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def fetch_file(name: str, asset: dict, rel: str, digest: str) -> bool:
+    dest = DATA / name / rel
+    if dest.exists() and sha256(dest) == digest:
+        return True
+    # Git LFS files are served from a different host; the plain one would hand back the pointer file
+    base = asset["lfs_base_url"] if rel in asset.get("lfs", ()) else asset["base_url"]
+    url = base.rstrip("/") + "/" + rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"{name}: {rel}", flush=True)
+    with urllib.request.urlopen(url) as r, tmp.open("wb") as f:
+        while block := r.read(1 << 20):
+            f.write(block)
+    got = sha256(tmp)
+    if got != digest:
+        tmp.unlink()
+        print(f"{name}: {rel}: SHA-256 {got}, expected {digest}", file=sys.stderr)
+        return False
+    tmp.replace(dest)
+    return True
+
+
 def fetch(name: str, asset: dict) -> bool:
-    ok = True
-    for rel, digest in sorted(asset["files"].items()):
-        dest = DATA / name / rel
-        if dest.exists() and sha256(dest) == digest:
-            continue
-        url = asset["base_url"].rstrip("/") + "/" + rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        print(f"{name}: {rel}", flush=True)
-        with urllib.request.urlopen(url) as r, tmp.open("wb") as f:
-            while block := r.read(1 << 20):
-                f.write(block)
-        got = sha256(tmp)
-        if got != digest:
-            tmp.unlink()
-            print(f"{name}: {rel}: SHA-256 {got}, expected {digest}", file=sys.stderr)
-            ok = False
-            continue
-        tmp.replace(dest)
-    return ok
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        results = pool.map(lambda item: fetch_file(name, asset, *item), sorted(asset["files"].items()))
+        return all(list(results))
 
 
 def main() -> int:

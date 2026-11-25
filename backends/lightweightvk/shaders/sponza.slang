@@ -1,6 +1,6 @@
 // LightweightVK bindings for sponza (shaders/common/scene_common.slang): vertices through vertex
 // input, and per draw a push constant block holding the frame constants' and the materials' device
-// addresses, the draw's material index, and the bindless indices of the shadow map and samplers.
+// addresses, the draw's material index, and the bindless indices of the shadow map, samplers and sky.
 // The material names its textures by bindless index (lvk's texture handles' index()).
 
 import scene_common;
@@ -13,6 +13,8 @@ struct PushData {
 	uint shadowMap;
 	uint materialSampler;
 	uint shadowSampler;
+	uint sky;
+	uint padding;
 }
 [[vk::push_constant]] ConstantBuffer<PushData> pc;
 
@@ -31,6 +33,7 @@ struct BindlessSurface : ISceneSurface {
 		return kTextures2D[texture].SampleLevel(kSamplers[pc.materialSampler], uv, lod);
 	}
 	float4 shadow(float2 uv) { return kTextures2D[pc.shadowMap].SampleLevel(kSamplers[pc.shadowSampler], uv, 0.0); }
+	float4 environment(float2 uv, float lod) { return kTextures2D[pc.sky].SampleLevel(kSamplers[pc.materialSampler], uv, lod); }
 }
 
 [shader("vertex")]
@@ -49,7 +52,7 @@ float4 vsShadow(float3 position : POSITION) : SV_Position { return sceneShadowVe
 [shader("fragment")]
 float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDepth(position.z); }
 
-float4 shade(SceneVaryings v, bool alphaMask) {
+SceneOutput shade(SceneVaryings v, bool alphaMask) {
 	let lod = sceneUvLod(v.uv);
 	BindlessSurface s;
 	s.material = pc.materials[pc.material];
@@ -57,7 +60,17 @@ float4 shade(SceneVaryings v, bool alphaMask) {
 }
 
 [shader("fragment")]
-float4 fsOpaque(SceneVaryings v) : SV_Target { return shade(v, false); }
+SceneOutput fsOpaque(SceneVaryings v) { return shade(v, false); }
 
 [shader("fragment")]
-float4 fsMasked(SceneVaryings v) : SV_Target { return shade(v, true); }
+SceneOutput fsMasked(SceneVaryings v) { return shade(v, true); }
+
+// The sky, a fullscreen triangle drawn last in the main pass, where the scene left the depth at 1
+[shader("vertex")]
+SceneFullscreen vsFullscreen(uint vertex : SV_VulkanVertexID) { return sceneFullscreenVertex(vertex); }
+
+[shader("fragment")]
+SceneOutput fsSky(SceneFullscreen v) {
+	BindlessSurface s;
+	return sceneSky(s, *pc.frame, v.ndc);
+}

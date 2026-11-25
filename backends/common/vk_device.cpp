@@ -94,7 +94,17 @@ Device create_device(const BackendOptions& options, const Requirements& req) {
 			throw std::runtime_error("only CPU Vulkan devices found; pass --device to use one anyway");
 		chosen = &devices.front();
 	}
-	chosen->enable_features_if_present(req.optional_features);
+	// One at a time: vk-bootstrap enables a struct all or nothing, so one feature a device lacks would cost the rest
+	{
+		constexpr size_t count = sizeof(VkPhysicalDeviceFeatures) / sizeof(VkBool32);
+		const auto* wanted = reinterpret_cast<const VkBool32*>(&req.optional_features);
+		for(size_t i = 0; i < count; ++i) {
+			if(!wanted[i]) continue;
+			VkPhysicalDeviceFeatures one{};
+			reinterpret_cast<VkBool32*>(&one)[i] = VK_TRUE;
+			(void)chosen->enable_features_if_present(one);
+		}
+	}
 	if(req.configure) req.configure(*chosen);
 
 	vkb::DeviceBuilder device_builder(*chosen);

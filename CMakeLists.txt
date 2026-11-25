@@ -51,6 +51,7 @@ endforeach()
 
 include(cmake/slang.cmake)  # prebuilt Slang matching no-api's submodule; sets NOAPI_SLANG_ROOT
 include(cmake/shaders.cmake)
+include(cmake/zstd.cmake)  # KTX2 texture loading
 
 # glslang as fetched has no SPIRV-Tools checkout, so its optimizer has to be off or it refuses to
 # configure. no-api only uses glslang to compile its internal blit shader (gpuBlitTextureEXT), so

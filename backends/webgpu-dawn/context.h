@@ -20,6 +20,7 @@ std::unique_ptr<Test> create_transfer(wgpudev::Device& device, const Params& par
 std::unique_ptr<Test> create_postprocess(wgpudev::Device& device, const Params& params);
 std::unique_ptr<Test> create_pipeline_create(wgpudev::Device& device, const Params& params);
 std::unique_ptr<Test> create_sponza(wgpudev::Device& device, const Params& params);
+std::unique_ptr<Test> create_bistro(wgpudev::Device& device, const Params& params);
 
 template<size_t N>
 WGPUStringView text(const unsigned char (&source)[N]) { return {reinterpret_cast<const char*>(source), N}; }

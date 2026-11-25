@@ -29,6 +29,10 @@ Context::Context(const BackendOptions& options) {
 	// and the drawcalls test tells its draws apart by firstInstance.
 	req.optional_features.multiDrawIndirect = VK_TRUE;
 	req.optional_features.drawIndirectFirstInstance = VK_TRUE;
+	// The compressed texture families, as gpuSetupDefaultVulkanEXT enables them (bistro needs BC)
+	req.optional_features.textureCompressionBC = VK_TRUE;
+	req.optional_features.textureCompressionETC2 = VK_TRUE;
+	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
 	// no-api decides what to use from what the physical device reports, so its optional extensions
 	// are enabled whenever the device has them, as gpuSetupDefaultVulkanEXT does. The swapchain one
 	// is left out: there is no surface here.
@@ -122,6 +126,7 @@ public:
 		if(test == postprocess::kName) return noapi::create_postprocess(ctx_, params);
 		if(test == pipeline_create::kName) return noapi::create_pipeline_create(ctx_, params);
 		if(test == sponza::kName) return noapi::create_sponza(ctx_, params);
+		if(test == bistro::kName) return noapi::create_bistro(ctx_, params);
 		throw Unsupported("noapi-vulkan backend does not implement '" + test + "'");
 	}
 

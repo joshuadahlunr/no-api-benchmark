@@ -24,6 +24,7 @@ VerifyResult verify_transfer(const Params& params, const Image& image);
 VerifyResult verify_postprocess(const Params& params, const Image& image);
 VerifyResult verify_pipeline_create(const Params& params, const Image& image);
 VerifyResult verify_sponza(const Params& params, const Image& image, const Image* reference);
+VerifyResult verify_bistro(const Params& params, const Image& image, const Image* reference);
 // PSNR against `reference`, or against tests/reference/<test>-<height>.png when there is none
 VerifyResult verify_raster_reference(const std::string& test, const Image& image, const Image* reference, uint32_t height);
 VerifyResult verify_cornell(const Params& params, const Image& image);

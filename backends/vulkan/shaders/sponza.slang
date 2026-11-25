@@ -1,5 +1,5 @@
 // Raw Vulkan bindings for sponza (shaders/common/scene_common.slang): vertices through vertex input,
-// the frame constants, shadow map and samplers in set 0, a descriptor set per material with its
+// the frame constants, shadow map, samplers and sky in set 0, a descriptor set per material with its
 // three textures in set 1, and the material's constants as push constants.
 
 import scene_common;
@@ -8,6 +8,7 @@ import scene_common;
 [[vk::binding(1, 0)]] Texture2D<float4> shadowMap;
 [[vk::binding(2, 0)]] SamplerState shadowSampler;    // nearest, clamped
 [[vk::binding(3, 0)]] SamplerState materialSampler;  // linear, repeat
+[[vk::binding(4, 0)]] Texture2D<float4> skyTexture;
 [[vk::binding(0, 1)]] Texture2D<float4> baseColorTexture;
 [[vk::binding(1, 1)]] Texture2D<float4> normalTexture;
 [[vk::binding(2, 1)]] Texture2D<float4> metalRoughTexture;
@@ -29,6 +30,7 @@ struct Surface : ISceneSurface {
 		}
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
+	float4 environment(float2 uv, float lod) { return skyTexture.SampleLevel(materialSampler, uv, lod); }
 }
 
 [shader("vertex")]
@@ -48,15 +50,25 @@ float4 vsShadow(float3 position : POSITION) : SV_Position { return sceneShadowVe
 float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDepth(position.z); }
 
 [shader("fragment")]
-float4 fsOpaque(SceneVaryings v) : SV_Target {
+SceneOutput fsOpaque(SceneVaryings v) {
 	let lod = sceneUvLod(v.uv);
 	Surface s;
 	return sceneShade(s, frame, material, v, lod, false);
 }
 
 [shader("fragment")]
-float4 fsMasked(SceneVaryings v) : SV_Target {
+SceneOutput fsMasked(SceneVaryings v) {
 	let lod = sceneUvLod(v.uv);
 	Surface s;
 	return sceneShade(s, frame, material, v, lod, true);
+}
+
+// The sky, a fullscreen triangle drawn last in the main pass, where the scene left the depth at 1
+[shader("vertex")]
+SceneFullscreen vsFullscreen(uint vertex : SV_VulkanVertexID) { return sceneFullscreenVertex(vertex); }
+
+[shader("fragment")]
+SceneOutput fsSky(SceneFullscreen v) {
+	Surface s;
+	return sceneSky(s, frame, v.ndc);
 }

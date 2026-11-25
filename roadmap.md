@@ -1,60 +1,75 @@
 # no-api-bench: benchmark suite for a 7-page SIGGRAPH paper
 
 ## Context
-The repo is empty. The paper presents **no-api** (the user's project) and compares it with sebbbi/NoGraphicsAPI, corporateshark/lightweightvk and meta/igl, plus raw Vulkan, SDL3 GPU, wgpu/Dawn and NVRHI. The paper has a 7-page limit. The plan is to run the full suite, put only the results that separate the frameworks in the main paper, and publish everything else as supplementary material and a public artifact.
+The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen's pointer-based, bindless "No Graphics API" programming model to **WebGPU and the browser** without giving up native Vulkan performance. The paper has a 7-page limit. The plan is to run the full suite, put only the results that separate the frameworks and validate design claims in the main paper, and publish everything else as supplementary material and a public artifact.
 
 ## Decisions
-- Frameworks: no-api, NoGraphicsAPI, lightweightvk, IGL, **raw Vulkan (baseline)**, SDL3 GPU, wgpu/Dawn, NVRHI.
-- Large workloads: PBR Sponza (raster), Cornell box, GPT-2 inference, GPU-driven Bistro.
-- Cornell box: **compute path tracer with a software BVH on every framework**, plus a hardware RT variant where the framework supports it.
-- Microbenchmarks: draw-call throughput (direct and multi-draw-indirect), binding/pipeline changes, chains of tiny dispatches with barriers, resource create/destroy, upload/readback, post-process pass chain, async compute.
-- Startup: pipeline/shader creation (cold and cached), time to first frame.
-- Compute kernels: scan, radix sort, reduction, SGEMM.
-- Hardware: NVIDIA, Intel (Linux/Vulkan), Apple (Metal).
+- **Tier 1 — Native Core:**
+  - `vulkan` (**raw Vulkan, 1.0× baseline**) *(done)*
+  - `noapi-vulkan` (proves near-zero overhead on native modern Vulkan) *(done)*
+  - `NoGraphicsAPI` (`sebbbi/NoGraphicsAPI` — the reference native implementation of the "No Graphics API" design)
+  - `lightweightvk` (native modern-RHI anchor) *(done)*
+  - `luisacompute` (`LuisaGroup/LuisaCompute` — academic unified bindless/stream RHI peer, SIGGRAPH Asia 2022)
+  - `webgpu-dawn` (native WebGPU baseline) *(done)*
+  - `noapi-webgpu` (isolates `no-api`'s WebGPU emulation cost from browser/WASM overhead) *(done)*
+  - `no-api` ablations (`rootbuf`, `samplerlookup`, `addradd`) — direct causal evidence for `no-api`'s WebGPU emulation design *(done)*
+- **Tier 2 — Browser Core (apples-to-apples WebGPU in Chrome):**
+  - `noapi-webgpu (Chrome, wasm64)` — exact same C++/Slang workload code compiled via Emscripten
+  - `raw WebGPU (Chrome, Emscripten)` — `backends/webgpu-dawn` compiled via Emscripten, separating `no-api` overhead from Chrome/WASM/Dawn-IPC overhead
+  - `TypeGPU (Chrome, JS/TS)` — modern JS/TS WebGPU abstraction peer
+  - `raw WebGPU (Chrome, JS)` *(optional, subset: `drawcalls`, `binding_changes`, `sponza`)* — separates C++/wasm64 overhead from hand-written JS WebGPU
+- **Tier 3 — Web Ecosystem Case Study (Sponza only, no microbenchmarks):**
+  - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) rendering the same Sponza glTF, camera, and resolution in Chrome. Framed explicitly as an end-to-end deployment comparison against standard web 3D engines, not an RHI microbenchmark.
+- **Related-work-only frameworks (Table 1 feature & portability matrix, not benchmarked):** `meta/igl`, `SDL3 GPU`, `NVRHI`, `wgpu`. Table 1 highlights the empty intersection: pointer/bindless RHI + browser WebGPU.
+- **Large workloads:** PBR Sponza (CPU-driven raster), **GPU-driven Bistro (downsized)** (textures capped at ≤1024 px / compressed so it fits cleanly in Chrome and WebGPU memory limits while keeping the full draw/material/texture count to stress bindless heaps and compute culling → indirect draws), Cornell box (compute path tracer with a software BVH on every framework), GPT-2 inference.
+- **Microbenchmarks (locked in [pilot-2a.md](pilot-2a.md)):** draw-call throughput (direct and multi-draw-indirect), binding/pipeline changes, chains of tiny dispatches with barriers, resource create/destroy, upload/readback, post-process pass chain. *(`async_compute` cut; `reduce` and `scan` moved to supplement.)*
+- **Startup & web deployment:** pipeline/shader creation (cold and cached), time to first frame, native binary size, browser WASM + Slang-WASM bundle size (gzipped), LOC per backend.
+- **Compute kernels:** radix sort, SGEMM (main paper); scan, reduction (supplement).
+- **Hardware:** NVIDIA (Linux), Intel iGPU (Linux), Apple Silicon (macOS — native Metal via Dawn & Chrome, no MoltenVK required for WebGPU).
 
-## no-api backends: Vulkan and WebGPU
-no-api is tested on both of its backends, so it appears as two rows: **no-api/Vulkan** and **no-api/WebGPU**.
-- Each backend gets a matching baseline: no-api/Vulkan against raw Vulkan, no-api/WebGPU against raw WebGPU. The wgpu/Dawn entry above becomes this raw-WebGPU baseline.
-- Use whichever WebGPU implementation no-api's backend links against. If it supports both Dawn and wgpu-native, test both, because their CPU overheads differ.
-- Heatmap normalization: everything relative to raw Vulkan, with raw WebGPU as a reference row. The figure then shows both no-api's overhead per backend and the cost of WebGPU itself.
+## no-api backends: Vulkan, native WebGPU, and Browser WebGPU
+`no-api` is tested across its full portability ladder: **no-api/Vulkan**, **no-api/WebGPU (Dawn)**, and **no-api/WebGPU (Chrome, wasm64)**.
+- Each tier has a matching raw baseline: `noapi-vulkan` vs `vulkan`, `noapi-webgpu (Dawn)` vs `webgpu-dawn`, `noapi-webgpu (Chrome)` vs `raw WebGPU (Chrome, Emscripten)` and `TypeGPU`.
+- Heatmap normalization: everything relative to raw Vulkan, with raw WebGPU (Dawn and Chrome) as reference rows. The figure shows the full cost ladder: `Vulkan → noapi-vulkan → Dawn → noapi-dawn → Chrome raw WebGPU → noapi-chrome / TypeGPU`.
 - WebGPU feature gaps shape the tests:
-  - No hardware RT: the Cornell box runs as the compute path tracer only.
-  - No async compute (single queue): mark that cell N/A.
-  - No bindless or push constants in core WebGPU: note how no-api works around this; this is likely material for the design section.
-  - Timestamp queries need the `timestamp-query` feature: enable it in native builds.
-- Apple: no-api/WebGPU runs natively on Metal through Dawn or wgpu. That gives a proper Apple data point without MoltenVK, alongside IGL and SDL3 GPU on Metal.
-- Optional: a browser run (Chrome) of the no-api/WebGPU microbenchmarks as a supplement-only data point.
+  - No hardware RT: the Cornell box runs as a compute path tracer on every backend.
+  - No async compute (single queue): `async_compute` cut.
+  - No bindless or push constants in core WebGPU: `no-api`'s workarounds (monobuffers, dynamic-offset root buffers, baked sampler overrides) are evaluated directly via the ablation rows.
+  - Timestamp queries need `timestamp-query`: enabled in native builds; in Chrome, launch with `--enable-dawn-features=allow_unsafe_apis` (or WebGPU developer features) for unquantized GPU timestamps.
+- Apple: `noapi-webgpu` runs natively on Metal through Dawn and Chrome, giving a clean cross-platform Apple Silicon data point without MoltenVK.
 
 ## Credibility (no-api is the author's own project)
 Reviewers will look for bias, so:
-- Implement every competitor the way its own samples do it (its recommended path), and cite the sample each implementation is based on.
-- Ask the competing libraries' maintainers to review their backends before submission.
-- Normalize everything to raw Vulkan, and report results where no-api loses.
-- Publish the harness, raw JSON and scripts as an artifact (aim for a reproducibility badge).
+- Implement every competitor the way its own samples/docs recommend, and cite the sample each implementation is based on.
+- Ask competing libraries' maintainers (e.g. NoGraphicsAPI, LightweightVK, LuisaCompute, TypeGPU) to review their backends before submission.
+- Normalize everything to raw Vulkan, and report results where `no-api` loses (including Slang-WASM bundle size, cold compile time, and WebGPU GPU regressions).
+- Frame Tier 3 (Three.js / Babylon.js) honestly as high-level scene-graph engines on an end-to-end scene, never as an RHI microbenchmark comparison.
+- Publish the harness, raw JSON, browser runner, and plotting scripts as an artifact (aim for a reproducibility badge).
 
 ## Paper layout (7 pages, references excluded; design takes 4–5)
 Evaluation gets **~2 pages at most**, so every figure must earn its place:
-- ~0.5–1 p: intro and related work. **Table 1, feature matrix** (backends, bindless, BDA, HW RT, multi-queue, LOC) goes here as a single-column table, doubling as related work.
-- ~4–5 p: no-api design. Each design decision states the claim it makes about performance or ergonomics (e.g. "pointer-based binding eliminates descriptor management cost").
+- ~0.5–1 p: intro and related work. **Table 1, feature & portability matrix** (backends, browser/WASM support, bindless, BDA/pointers, HW RT, multi-queue, LOC) goes here as a single-column table, doubling as related work.
+- ~4–5 p: `no-api` design. Each design decision states the claim it makes about performance, portability, or ergonomics (e.g. "dynamic-offset root-pointer chunks eliminate per-call bind-group overhead on WebGPU").
 - ~2 p: evaluation
-  - Methodology: one paragraph, ~0.25 p. Full details go in the supplement.
-  - **Fig. A, overhead heatmap**, single or double column: rows = frameworks, cols = every test (microbenchmarks and large workloads together), cell = time relative to raw Vulkan. This is the only figure that carries the whole suite.
-  - **Fig. B**: one figure tied to no-api's most important design claim. Default is the draw-call scaling curve (CPU ms vs draw count); pick the final one after the pilot.
-  - **Table 2, compact**: startup/pipeline creation, binary size, LOC per sample (ergonomics evidence for the design section).
-  - Limitations and discussion: one paragraph.
-- No separate large-workload figure. Sponza, Cornell, Bistro and GPT-2 appear as heatmap columns; the per-workload breakdowns go in the supplement.
-- **Map each test to a design decision.** Tests that don't support or refute a claim in the design section move to the supplement. Better still, add **no-api ablations** (no-api with a specific design feature switched off or swapped for the conventional approach) as extra rows in the heatmap. In a design paper that's stronger evidence than a broad survey.
-- Main paper: NVIDIA + Intel. Apple/Metal gets a short subsection if no-api runs on Metal natively (cross-platform story); otherwise it goes in the supplement. Frameworks without Metal (lightweightvk, NoGraphicsAPI, raw Vulkan) run through MoltenVK there, and are labeled as such or excluded.
+  - Methodology: one paragraph, ~0.25 p. Full details (including Chrome flags and clock locking) go in the supplement.
+  - **Fig. A, overhead heatmap**, single or double column: rows = Tier 1 + Tier 2 backends + key ablations, cols = locked microbenchmarks + Sponza, Bistro, Cornell, GPT-2, cell = time relative to raw Vulkan.
+  - **Fig. B, draw-call scaling curve** (`drawcalls_scaling`): CPU ms vs. draw count for native and browser backends, including the `rootbuf` ablation cliff.
+  - **Browser Sponza callout / mini-chart:** `noapi-vulkan` vs `noapi-webgpu (Dawn)` vs `noapi-webgpu (Chrome)` vs `raw WebGPU (Chrome)` vs `TypeGPU` vs `Three.js (WebGPURenderer)` (GPU ms, CPU submit ms).
+  - **Table 2, compact:** cold/warm pipeline creation, time to first frame, native binary size, browser WASM + Slang-WASM bundle size (gzipped), and LOC per backend.
+  - Limitations and discussion: one paragraph (covering Slang-WASM cold start/size, WebGPU feature gaps, and direct-draw batching caveats).
+- Per-workload breakdowns and full parameter sweeps go in the supplement.
+- Main paper: NVIDIA + Intel (and Apple Silicon for native-vs-browser WebGPU portability).
 - Tests that show no difference within noise get one sentence in the paper and full data in the supplement.
 
 ## Repo structure
 ```
-third_party/            # git submodules, pinned commits (all 8 frameworks, cgltf, stb, safetensors)
-shaders/                # Slang sources → SPIR-V (+ MSL for Metal) at build time
-assets/                 # fetch script for Sponza, Bistro, GPT-2 124M weights (not committed)
+third_party/            # git submodules, pinned commits (no-api, lightweightvk, cgltf, stb, etc.)
+shaders/                # Slang sources → SPIR-V / WGSL
+assets/                 # fetch/prep scripts for Sponza, downsized Bistro, GPT-2 124M weights (not committed)
 harness/                # common: timing, CLI, JSON results, scene/model loaders, reference checks
   backend.h             # small interface each framework implements per test
-backends/<framework>/   # one dir per framework, one file per test
+backends/<framework>/   # native C++ backends (vulkan, noapi-vulkan, nographicsapi, webgpu-dawn, noapi-webgpu, lightweightvk, luisacompute)
+web/                    # browser harness + Emscripten builds + TypeGPU / Three.js Sponza case study
 tests/                  # test definitions (params, sweep ranges, correctness criteria)
 scripts/run_all.py      # runs the matrix, locks clocks, writes results/<gpu>/<date>.json
 scripts/plots.py        # heatmap, scaling curve, bars, tables → paper/figures/
@@ -62,18 +77,24 @@ paper/                  # LaTeX (acmart sigconf)
 ```
 
 ## Methodology
-- Shaders written once in Slang and shared, so shader codegen isn't a variable.
-- GPU timestamps and CPU submit time recorded separately. Warm up N frames, then report median / p95 / p99 over M frames, across several process launches.
-- Fixed resolution, vsync off, clocks locked where possible, validation off. Pinned driver versions recorded in the results.
+- Native and Emscripten shaders are written once in Slang and shared, so shader codegen isn't a variable. LuisaCompute and TypeGPU use their idiomatic embedded DSL shader paths (C++ DSL and TS/WGSL, respectively), matching how users actually write them.
+- GPU timestamps and CPU submit time recorded separately. Warm up N frames, then report median / p95 / p99 over M frames, across several process/page launches.
+- Fixed resolution, vsync off (`--disable-gpu-vsync` in Chrome), clocks locked where possible, validation off. Pinned driver and browser versions recorded in the results.
 - Correctness gates: FLIP/PSNR against a reference image for render tests; GPT-2 logits checked against the Hugging Face reference within tolerance.
 
 ## Implementation phases
 1. ~~Harness, CMake superbuild with submodules, results JSON format, raw Vulkan backend for one microbenchmark (draw-call throughput) end to end, including plotting.~~ *(Done)*
-2. **Pilot**: raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + one competitor (lightweightvk). Find which tests separate the frameworks and support design claims, then fix the final test list and choose Fig. B. Done in two steps, so the expensive large workloads are only written for tests that make the cut:
-   - ~~**2a**: microbenchmarks, startup and compute kernels only. These are cheap to implement on every backend and decide most of the test list and Fig. B.~~ *(Done — see [pilot-2a.md](pilot-2a.md): RTX 3090 3-repeat pilot completed, Fig. B locked to draw-call scaling, `async_compute` cut, `reduce`/`scan` moved to supplement.)*
-   - **2b** *(next)*: large workloads (Sponza, Cornell, Bistro, GPT-2), for the same pilot backends, once 2a has settled the list.
-3. Remaining backends (largest effort: large workloads × 8 frameworks).
-4. Full runs on NVIDIA, Intel and Apple; figures; writing.
+2. ~~**Pilot (Tier 1 native):** raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + LightweightVK.~~
+   - ~~**2a:** microbenchmarks, startup and compute kernels.~~ *(Done — see [pilot-2a.md](pilot-2a.md): RTX 3090 3-repeat pilot completed, Fig. B locked to draw-call scaling, `async_compute` cut, `reduce`/`scan` moved to supplement.)*
+   - ~~**2b:** large workloads (Sponza, Cornell, GPT-2) across the 5 pilot Tier 1 backends.~~ *(Done)*
+   - **2c:** **GPU-driven Bistro (downsized)** asset prep + implementation across Tier 1, plus the `sebbbi/NoGraphicsAPI` and `LuisaCompute` backends (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).
+3. **Browser tier (Tier 2 + Tier 3):**
+   - Emscripten/wasm64 build of the harness + `noapi-webgpu` and `webgpu-dawn` (`raw WebGPU (Chrome, Emscripten)`), automated via headless/controlled Chrome emitting the same JSON schema.
+   - `TypeGPU` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).
+   - Optional `raw WebGPU (Chrome, JS)` subset (`drawcalls`, `binding_changes`, `sponza`).
+   - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) Sponza case study.
+   - Measure browser WASM + Slang-WASM bundle sizes (raw and gzipped) and cold time-to-first-frame.
+4. **Full runs & paper:** investigate the `noapi-webgpu` regressions noted in [pilot-2a.md](pilot-2a.md); run full native + browser matrix with locked clocks on NVIDIA, Intel, and Apple Silicon; generate figures; write paper.
 
 ## Verification
 - Each backend × test passes its correctness gate before timing is recorded.

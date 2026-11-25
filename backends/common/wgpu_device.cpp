@@ -32,6 +32,9 @@ constexpr WGPUFeatureName kNoapiOptionalFeatures[] = {
 	WGPUFeatureName_DualSourceBlending,
 	WGPUFeatureName_IndirectFirstInstance,
 	WGPUFeatureName_TextureFormatsTier1,
+	WGPUFeatureName_TextureCompressionBC,
+	WGPUFeatureName_TextureCompressionETC2,
+	WGPUFeatureName_TextureCompressionASTC,
 };
 
 void record_error(ErrorLog* log, std::string_view kind, std::string_view message) {

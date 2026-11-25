@@ -24,6 +24,7 @@ public:
 		if(test == postprocess::kName) return dawn::create_postprocess(device_, params);
 		if(test == pipeline_create::kName) return dawn::create_pipeline_create(device_, params);
 		if(test == sponza::kName) return dawn::create_sponza(device_, params);
+		if(test == bistro::kName) return dawn::create_bistro(device_, params);
 		throw Unsupported("webgpu-dawn backend does not implement '" + test + "'");
 	}
 

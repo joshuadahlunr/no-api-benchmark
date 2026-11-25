@@ -7,14 +7,20 @@
 
 import nab_common;
 
-// harness: sponza::FrameConstants (192 bytes)
+// harness: sponza::FrameConstants (512 bytes)
 struct SceneFrame {
 	float4 viewProj[4];
 	float4 lightViewProj[4];
 	float4 cameraPos;
-	float4 sunDir;     // xyz towards the sun, w the shadow map size
-	float4 sunColor;
-	float4 ambient;
+	float4 sunDir;       // xyz towards the sun, w the shadow map size
+	float4 sunColor;     // w the shadow depth bias
+	float4 ambient;      // xyz the fog's color, w the shadow lookup's offset along the normal
+	float4 invViewProj[4];
+	float4 view[4];
+	float4 sh[9];        // the sky's irradiance
+	float4 lighting;     // x exposure, y sky intensity, z cos of the sun disc's radius, w fog density
+	float4 projection;   // x tan(fov_y / 2) * aspect, y tan(fov_y / 2), z near, w far
+	float4 effects;      // x bloom strength, y AO radius, z AO strength, w the sky's last mip level
 }
 
 // harness: scene::Vertex (48 bytes)
@@ -40,6 +46,9 @@ struct SceneMaterial {
 
 static const uint kSceneAlphaMask = 1;
 static const uint kSceneDoubleSided = 2;
+static const uint kSceneBaseColorLinear = 4;  // sampled from an sRGB format, already linear
+static const uint kSceneOcclusionInRed = 8;   // the metallic-roughness texture's red channel is ambient occlusion
+static const uint kSceneNormalGreenDown = 16; // the normal map is DirectX's way up
 
 // Which of a material's textures ISceneSurface.sample reads
 static const uint kSceneBaseColor = 0;
@@ -55,11 +64,12 @@ struct SceneVaryings {
 }
 
 // What the shading needs from a backend: the current material's textures, sampled with linear
-// filtering and repeat addressing at an explicit mip level, and the shadow map, sampled nearest
-// and clamped at level 0
+// filtering and repeat addressing at an explicit mip level; the shadow map, sampled nearest and
+// clamped at level 0; and the sky's prefiltered levels (nab/environment.h), sampled like a material
 interface ISceneSurface {
 	float4 sample(uint which, float2 uv, float lod);
 	float4 shadow(float2 uv);
+	float4 environment(float2 uv, float lod);
 }
 
 float4 sceneTransform(float4 rows[4], float3 p) {
@@ -67,13 +77,34 @@ float4 sceneTransform(float4 rows[4], float3 p) {
 	return float4(dot(rows[0], h), dot(rows[1], h), dot(rows[2], h), dot(rows[3], h));
 }
 
-SceneVaryings sceneVertex(SceneFrame f, SceneVertex v) {
-	SceneVaryings o;
+// SceneVaryings without the semantics, for shaders whose stage I/O is a struct of their own: Slang's
+// WGSL puts every field of a semantic struct that isn't stage I/O at @location(0), which WGSL rejects
+struct ScenePoint {
+	float4 clip;
+	float3 world;
+	float3 normal;
+	float4 tangent;
+	float2 uv;
+}
+
+ScenePoint scenePoint(SceneFrame f, SceneVertex v) {
+	ScenePoint o;
 	o.clip = sceneTransform(f.viewProj, v.position);
 	o.world = v.position;
 	o.normal = v.normal;
 	o.tangent = v.tangent;
 	o.uv = v.uv;
+	return o;
+}
+
+SceneVaryings sceneVertex(SceneFrame f, SceneVertex v) {
+	let p = scenePoint(f, v);
+	SceneVaryings o;
+	o.clip = p.clip;
+	o.world = p.world;
+	o.normal = p.normal;
+	o.tangent = p.tangent;
+	o.uv = p.uv;
 	return o;
 }
 
@@ -104,35 +135,124 @@ static const float kScenePi = 3.14159265358979;
 
 float3 sceneToLinear(float3 c) { return pow(c, float3(2.2)); }
 
-// Narkowicz's ACES fit, then gamma 2.2
-float3 sceneTonemap(float3 c) {
-	c *= 0.6;
-	let mapped = saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
-	return pow(mapped, float3(1.0 / 2.2));
+// Where a direction lands in the sky's equirectangular image: +y up, u from atan2(x, -z), v = 0 at the zenith
+float2 sceneDirToUv(float3 d) { return float2(atan2(d.x, -d.z) / (2.0 * kScenePi) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / kScenePi); }
+
+// The sky's irradiance arriving at a surface facing n (nab/environment.h's 9 coefficients)
+float3 sceneShIrradiance(SceneFrame f, float3 n) {
+	let basis = float[9](0.282095, 0.488603 * n.y, 0.488603 * n.z, 0.488603 * n.x, 1.092548 * n.x * n.y,
+		1.092548 * n.y * n.z, 0.315392 * (3.0 * n.z * n.z - 1.0), 1.092548 * n.x * n.z, 0.546274 * (n.x * n.x - n.y * n.y));
+	float3 e = 0.0;
+	[ForceUnroll] for(int i = 0; i < 9; ++i) e += f.sh[i].rgb * basis[i];
+	return max(e, 0.0);
 }
 
-// 2x2 nearest taps of the shadow map around the point, each a full-or-nothing comparison
+// The split sum's second factor, scale and bias to F0, by Karis' analytic fit (no lookup texture)
+float2 sceneEnvBrdf(float roughness, float nv) {
+	let r = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
+	let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+	return float2(-1.04, 1.04) * a004 + r.zw;
+}
+
+// Khronos PBR Neutral: colors under 0.76 pass through, brighter ones roll off toward white
+float3 sceneTonemap(float3 color) {
+	let start = 0.76;
+	let x = min(color.r, min(color.g, color.b));
+	color -= x < 0.08 ? x - 6.25 * x * x : 0.04;
+	let peak = max(color.r, max(color.g, color.b));
+	if(peak < start) return color;
+	let d = 1.0 - start;
+	let newPeak = 1.0 - d * d / (peak + d - start);
+	color *= newPeak / peak;
+	let g = 1.0 - 1.0 / (0.15 * (peak - newPeak) + 1.0);
+	return lerp(color, float3(newPeak), g);
+}
+
+float3 sceneEncodeSrgb(float3 c) {
+	c = saturate(c);
+	return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, float3(1.0 / 2.4)) - 0.055);
+}
+
+// A triangle covering the target, for the passes that draw no geometry. ndc is +y up, like clip
+// space here; textureUv is ndc as a texture coordinate, v = 0 at the top. At depth 1, so the sky
+// fills only what the scene left empty.
+struct SceneFullscreen {
+	float4 clip : SV_Position;
+	float2 ndc : TEXCOORD0;
+}
+
+SceneFullscreen sceneFullscreenVertex(uint vertex) {
+	let corner = float2(float((vertex << 1) & 2), float(vertex & 2));
+	SceneFullscreen o;
+	o.ndc = corner * 2.0 - 1.0;
+	o.clip = float4(o.ndc, 1.0, 1.0);
+	return o;
+}
+
+float2 sceneTextureUv(float2 ndc) { return float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5); }
+
+// What the main pass writes: the radiance, and for the passes after it the share of that radiance
+// the sky's ambient light makes (what ambient occlusion darkens) with the pixel's view depth
+struct SceneOutput {
+	float4 radiance : SV_Target0;
+	float4 ambientDepth : SV_Target1;
+}
+
+SceneOutput sceneOutput(float3 radiance, float3 ambient, float viewDepth) {
+	SceneOutput o;
+	o.radiance = float4(radiance, 1.0);
+	o.ambientDepth = float4(ambient, viewDepth);
+	return o;
+}
+
+// The sky behind a pixel: the sky image in that direction, and the sun's disc, which nab/environment.h took out of it
+SceneOutput sceneSky<S : ISceneSurface>(S s, SceneFrame f, float2 ndc) {
+	let far = sceneTransform(f.invViewProj, float3(ndc, 1.0));
+	let dir = normalize(far.xyz / far.w - f.cameraPos.xyz);
+	var radiance = s.environment(sceneDirToUv(dir), 0.0).rgb * f.lighting.y;
+	if(dot(dir, f.sunDir.xyz) > f.lighting.z) radiance += f.sunColor.rgb * 40.0;
+	return sceneOutput(radiance, 0.0, f.projection.w);
+}
+
+// The 2x2 shadow map texels around the point, each a full-or-nothing comparison, blended by how
+// close the point is to each (bilinear percentage-closer filtering: soft edges for the same 4 taps).
+// The lookup starts ambient.w along the normal and compares sunColor.w closer, against acne.
 float sceneShadow<S : ISceneSurface>(S s, SceneFrame f, float3 world, float3 n) {
-	let texel = 1.0 / f.sunDir.w;
-	let clip = sceneTransform(f.lightViewProj, world + n * 0.02);
+	let size = f.sunDir.w;
+	let clip = sceneTransform(f.lightViewProj, world + n * f.ambient.w);
 	let uv = clip.xy * float2(0.5, -0.5) + 0.5;
 	if(any(uv < 0.0) || any(uv > 1.0)) return 1.0;
-	let depth = clip.z - 0.0008;
-	float lit = 0.0;
-	for(int y = 0; y < 2; ++y)
-		for(int x = 0; x < 2; ++x)
-			lit += depth <= sceneUnpackDepth(s.shadow(uv + (float2(x, y) - 0.5) * texel)) ? 1.0 : 0.0;
-	return lit * 0.25;
+	let depth = clip.z - f.sunColor.w;
+	let texels = uv * size - 0.5;
+	let corner = floor(texels);
+	let weight = texels - corner;
+	float lit[4];
+	for(int i = 0; i < 4; ++i)
+		lit[i] = depth <= sceneUnpackDepth(s.shadow((corner + float2(i & 1, i >> 1) + 0.5) / size)) ? 1.0 : 0.0;
+	return lerp(lerp(lit[0], lit[1], weight.x), lerp(lit[2], lit[3], weight.x), weight.y);
 }
 
 // The whole of the main pass's fragment shader. uvLod comes from sceneUvLod, called first; with
 // alphaMask, a texel under the material's cutoff is discarded.
-float4 sceneShade<S : ISceneSurface>(S s, SceneFrame f, SceneMaterial m, SceneVaryings v, float uvLod, bool alphaMask) {
+SceneOutput sceneShade<S : ISceneSurface>(S s, SceneFrame f, SceneMaterial m, SceneVaryings v, float uvLod, bool alphaMask) {
+	ScenePoint p;
+	p.clip = v.clip;
+	p.world = v.world;
+	p.normal = v.normal;
+	p.tangent = v.tangent;
+	p.uv = v.uv;
+	return sceneShadePoint(s, f, m, p, uvLod, alphaMask);
+}
+
+SceneOutput sceneShadePoint<S : ISceneSurface>(S s, SceneFrame f, SceneMaterial m, ScenePoint v, float uvLod, bool alphaMask) {
 	let baseTexel = s.sample(kSceneBaseColor, v.uv, sceneLod(uvLod, m.textureLog2Size & 0xffu));
 	let alpha = baseTexel.a * m.baseColor.a;
 	if(alphaMask && alpha < m.alphaCutoff) discard;
-	let base = sceneToLinear(baseTexel.rgb) * m.baseColor.rgb;
-	let normalTexel = s.sample(kSceneNormal, v.uv, sceneLod(uvLod, (m.textureLog2Size >> 8) & 0xffu)).xyz * 2.0 - 1.0;
+	let base = ((m.flags & kSceneBaseColorLinear) != 0 ? baseTexel.rgb : sceneToLinear(baseTexel.rgb)) * m.baseColor.rgb;
+	// Only x and y are read: z is rebuilt from them, as unit length makes it, since some maps (Bistro's) leave blue empty
+	var normalTexel = s.sample(kSceneNormal, v.uv, sceneLod(uvLod, (m.textureLog2Size >> 8) & 0xffu)).xyz * 2.0 - 1.0;
+	if((m.flags & kSceneNormalGreenDown) != 0) normalTexel.y = -normalTexel.y;
+	normalTexel.z = sqrt(saturate(1.0 - dot(normalTexel.xy, normalTexel.xy)));
 	let mr = s.sample(kSceneMetalRough, v.uv, sceneLod(uvLod, (m.textureLog2Size >> 16) & 0xffu));
 	let roughness = clamp(mr.g * m.roughness, 0.05, 1.0);
 	let metallic = saturate(mr.b * m.metallic);
@@ -163,6 +283,18 @@ float4 sceneShade<S : ISceneSurface>(S s, SceneFrame f, SceneMaterial m, SceneVa
 	let diffuse = (1.0 - fresnel) * (1.0 - metallic) * base / kScenePi;
 
 	let shadow = nl > 0.0 ? sceneShadow(s, f, v.world, nGeom) : 0.0;
-	let lit = (diffuse + specular) * f.sunColor.rgb * nl * shadow + f.ambient.rgb * base * (1.0 - 0.5 * metallic);
-	return float4(sceneTonemap(lit), 1.0);
+	let direct = (diffuse + specular) * f.sunColor.rgb * nl * shadow;
+
+	// The sky: diffuse from its irradiance, specular from its prefiltered levels by the split sum
+	let occlusion = (m.flags & kSceneOcclusionInRed) != 0 ? mr.r : 1.0;
+	let envBrdf = sceneEnvBrdf(roughness, nv);
+	let specularScale = f0 * envBrdf.x + envBrdf.y;
+	let prefiltered = s.environment(sceneDirToUv(reflect(-view, n)), roughness * f.effects.w).rgb;
+	let ambient = ((1.0 - specularScale) * (1.0 - metallic) * base * sceneShIrradiance(f, n) / kScenePi + prefiltered * specularScale)
+		* f.lighting.y * occlusion;
+
+	// Fog toward the sky's color at the horizon
+	let fog = 1.0 - exp(-f.lighting.w * length(f.cameraPos.xyz - v.world));
+	let viewDepth = dot(f.view[2], float4(v.world, 1.0));
+	return sceneOutput(lerp(direct + ambient, f.ambient.rgb, fog), ambient * (1.0 - fog), viewDepth);
 }

@@ -5,8 +5,9 @@
 // Node transforms are baked into the vertices, every primitive becomes one draw into a single
 // vertex and index buffer, and every material ends up with all three of its textures: a missing one
 // points at a 1x1 default (white for base color and metallic-roughness, a flat normal for normals).
-// Textures are decoded to RGBA8 at full size only; each backend makes the mip chain the way its API
-// usually does (kMipCount levels down to 1x1).
+// JPEG and PNG textures are decoded to RGBA8 at full size only; each backend makes the mip chain the
+// way its API usually does (kMipCount levels down to 1x1). KTX2 textures (Bistro's BC7) instead keep
+// the format and every mip level the file holds, uploaded as they are with no mips generated.
 
 #include <array>
 #include <cstdint>
@@ -24,7 +25,11 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 48);
 
-enum MaterialFlags : uint32_t { kAlphaMask = 1, kDoubleSided = 2 };
+// kBaseColorLinear: the base color texture is in an sRGB format the sampler already decodes, so the
+// shading must not decode it again. kOcclusionInRed: the metallic-roughness texture is a packed
+// occlusion/roughness/metalness one, with ambient occlusion in red. kNormalGreenDown: the normal map
+// follows DirectX's convention (+green down the image) rather than glTF's, as Bistro's do.
+enum MaterialFlags : uint32_t { kAlphaMask = 1, kDoubleSided = 2, kBaseColorLinear = 4, kOcclusionInRed = 8, kNormalGreenDown = 16 };
 
 // 48 bytes, as the shaders read it
 struct Material {
@@ -47,8 +52,13 @@ struct Draw {
 
 struct Texture {
 	uint32_t width = 0, height = 0;
-	bool srgb = false;           // decoded in the shader, so every texture is RGBA8 UNORM on the GPU
-	std::vector<uint8_t> rgba;   // mip 0, tightly packed
+	bool srgb = false;           // used as base color; for RGBA8 decoded in the shader, so it stays UNORM on the GPU
+	std::vector<uint8_t> rgba;   // RGBA8 mip 0, tightly packed; empty for a KTX2 texture
+	// A KTX2 texture's VkFormat (the file says whether it is sRGB) and its levels, levels[0] full size,
+	// each in rows of blocks as nab::ktx2::Image holds them; 0 and empty for an RGBA8 one
+	uint32_t vk_format = 0;
+	std::vector<std::vector<uint8_t>> levels;
+	bool compressed() const { return vk_format != 0; }
 };
 
 struct Scene {

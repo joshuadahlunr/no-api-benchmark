@@ -2,6 +2,7 @@
 add_library(nab-harness STATIC
 	src/main.cpp
 	src/host_info.cpp
+	src/ktx2.cpp
 	src/verify.cpp
 	tests/common.cpp
 	tests/compute_plan.cpp
@@ -10,6 +11,7 @@ add_library(nab-harness STATIC
 	tests/scene.cpp
 	tests/sponza.cpp
 	tests/drawcalls.cpp
+	tests/environment.cpp
 	tests/kernels.cpp
 	tests/microbenchmarks.cpp
 )
@@ -17,7 +19,7 @@ target_include_directories(nab-harness
 	PUBLIC include
 	PRIVATE src ${PROJECT_SOURCE_DIR}/third_party/stb ${PROJECT_SOURCE_DIR}/third_party/cgltf)
 find_package(Threads REQUIRED)
-target_link_libraries(nab-harness PRIVATE Threads::Threads)
+target_link_libraries(nab-harness PRIVATE Threads::Threads libzstd_static)
 target_compile_definitions(nab-harness PRIVATE NAB_BUILD_TYPE="$<CONFIG>"
 	NAB_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NAB_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets/data")
 
