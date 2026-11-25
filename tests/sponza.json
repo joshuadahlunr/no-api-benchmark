@@ -1,0 +1,8 @@
+{
+  "test": "sponza",
+  "description": "Sponza (Khronos glTF), sun shadow pass + forward PBR pass at 16:9; needs assets/fetch.py sponza",
+  "warmup": 20,
+  "frames": 200,
+  "reference_backend": "vulkan",
+  "matrix": {"height": [1080]}
+}

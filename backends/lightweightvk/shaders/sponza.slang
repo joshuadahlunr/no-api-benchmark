@@ -1,0 +1,63 @@
+// LightweightVK bindings for sponza (shaders/common/scene_common.slang): vertices through vertex
+// input, and per draw a push constant block holding the frame constants' and the materials' device
+// addresses, the draw's material index, and the bindless indices of the shadow map and samplers.
+// The material names its textures by bindless index (lvk's texture handles' index()).
+
+import scene_common;
+import bindless;
+
+struct PushData {
+	SceneFrame* frame;
+	SceneMaterial* materials;
+	uint material;
+	uint shadowMap;
+	uint materialSampler;
+	uint shadowSampler;
+}
+[[vk::push_constant]] ConstantBuffer<PushData> pc;
+
+struct VertexIn {
+	float3 position : POSITION;
+	float3 normal : NORMAL;
+	float4 tangent : TANGENT;
+	float2 uv : TEXCOORD0;
+}
+
+struct BindlessSurface : ISceneSurface {
+	SceneMaterial material;
+
+	float4 sample(uint which, float2 uv, float lod) {
+		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
+		return kTextures2D[texture].SampleLevel(kSamplers[pc.materialSampler], uv, lod);
+	}
+	float4 shadow(float2 uv) { return kTextures2D[pc.shadowMap].SampleLevel(kSamplers[pc.shadowSampler], uv, 0.0); }
+}
+
+[shader("vertex")]
+SceneVaryings vsMain(VertexIn v) {
+	SceneVertex sv;
+	sv.position = v.position;
+	sv.normal = v.normal;
+	sv.tangent = v.tangent;
+	sv.uv = v.uv;
+	return sceneVertex(*pc.frame, sv);
+}
+
+[shader("vertex")]
+float4 vsShadow(float3 position : POSITION) : SV_Position { return sceneShadowVertex(*pc.frame, position); }
+
+[shader("fragment")]
+float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDepth(position.z); }
+
+float4 shade(SceneVaryings v, bool alphaMask) {
+	let lod = sceneUvLod(v.uv);
+	BindlessSurface s;
+	s.material = pc.materials[pc.material];
+	return sceneShade(s, *pc.frame, s.material, v, lod, alphaMask);
+}
+
+[shader("fragment")]
+float4 fsOpaque(SceneVaryings v) : SV_Target { return shade(v, false); }
+
+[shader("fragment")]
+float4 fsMasked(SceneVaryings v) : SV_Target { return shade(v, true); }

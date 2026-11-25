@@ -11,6 +11,7 @@ nab_add_backend(lightweightvk
 	pipeline_create.cpp
 	postprocess.cpp
 	resources.cpp
+	sponza.cpp
 )
 target_link_libraries(nab-lightweightvk PRIVATE LVKLibrary)
 set_target_properties(nab-lightweightvk PROPERTIES CXX_STANDARD 20)
@@ -29,6 +30,12 @@ nab_slang_spirv(nab-lightweightvk SOURCE shaders/postprocess.slang ENTRY fsStep 
 nab_slang_spirv(nab-lightweightvk SOURCE shaders/pipeline_create.slang ENTRY csSalted     STAGE compute  SYMBOL pipeline_create_cs NO_INVERT_Y)
 nab_slang_spirv(nab-lightweightvk SOURCE shaders/pipeline_create.slang ENTRY vsFullscreen STAGE vertex   SYMBOL pipeline_create_vs NO_INVERT_Y)
 nab_slang_spirv(nab-lightweightvk SOURCE shaders/pipeline_create.slang ENTRY fsSalted     STAGE fragment SYMBOL pipeline_create_fs NO_INVERT_Y)
-foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm)
+foreach(entry vsMain vsShadow)
+	nab_slang_spirv(nab-lightweightvk SOURCE shaders/sponza.slang ENTRY ${entry} STAGE vertex SYMBOL sponza_${entry} NO_INVERT_Y)
+endforeach()
+foreach(entry fsShadow fsOpaque fsMasked)
+	nab_slang_spirv(nab-lightweightvk SOURCE shaders/sponza.slang ENTRY ${entry} STAGE fragment SYMBOL sponza_${entry} NO_INVERT_Y)
+endforeach()
+foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
 	nab_slang_spirv(nab-lightweightvk SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel} NO_INVERT_Y)
 endforeach()

@@ -57,6 +57,7 @@ public:
 		if(test == transfer::kName) return noapi::create_transfer(ctx_, params);
 		if(test == postprocess::kName) return noapi::create_postprocess(ctx_, params);
 		if(test == pipeline_create::kName) return noapi::create_pipeline_create(ctx_, params);
+		if(test == sponza::kName) return noapi::create_sponza(ctx_, params);
 		throw Unsupported("noapi-webgpu backend does not implement '" + test + "'");
 	}
 

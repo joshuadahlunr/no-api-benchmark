@@ -1,5 +1,7 @@
 #include <nab/tests/compute_plan.h>
+#include <nab/tests/cornell.h>
 #include <nab/tests/dispatch_chain.h>
+#include <nab/tests/gpt2.h>
 #include <nab/tests/kernels.h>
 
 #include <algorithm>
@@ -21,14 +23,21 @@ const char* entry_name(Kernel kernel) {
 	case Kernel::SortHistogram: return "sortHistogram";
 	case Kernel::SortScatter: return "sortScatter";
 	case Kernel::Sgemm: return "sgemm";
+	case Kernel::PathTrace: return "pathTrace";
+	case Kernel::GptEmbed: return "gptEmbed";
+	case Kernel::GptLayerNorm: return "gptLayerNorm";
+	case Kernel::GptMatmul: return "gptMatmul";
+	case Kernel::GptMatvec: return "gptMatvec";
+	case Kernel::GptAttention: return "gptAttention";
+	case Kernel::GptLogits: return "gptLogits";
 	}
 	return "unknown";
 }
 
-bool is_2d(Kernel kernel) { return kernel == Kernel::Sgemm; }
+bool is_2d(Kernel kernel) { return kernel == Kernel::Sgemm || kernel == Kernel::PathTrace || kernel == Kernel::GptMatmul; }
 
 bool is_compute(const std::string& test) {
-	return test == dispatch_chain::kName || kernels::is_kernel(test);
+	return test == dispatch_chain::kName || kernels::is_kernel(test) || test == cornell::kName || test == gpt2::kName;
 }
 
 namespace {
@@ -59,6 +68,16 @@ Plan plan(const std::string& test, const Params& params) {
 			p.steps.push_back({c.dependent ? Kernel::ChainDependent : Kernel::ChainIndependent, {0, -1, -1, -1}, {i}, 1, 1,
 				c.dependent && i > 0});
 		p.result = 0;
+	} else if(test == gpt2::kName) {
+		p = gpt2::plan(gpt2::parse(params));
+	} else if(test == cornell::kName) {
+		auto c = cornell::parse(params);
+		auto scene = cornell::build(c.detail);
+		const uint64_t pixels = (uint64_t)c.size * c.size;
+		p.buffers = {{scene.nodes.size() * 4, scene.nodes}, {scene.triangles.size() * 4, scene.triangles}, {pixels * 4, {}}};
+		p.steps.push_back({Kernel::PathTrace, {0, 1, 2, -1}, {c.size, c.spp, c.bounces}, c.size / 16, c.size / 16, false});
+		p.result = 2;
+		p.result_bytes = pixels * 4;
 	} else {
 		auto c = kernels::parse(test, params);
 		const uint32_t n = c.n;

@@ -1,0 +1,62 @@
+// Raw Vulkan bindings for sponza (shaders/common/scene_common.slang): vertices through vertex input,
+// the frame constants, shadow map and samplers in set 0, a descriptor set per material with its
+// three textures in set 1, and the material's constants as push constants.
+
+import scene_common;
+
+[[vk::binding(0, 0)]] ConstantBuffer<SceneFrame> frame;
+[[vk::binding(1, 0)]] Texture2D<float4> shadowMap;
+[[vk::binding(2, 0)]] SamplerState shadowSampler;    // nearest, clamped
+[[vk::binding(3, 0)]] SamplerState materialSampler;  // linear, repeat
+[[vk::binding(0, 1)]] Texture2D<float4> baseColorTexture;
+[[vk::binding(1, 1)]] Texture2D<float4> normalTexture;
+[[vk::binding(2, 1)]] Texture2D<float4> metalRoughTexture;
+[[vk::push_constant]] ConstantBuffer<SceneMaterial> material;
+
+struct VertexIn {
+	float3 position : POSITION;
+	float3 normal : NORMAL;
+	float4 tangent : TANGENT;
+	float2 uv : TEXCOORD0;
+}
+
+struct Surface : ISceneSurface {
+	float4 sample(uint which, float2 uv, float lod) {
+		switch(which) {
+		case kSceneBaseColor: return baseColorTexture.SampleLevel(materialSampler, uv, lod);
+		case kSceneNormal: return normalTexture.SampleLevel(materialSampler, uv, lod);
+		default: return metalRoughTexture.SampleLevel(materialSampler, uv, lod);
+		}
+	}
+	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
+}
+
+[shader("vertex")]
+SceneVaryings vsMain(VertexIn v) {
+	SceneVertex sv;
+	sv.position = v.position;
+	sv.normal = v.normal;
+	sv.tangent = v.tangent;
+	sv.uv = v.uv;
+	return sceneVertex(frame, sv);
+}
+
+[shader("vertex")]
+float4 vsShadow(float3 position : POSITION) : SV_Position { return sceneShadowVertex(frame, position); }
+
+[shader("fragment")]
+float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDepth(position.z); }
+
+[shader("fragment")]
+float4 fsOpaque(SceneVaryings v) : SV_Target {
+	let lod = sceneUvLod(v.uv);
+	Surface s;
+	return sceneShade(s, frame, material, v, lod, false);
+}
+
+[shader("fragment")]
+float4 fsMasked(SceneVaryings v) : SV_Target {
+	let lod = sceneUvLod(v.uv);
+	Surface s;
+	return sceneShade(s, frame, material, v, lod, true);
+}

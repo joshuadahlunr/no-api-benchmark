@@ -14,6 +14,7 @@
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
+#include <stb_image.h>
 
 #include <chrono>
 #include <cstdio>
@@ -67,6 +68,7 @@ struct Options {
 	uint64_t frames = 1000;
 	std::string out;
 	std::string dump_image;
+	std::string reference;
 	bool samples = false;
 	bool verify = true;
 	bool list = false;
@@ -84,6 +86,8 @@ struct Options {
 		"  --validation         enable API validation (results are marked invalid)\n"
 		"  --samples            include every per-frame sample in the JSON\n"
 		"  --dump-image FILE    write the final render target as PNG\n"
+		"  --reference FILE     PNG the final image is compared with, for tests verified against\n"
+		"                       another backend's output (run_all.py passes raw Vulkan's)\n"
 		"  --no-verify          skip verifying the final image\n",
 		argv0);
 	std::exit(code);
@@ -113,6 +117,7 @@ Options parse_args(int argc, char** argv) {
 		else if(a == "--validation") o.backend.validation = true;
 		else if(a == "--samples") o.samples = true;
 		else if(a == "--dump-image") o.dump_image = next();
+		else if(a == "--reference") o.reference = next();
 		else if(a == "--no-verify") o.verify = false;
 		else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); usage(argv[0], 1); }
 	}
@@ -220,7 +225,15 @@ int main(int argc, char** argv) {
 			if(!opts.dump_image.empty())
 				stbi_write_png(opts.dump_image.c_str(), (int)image.width, (int)image.height, 4, image.rgba.data(), (int)image.width * 4);
 			if(opts.verify) {
-				auto v = nab::verify(opts.test, opts.params, image);
+				nab::Image reference;
+				if(!opts.reference.empty()) {
+					int w, h, n;
+					stbi_uc* px = stbi_load(opts.reference.c_str(), &w, &h, &n, 4);
+					if(!px) throw std::runtime_error("cannot read --reference " + opts.reference);
+					reference = {(uint32_t)w, (uint32_t)h, std::vector<uint8_t>(px, px + (size_t)w * h * 4)};
+					stbi_image_free(px);
+				}
+				auto v = nab::verify(opts.test, opts.params, image, opts.reference.empty() ? nullptr : &reference);
 				r.verified = v.ok;
 				r.detail = v.detail;
 				if(!v.ok) r.status = "verify_failed";

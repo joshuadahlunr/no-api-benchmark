@@ -66,3 +66,80 @@ void sortScatter(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io;
 
 [shader("compute")] [numthreads(16, 16, 1)]
 void sgemm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; sgemmKernel(io, t, g); }
+
+// The path tracer reads whole nodes and triangles (IPathTraceIO), so its first two slots are also
+// declared as buffers of those structs; only the pathTrace entry point uses these.
+[[vk::binding(0, 0)]] RWStructuredBuffer<PtNode> ptNodes;
+[[vk::binding(1, 0)]] RWStructuredBuffer<PtTri> ptTris;
+
+struct BoundPathTraceIO : IPathTraceIO {
+	PtNode node(uint index) { return ptNodes[index]; }
+	PtTri tri(uint index) { return ptTris[index]; }
+	void store(uint index, uint value) { slot2[index] = value; }
+	uint param(uint k) { return params.p[k]; }
+}
+
+[shader("compute")] [numthreads(16, 16, 1)]
+void pathTrace(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundPathTraceIO io; pathTraceKernel(io, t, g); }
+
+// GPT-2 reads and writes float4s and floats (IGptIO), so each slot is also declared as a buffer of
+// float4s; only the gpt* entry points use these. WGSL lets an entry point reach a binding through one
+// variable only, so the odd scalar access is a component of one of those.
+[[vk::binding(0, 0)]] RWStructuredBuffer<float4> gptV0;
+[[vk::binding(1, 0)]] RWStructuredBuffer<float4> gptV1;
+[[vk::binding(2, 0)]] RWStructuredBuffer<float4> gptV2;
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> gptV3;
+
+struct BoundGptIO : IGptIO {
+	float4 load4(uint slot, uint index) {
+		switch(slot) {
+		case 0: return gptV0[index];
+		case 1: return gptV1[index];
+		case 2: return gptV2[index];
+		default: return gptV3[index];
+		}
+	}
+	void store4(uint slot, uint index, float4 value) {
+		switch(slot) {
+		case 0: gptV0[index] = value; break;
+		case 1: gptV1[index] = value; break;
+		case 2: gptV2[index] = value; break;
+		default: gptV3[index] = value; break;
+		}
+	}
+	float load(uint slot, uint index) {
+		switch(slot) {
+		case 0: return gptV0[index >> 2][index & 3];
+		case 1: return gptV1[index >> 2][index & 3];
+		case 2: return gptV2[index >> 2][index & 3];
+		default: return gptV3[index >> 2][index & 3];
+		}
+	}
+	void store(uint slot, uint index, float value) {
+		switch(slot) {
+		case 0: gptV0[index >> 2][index & 3] = value; break;
+		case 1: gptV1[index >> 2][index & 3] = value; break;
+		case 2: gptV2[index >> 2][index & 3] = value; break;
+		default: gptV3[index >> 2][index & 3] = value; break;
+		}
+	}
+	uint param(uint k) { return params.p[k]; }
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptEmbed(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptEmbedKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptLayerNorm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptLayerNormKernel(io, t, g); }
+
+[shader("compute")] [numthreads(16, 16, 1)]
+void gptMatmul(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptMatmulKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptMatvec(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptMatvecKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptAttention(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptAttentionKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptLogits(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptLogitsKernel(io, t, g); }

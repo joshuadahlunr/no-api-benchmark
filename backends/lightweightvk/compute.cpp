@@ -17,6 +17,13 @@
 #include <kernel_scanBlockInPlace.h>
 #include <kernel_scanSums.h>
 #include <kernel_sgemm.h>
+#include <kernel_pathTrace.h>
+#include <kernel_gptEmbed.h>
+#include <kernel_gptLayerNorm.h>
+#include <kernel_gptMatmul.h>
+#include <kernel_gptMatvec.h>
+#include <kernel_gptAttention.h>
+#include <kernel_gptLogits.h>
 #include <kernel_sortHistogram.h>
 #include <kernel_sortScatter.h>
 
@@ -45,6 +52,13 @@ Spirv kernel_spirv(compute::Kernel k) {
 	case K::SortHistogram: return {kernel_sortHistogram, sizeof kernel_sortHistogram};
 	case K::SortScatter: return {kernel_sortScatter, sizeof kernel_sortScatter};
 	case K::Sgemm: return {kernel_sgemm, sizeof kernel_sgemm};
+	case K::PathTrace: return {kernel_pathTrace, sizeof kernel_pathTrace};
+	case K::GptEmbed: return {kernel_gptEmbed, sizeof kernel_gptEmbed};
+	case K::GptLayerNorm: return {kernel_gptLayerNorm, sizeof kernel_gptLayerNorm};
+	case K::GptMatmul: return {kernel_gptMatmul, sizeof kernel_gptMatmul};
+	case K::GptMatvec: return {kernel_gptMatvec, sizeof kernel_gptMatvec};
+	case K::GptAttention: return {kernel_gptAttention, sizeof kernel_gptAttention};
+	case K::GptLogits: return {kernel_gptLogits, sizeof kernel_gptLogits};
 	}
 	throw std::logic_error("unknown kernel");
 }

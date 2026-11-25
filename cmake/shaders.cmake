@@ -32,6 +32,7 @@ function(nab_slang_spirv target)
 			-target spirv -profile spirv_1_5 ${invert_y}
 			-entry "${A_ENTRY}" -stage "${A_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
+			-warnings-disable 39001  # explicit binding overlap: kernels.slang aliases a slot as two buffer types on purpose
 			-o "${spv}"
 		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spv} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
 		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"
@@ -60,6 +61,7 @@ function(nab_slang_wgsl target)
 			-target wgsl -profile glsl_450
 			-entry "${A_ENTRY}" -stage "${A_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
+			-warnings-disable 39001
 			-o "${wgsl}"
 		COMMAND "${CMAKE_COMMAND}" -DINPUT=${wgsl} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
 		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"

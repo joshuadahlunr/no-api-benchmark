@@ -47,10 +47,12 @@ public:
 		add_module("kernels_common", embedded(kernels_common_src));
 		add_module("kernels_noapi", embedded(kernels_noapi_src));
 		for(auto k: plan_.kernels) {
+			const bool gpt = k >= compute::Kernel::GptEmbed && k <= compute::Kernel::GptLogits;
+			const char* io = k == compute::Kernel::PathTrace ? "RootPathTraceIO" : gpt ? "RootGptIO" : "RootIO";
 			auto source = std::format(
 				"import noapi;\nimport kernels_noapi;\n[shader(\"compute\")] [numthreads({})]\n"
-				"void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {{ RootIO io = RootIO(); {}Kernel(io, t, g); }}\n",
-				compute::is_2d(k) ? "16, 16, 1" : "256, 1, 1", compute::entry_name(k));
+				"void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {{ {} io = {}(); {}Kernel(io, t, g); }}\n",
+				compute::is_2d(k) ? "16, 16, 1" : "256, 1, 1", io, io, compute::entry_name(k));
 			pipelines_[(int)k] = gpuCreateComputePipeline(q_, slang_bytes(source));
 			if(!pipelines_[(int)k]) throw std::runtime_error(std::string("gpuCreateComputePipeline failed for ") + compute::entry_name(k));
 		}

@@ -22,6 +22,13 @@
 #include <kernel_scanBlockInPlace.h>
 #include <kernel_scanSums.h>
 #include <kernel_sgemm.h>
+#include <kernel_pathTrace.h>
+#include <kernel_gptEmbed.h>
+#include <kernel_gptLayerNorm.h>
+#include <kernel_gptMatmul.h>
+#include <kernel_gptMatvec.h>
+#include <kernel_gptAttention.h>
+#include <kernel_gptLogits.h>
 #include <kernel_sortHistogram.h>
 #include <kernel_sortScatter.h>
 
@@ -48,6 +55,13 @@ WGPUStringView kernel_wgsl(compute::Kernel k) {
 	case K::SortHistogram: return text(kernel_sortHistogram);
 	case K::SortScatter: return text(kernel_sortScatter);
 	case K::Sgemm: return text(kernel_sgemm);
+	case K::PathTrace: return text(kernel_pathTrace);
+	case K::GptEmbed: return text(kernel_gptEmbed);
+	case K::GptLayerNorm: return text(kernel_gptLayerNorm);
+	case K::GptMatmul: return text(kernel_gptMatmul);
+	case K::GptMatvec: return text(kernel_gptMatvec);
+	case K::GptAttention: return text(kernel_gptAttention);
+	case K::GptLogits: return text(kernel_gptLogits);
 	}
 	throw std::logic_error("unknown kernel");
 }

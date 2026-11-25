@@ -64,3 +64,69 @@ void sortScatter(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerIO i
 
 [shader("compute")] [numthreads(16, 16, 1)]
 void sgemm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerIO io; sgemmKernel(io, t, g); }
+
+// The path tracer reads whole nodes and triangles (IPathTraceIO), so its push constants type the
+// first two pointers as those structs; only the pathTrace entry point uses this block.
+struct PathTracePush {
+	PtNode* nodes;
+	PtTri* tris;
+	uint* output;
+	uint* unused;
+	uint4 p;
+}
+[[vk::push_constant]] ConstantBuffer<PathTracePush> ptPc;
+
+struct PointerPathTraceIO : IPathTraceIO {
+	PtNode node(uint index) { return ptPc.nodes[index]; }
+	PtTri tri(uint index) { return ptPc.tris[index]; }
+	void store(uint index, uint value) { ptPc.output[index] = value; }
+	uint param(uint k) { return ptPc.p[k]; }
+}
+
+[shader("compute")] [numthreads(16, 16, 1)]
+void pathTrace(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerPathTraceIO io; pathTraceKernel(io, t, g); }
+
+// GPT-2 reads and writes float4s and floats (IGptIO): the same four pointers, typed float4, with
+// the scalar accesses cast from them; only the gpt* entry points use this block.
+struct GptPush {
+	float4* slot0;
+	float4* slot1;
+	float4* slot2;
+	float4* slot3;
+	uint4 p;
+}
+[[vk::push_constant]] ConstantBuffer<GptPush> gptPc;
+
+struct PointerGptIO : IGptIO {
+	float4* ptr(uint slot) {
+		switch(slot) {
+		case 0: return gptPc.slot0;
+		case 1: return gptPc.slot1;
+		case 2: return gptPc.slot2;
+		default: return gptPc.slot3;
+		}
+	}
+	float4 load4(uint slot, uint index) { return ptr(slot)[index]; }
+	void store4(uint slot, uint index, float4 value) { ptr(slot)[index] = value; }
+	float load(uint slot, uint index) { return ((float*)ptr(slot))[index]; }
+	void store(uint slot, uint index, float value) { ((float*)ptr(slot))[index] = value; }
+	uint param(uint k) { return gptPc.p[k]; }
+}
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptEmbed(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptEmbedKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptLayerNorm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptLayerNormKernel(io, t, g); }
+
+[shader("compute")] [numthreads(16, 16, 1)]
+void gptMatmul(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptMatmulKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptMatvec(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptMatvecKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptAttention(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptAttentionKernel(io, t, g); }
+
+[shader("compute")] [numthreads(256, 1, 1)]
+void gptLogits(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { PointerGptIO io; gptLogitsKernel(io, t, g); }

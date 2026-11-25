@@ -9,12 +9,13 @@ function(nab_noapi_tests target)
 		${dir}/drawcalls.cpp
 		${dir}/graphics.cpp
 		${dir}/resources.cpp
+		${dir}/sponza.cpp
 	)
 	target_include_directories(${target} PRIVATE ${dir})
-	foreach(module drawcalls_common nab_common kernels_common postprocess_common salted_common)
+	foreach(module drawcalls_common nab_common kernels_common postprocess_common salted_common scene_common)
 		nab_embed_text(${target} SOURCE ${NAB_SHADER_COMMON_DIR}/${module}.slang SYMBOL ${module}_src)
 	endforeach()
-	foreach(module drawcalls_noapi drawcalls_vs_native drawcalls_vs_indirect drawcalls_fs kernels_noapi binding_changes_noapi postprocess_noapi)
+	foreach(module drawcalls_noapi drawcalls_vs_native drawcalls_vs_indirect drawcalls_fs kernels_noapi binding_changes_noapi postprocess_noapi sponza_noapi)
 		nab_embed_text(${target} SOURCE ${dir}/shaders/${module}.slang SYMBOL ${module}_src)
 	endforeach()
 endfunction()

@@ -1,0 +1,7 @@
+{
+  "test": "cornell",
+  "description": "Cornell box, compute path tracer over a software BVH; detail subdivides the icosphere (~60, ~1.3k, ~82k triangles)",
+  "warmup": 5,
+  "frames": 50,
+  "matrix": {"detail": [0, 3, 6]}
+}

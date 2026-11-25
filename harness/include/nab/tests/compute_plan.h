@@ -1,5 +1,5 @@
 #pragma once
-// The compute tests (dispatch_chain and the kernels in nab/tests/kernels.h) as a list of dispatches,
+// The compute tests (dispatch_chain, the kernels in nab/tests/kernels.h, the cornell path tracer and gpt2) as a list of dispatches,
 // built once here so every backend runs exactly the same sequence. A backend creates the buffers,
 // one pipeline per kernel used, and whatever per-dispatch binding state its API needs, all at setup;
 // a frame then records the steps in order.
@@ -31,12 +31,19 @@ enum class Kernel {
 	SortHistogram,
 	SortScatter,
 	Sgemm,
+	PathTrace,
+	GptEmbed,
+	GptLayerNorm,
+	GptMatmul,
+	GptMatvec,
+	GptAttention,
+	GptLogits,
 };
-inline constexpr uint32_t kKernelCount = (uint32_t)Kernel::Sgemm + 1;
+inline constexpr uint32_t kKernelCount = (uint32_t)Kernel::GptLogits + 1;
 
 // The Slang entry point name, which is also the function name in kernels_common.slang
 const char* entry_name(Kernel kernel);
-// Workgroup shape the entry point declares: 256 x 1 x 1, or 16 x 16 x 1 for sgemm
+// Workgroup shape the entry point declares: 256 x 1 x 1, or 16 x 16 x 1 for sgemm, pathTrace and gptMatmul
 bool is_2d(Kernel kernel);
 
 inline constexpr uint32_t kSlots = 4;

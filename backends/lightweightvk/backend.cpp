@@ -23,6 +23,7 @@ public:
 		if(test == transfer::kName) return lvkb::create_transfer(ctx_, params);
 		if(test == postprocess::kName) return lvkb::create_postprocess(ctx_, params);
 		if(test == pipeline_create::kName) return lvkb::create_pipeline_create(ctx_, params);
+		if(test == sponza::kName) return lvkb::create_sponza(ctx_, params);
 		throw Unsupported("lightweightvk backend does not implement '" + test + "'");
 	}
 

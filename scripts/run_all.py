@@ -263,7 +263,12 @@ def main() -> int:
         specs = {t: specs[t] for t in args.tests}
 
     repeats = 1 if args.quick else args.repeats
-    jobs = [(backend, name, params) for name, spec in specs.items() for params in expand(spec) for backend in backends]
+    # Tests verified against another backend's image ("reference_backend") run that backend first in
+    # each configuration, so the others can be handed the image it just rendered
+    def ordered(spec):
+        ref = spec.get("reference_backend")
+        return sorted(backends, key=lambda b: b != ref) if ref else list(backends)
+    jobs = [(backend, name, params) for name, spec in specs.items() for params in expand(spec) for backend in ordered(spec)]
     total = len(jobs) * repeats
     print(f"{len(backends)} backend(s), {len(specs)} test(s), {len(jobs)} configurations x {repeats} repeats = {total} runs")
 
@@ -308,6 +313,15 @@ def main() -> int:
                        "--out", str(out_json)]
                 for k, v in params.items():
                     cmd += ["--param", f"{k}={v}"]
+                ref_backend = spec.get("reference_backend")
+                if ref_backend:
+                    ref_png = Path(tmp) / ("ref-" + name + "-" + "-".join(f"{k}={v}" for k, v in params.items()) + ".png")
+                    if backend == ref_backend:
+                        ref_png.unlink(missing_ok=True)
+                        cmd += ["--dump-image", str(ref_png)]
+                    elif ref_png.exists():
+                        cmd += ["--reference", str(ref_png)]
+                    # without it (reference backend not run, or failed), the test falls back on its committed reference
                 if args.device:
                     cmd += ["--device", args.device]
                 done += 1

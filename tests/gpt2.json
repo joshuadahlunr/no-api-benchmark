@@ -1,0 +1,9 @@
+{
+  "test": "gpt2",
+  "description": "GPT-2 124M fp32: a prefill of `tokens` prompt tokens, then one decode step against the KV cache, checked against Hugging Face logits",
+  "warmup": 5,
+  "frames": 50,
+  "matrix": {
+    "tokens": [64]
+  }
+}

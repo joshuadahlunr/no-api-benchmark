@@ -27,6 +27,7 @@ public:
 		if(test == transfer::kName) return vk::create_transfer(ctx_, params);
 		if(test == postprocess::kName) return vk::create_postprocess(ctx_, params);
 		if(test == pipeline_create::kName) return vk::create_pipeline_create(ctx_, params);
+		if(test == sponza::kName) return vk::create_sponza(ctx_, params);
 		throw Unsupported("vulkan backend does not implement '" + test + "'");
 	}
 
