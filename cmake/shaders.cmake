@@ -72,6 +72,38 @@ function(nab_slang_wgsl target)
 	target_include_directories(${target} PRIVATE "${out_dir}")
 endfunction()
 
+# nab_slang_spirv_nga(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier>)
+#
+# Compiles one entry point for sebbbi/NoGraphicsAPI's Vulkan 1.4 descriptor-heap ABI
+# (see third_party/NoGraphicsAPI/docs/slang.md), with the same -O3 and Y-inversion as raw Vulkan.
+function(nab_slang_spirv_nga target)
+	cmake_parse_arguments(A "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
+	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+	set(spv "${out_dir}/${A_SYMBOL}.spv")
+	set(hdr "${out_dir}/${A_SYMBOL}.h")
+	file(GLOB common_sources CONFIGURE_DEPENDS "${NAB_SHADER_COMMON_DIR}/*.slang")
+	add_custom_command(
+		OUTPUT "${spv}" "${hdr}"
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
+		COMMAND "${NAB_SLANGC}" "${src}"
+			-target spirv -profile spirv_1_5 -O3 -emit-spirv-directly
+			-fvk-use-entrypoint-name -fvk-use-c-layout -matrix-layout-row-major
+			-capability spvDescriptorHeapEXT -fvk-invert-y
+			-entry "${A_ENTRY}" -stage "${A_STAGE}"
+			-I "${NAB_SHADER_COMMON_DIR}"
+			-I "${PROJECT_SOURCE_DIR}/third_party/NoGraphicsAPI/include"
+			-warnings-disable 39001
+			-o "${spv}"
+		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spv} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
+		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"
+		COMMENT "slangc (nga) ${A_ENTRY} (${A_STAGE}) -> ${A_SYMBOL}.spv"
+		VERBATIM
+	)
+	target_sources(${target} PRIVATE "${hdr}")
+	target_include_directories(${target} PRIVATE "${out_dir}")
+endfunction()
+
 # nab_embed_text(<target> SOURCE <file> SYMBOL <identifier>)
 #
 # Embeds a source file as-is (for frameworks that compile shaders at runtime) in <SYMBOL>.h as

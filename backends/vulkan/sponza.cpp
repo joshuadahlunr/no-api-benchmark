@@ -102,8 +102,10 @@ public:
 		shadow_depth_ = create_target(cfg_.shadow_size, cfg_.shadow_size, kDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 		color_ = ctx_.create_render_target(cfg_.width, cfg_.height, kColor);
 		depth_ = create_target(cfg_.width, cfg_.height, kDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, cfg_.samples);
-		hdr_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
-		ambient_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
+		if(cfg_.samples > 1) {  // at 1x the main pass renders straight into hdr_ and ambient_
+			hdr_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
+			ambient_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
+		}
 		const VkImageUsageFlags post_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 		hdr_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
 		ambient_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
@@ -135,7 +137,7 @@ public:
 			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
 			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
 			.anisotropyEnable = ctx_.features.samplerAnisotropy ? VK_TRUE : VK_FALSE,
-			.maxAnisotropy = ctx_.features.samplerAnisotropy ? std::min(16.0f, ctx_.properties.limits.maxSamplerAnisotropy) : 1.0f,
+			.maxAnisotropy = ctx_.features.samplerAnisotropy ? std::min((float)sponza::kMaxAnisotropy, ctx_.properties.limits.maxSamplerAnisotropy) : 1.0f,
 			.maxLod = VK_LOD_CLAMP_NONE};
 		NAB_VK(vkCreateSampler(ctx_.device, &linear, nullptr, &material_sampler_));
 
@@ -149,12 +151,13 @@ public:
 		};
 		VkDescriptorSetLayoutCreateInfo frame_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = frame_bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &frame_info, nullptr, &set_layouts_[0]));
-		VkDescriptorSetLayoutBinding material_bindings[3]{
+		VkDescriptorSetLayoutBinding material_bindings[4]{
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 			{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 			{2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+			{3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 		};
-		VkDescriptorSetLayoutCreateInfo material_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 3, .pBindings = material_bindings};
+		VkDescriptorSetLayoutCreateInfo material_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = material_bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &material_info, nullptr, &set_layouts_[1]));
 		VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material)};
 		VkPipelineLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = set_layouts_,
@@ -184,7 +187,7 @@ public:
 		const uint32_t sets = 1 + kPostPasses + (uint32_t)materials_.size();
 		VkDescriptorPoolSize sizes[3]{
 			{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 + kPostPasses},
-			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPasses + 3 * (uint32_t)materials_.size()},
+			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPasses + 4 * (uint32_t)materials_.size()},
 			{VK_DESCRIPTOR_TYPE_SAMPLER, 2 + kPostPasses},
 		};
 		VkDescriptorPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = sets, .poolSizeCount = 3, .pPoolSizes = sizes};
@@ -207,15 +210,15 @@ public:
 		}
 		for(auto& m: materials_) {
 			VkDescriptorSet set = allocate(set_layouts_[1]);
-			const uint32_t which[3] = {m.base_color_texture, m.normal_texture, m.metal_rough_texture};
-			VkDescriptorImageInfo images[3];
-			VkWriteDescriptorSet writes[3];
-			for(uint32_t k = 0; k < 3; ++k) {
+			const uint32_t which[4] = {m.base_color_texture, m.normal_texture, m.metal_rough_texture, m.emissive_texture};
+			VkDescriptorImageInfo images[4];
+			VkWriteDescriptorSet writes[4];
+			for(uint32_t k = 0; k < 4; ++k) {
 				images[k] = {.imageView = textures_[which[k]].view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 				writes[k] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = k, .descriptorCount = 1,
 					.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &images[k]};
 			}
-			vkUpdateDescriptorSets(ctx_.device, 3, writes, 0, nullptr);
+			vkUpdateDescriptorSets(ctx_.device, 4, writes, 0, nullptr);
 			material_sets_.push_back(set);
 		}
 
@@ -297,11 +300,15 @@ public:
 			image_barrier(cmd, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
 				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		for(VkImage image: {hdr_msaa_.image, ambient_msaa_.image})
-			image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-		begin(cmd, {{hdr_msaa_.view, hdr_.view}, {ambient_msaa_.view, ambient_.view}}, depth_.view, cfg_.width, cfg_.height);
+		if(cfg_.samples > 1) {
+			for(VkImage image: {hdr_msaa_.image, ambient_msaa_.image})
+				image_barrier(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			begin(cmd, {{hdr_msaa_.view, hdr_.view}, {ambient_msaa_.view, ambient_.view}}, depth_.view, cfg_.width, cfg_.height);
+		} else {
+			begin(cmd, {{hdr_.view, VK_NULL_HANDLE}, {ambient_.view, VK_NULL_HANDLE}}, depth_.view, cfg_.width, cfg_.height);
+		}
 		if(gpu_driven_) {
 			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gd_layout_, 0, 1, &gd_set_, 0, nullptr);
 			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gd_opaque_);

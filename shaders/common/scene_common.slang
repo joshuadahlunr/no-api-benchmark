@@ -31,7 +31,7 @@ struct SceneVertex {
 	float2 uv;
 }
 
-// harness: scene::Material (48 bytes)
+// harness: scene::Material (64 bytes)
 struct SceneMaterial {
 	float4 baseColor;
 	uint baseTexture;
@@ -41,7 +41,9 @@ struct SceneMaterial {
 	float roughness;
 	float alphaCutoff;
 	uint flags;
-	uint textureLog2Size;
+	uint emissiveTexture;
+	float3 emissive;      // the emission's scale (0 for none)
+	uint padding;
 }
 
 static const uint kSceneAlphaMask = 1;
@@ -49,10 +51,12 @@ static const uint kSceneDoubleSided = 2;
 static const uint kSceneBaseColorLinear = 4;  // sampled from an sRGB format, already linear
 static const uint kSceneOcclusionInRed = 8;   // the metallic-roughness texture's red channel is ambient occlusion
 static const uint kSceneNormalGreenDown = 16; // the normal map is DirectX's way up
+static const uint kSceneEmissiveLinear = 32;  // the emissive texture is sampled from an sRGB format, already linear
 
 // Which of a material's textures ISceneSurface.sample reads
 static const uint kSceneBaseColor = 0;
 static const uint kSceneNormal = 1;
+static const uint kSceneEmissive = 3;  // only sampled for materials whose emissive isn't zero
 static const uint kSceneMetalRough = 2;
 
 struct SceneVaryings {
@@ -323,7 +327,6 @@ SceneOutput sceneShadePoint<S : ISceneSurface, F : ISceneFrame>(S s, F f, SceneM
 	let diffuse = (1.0 - fresnel) * (1.0 - metallic) * base / kScenePi;
 
 	let shadow = nl > 0.0 ? sceneShadow(s, f, v.world, nGeom) : 0.0;
-	let direct = (diffuse + specular) * f.getSunColor().rgb * nl * shadow;
 
 	// The sky: diffuse from its irradiance, specular from its prefiltered levels by the split sum
 	let occlusion = (m.flags & kSceneOcclusionInRed) != 0 ? mr.r : 1.0;
@@ -333,9 +336,17 @@ SceneOutput sceneShadePoint<S : ISceneSurface, F : ISceneFrame>(S s, F f, SceneM
 	let lighting = f.getLighting();
 	let ambient = ((1.0 - specularScale) * (1.0 - metallic) * base * sceneShIrradiance(f, n) / kScenePi + prefiltered * specularScale)
 		* lighting.y * occlusion;
+	let direct = (diffuse + specular) * f.getSunColor().rgb * nl * shadow;
+
+	// Emission, for materials that have any
+	float3 emission = 0.0;
+	if(any(m.emissive > 0.0)) {
+		let e = s.sample(kSceneEmissive, v.uv, uvGrad.xy, uvGrad.zw).rgb;
+		emission = ((m.flags & kSceneEmissiveLinear) != 0 ? e : sceneToLinear(e)) * m.emissive;
+	}
 
 	// Fog toward the sky's color at the horizon
 	let fog = 1.0 - exp(-lighting.w * length(camDelta));
 	let viewDepth = dot(f.getViewRow(2), float4(v.world, 1.0));
-	return sceneOutput(lerp(direct + ambient, f.getAmbient().rgb, fog), ambient * (1.0 - fog), viewDepth);
+	return sceneOutput(lerp(direct + ambient + emission, f.getAmbient().rgb, fog), ambient * (1.0 - fog), viewDepth);
 }

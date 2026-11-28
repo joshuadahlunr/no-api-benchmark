@@ -219,7 +219,7 @@ constexpr GpuSamplerDesc kMaterialSampler{
 	.mag_filter = FILTER_LINEAR,
 	.min_filter = FILTER_LINEAR,
 	.mip_filter = FILTER_LINEAR,
-	.max_anisotropy = 16,
+	.max_anisotropy = sponza::kMaxAnisotropy,
 };
 
 // KTX2 names its formats by VkFormat; no-api's compressed FORMATs follow the same order as Vulkan's
@@ -254,8 +254,10 @@ public:
 		shadow_depth_ = create(cfg_.shadow_size, cfg_.shadow_size, FORMAT_D32_FLOAT, USAGE_DEPTH_STENCIL_ATTACHMENT);
 		color_ = create_texture(q_, cfg_.width, cfg_.height, (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC));
 		depth_ = create(cfg_.width, cfg_.height, FORMAT_D32_FLOAT, USAGE_DEPTH_STENCIL_ATTACHMENT, 1, cfg_.samples);
-		hdr_msaa_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, cfg_.samples);
-		ambient_msaa_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, cfg_.samples);
+		if(cfg_.samples > 1) {  // at 1x the main pass renders straight into hdr_ and ambient_
+			hdr_msaa_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, cfg_.samples);
+			ambient_msaa_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, cfg_.samples);
+		}
 		const auto post_usage = (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_SAMPLED);
 		hdr_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, post_usage);
 		ambient_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, post_usage);
@@ -439,11 +441,14 @@ private:
 		finish_main_pass(cmd);
 	}
 
-	// Both targets multisampled and resolved: the radiance, and the ambient light and depth
+	// Both targets multisampled and resolved (or at 1x written directly): the radiance, and the ambient light and depth
 	void main_pass(GpuCommandBuffer* cmd) {
+		const bool msaa = cfg_.samples > 1;
 		GpuColorAttachment c[2] = {
-			{.texture = hdr_msaa_.texture, .resolveTexture = hdr_.texture, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_DONT_CARE, .clearValue = {0, 0, 0, 1}},
-			{.texture = ambient_msaa_.texture, .resolveTexture = ambient_.texture, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_DONT_CARE, .clearValue = {0, 0, 0, 1}},
+			{.texture = msaa ? hdr_msaa_.texture : hdr_.texture, .resolveTexture = msaa ? hdr_.texture : nullptr, .loadOp = LOAD_OP_CLEAR,
+				.storeOp = msaa ? STORE_OP_DONT_CARE : STORE_OP_STORE, .clearValue = {0, 0, 0, 1}},
+			{.texture = msaa ? ambient_msaa_.texture : ambient_.texture, .resolveTexture = msaa ? ambient_.texture : nullptr, .loadOp = LOAD_OP_CLEAR,
+				.storeOp = msaa ? STORE_OP_DONT_CARE : STORE_OP_STORE, .clearValue = {0, 0, 0, 1}},
 		};
 		GpuRenderPassDesc desc{.colorAttachments = {c, 2}};
 		desc.depthAttachment = {true, {.texture = depth_.texture, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_DONT_CARE, .clearValue = 1.0f}};

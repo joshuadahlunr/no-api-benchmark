@@ -59,7 +59,8 @@ struct BucketSurface : ISceneSurface {
 	SceneMaterial material;
 
 	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
-		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
+		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture
+			: which == kSceneEmissive ? material.emissiveTexture : material.metalRoughTexture;
 		return sampleSlot(textureSlots[texture], uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }

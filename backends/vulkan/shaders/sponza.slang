@@ -12,6 +12,7 @@ import scene_common;
 [[vk::binding(0, 1)]] Texture2D<float4> baseColorTexture;
 [[vk::binding(1, 1)]] Texture2D<float4> normalTexture;
 [[vk::binding(2, 1)]] Texture2D<float4> metalRoughTexture;
+[[vk::binding(3, 1)]] Texture2D<float4> emissiveTexture;
 [[vk::push_constant]] ConstantBuffer<SceneMaterial> material;
 
 struct VertexIn {
@@ -26,6 +27,7 @@ struct Surface : ISceneSurface {
 		switch(which) {
 		case kSceneBaseColor: return baseColorTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		case kSceneNormal: return normalTexture.SampleGrad(materialSampler, uv, ddx, ddy);
+		case kSceneEmissive: return emissiveTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		default: return metalRoughTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		}
 	}

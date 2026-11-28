@@ -47,7 +47,8 @@ struct IndexedSurface : ISceneSurface {
 	SceneMaterial material;
 
 	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
-		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
+		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture
+			: which == kSceneEmissive ? material.emissiveTexture : material.metalRoughTexture;
 		return textures[NonUniformResourceIndex(texture)].SampleGrad(materialSampler, uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
@@ -81,3 +82,4 @@ SceneOutput fsMasked(float4 position : SV_Position, float3 world : WORLDPOS, flo
 	nointerpolation uint draw : TEXCOORD1) {
 	return shade(bistroPoint(position, world, normal, tangent, uv), draw, true);
 }
+

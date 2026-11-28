@@ -29,7 +29,7 @@ struct SponzaRoot : IGpuLoadable {
 }
 
 GpuSamplerDesc materialSampler() {
-	return GpuSamplerDesc(ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, FILTER_LINEAR, FILTER_LINEAR, FILTER_LINEAR, 16u);
+	return GpuSamplerDesc(ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, FILTER_LINEAR, FILTER_LINEAR, FILTER_LINEAR, 4u);  // sponza::kMaxAnisotropy
 }
 GpuSamplerDesc shadowSampler() {
 	return GpuSamplerDesc(ADDRESS_MODE_CLAMP, ADDRESS_MODE_CLAMP, ADDRESS_MODE_CLAMP, FILTER_NEAREST, FILTER_NEAREST, FILTER_NEAREST);
@@ -41,7 +41,8 @@ struct HeapSurface : ISceneSurface {
 	uint skyTexture;
 
 	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
-		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
+		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture
+			: which == kSceneEmissive ? material.emissiveTexture : material.metalRoughTexture;
 		return gpuSample2DGrad(texture, gpuGetSamplerIndex(materialSampler()), uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return gpuSample(shadowMap, gpuGetSamplerIndex(shadowSampler()), float3(uv, 0.0), 0u, 0.0); }

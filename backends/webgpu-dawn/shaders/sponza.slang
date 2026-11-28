@@ -1,6 +1,6 @@
 // Raw WebGPU bindings for sponza (shaders/common/scene_common.slang): vertices through vertex
 // buffers, the frame constants, shadow map, samplers and sky in group 0, and a bind group per material
-// in group 1 holding its constants (a slice of one uniform buffer) and its three textures. Core
+// in group 1 holding its constants (a slice of one uniform buffer) and its four textures. Core
 // WebGPU has no push constants.
 
 import scene_common;
@@ -14,6 +14,7 @@ import scene_common;
 [[vk::binding(1, 1)]] Texture2D<float4> baseColorTexture;
 [[vk::binding(2, 1)]] Texture2D<float4> normalTexture;
 [[vk::binding(3, 1)]] Texture2D<float4> metalRoughTexture;
+[[vk::binding(4, 1)]] Texture2D<float4> emissiveTexture;
 
 struct VertexIn {
 	float3 position : POSITION;
@@ -27,6 +28,7 @@ struct Surface : ISceneSurface {
 		switch(which) {
 		case kSceneBaseColor: return baseColorTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		case kSceneNormal: return normalTexture.SampleGrad(materialSampler, uv, ddx, ddy);
+		case kSceneEmissive: return emissiveTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		default: return metalRoughTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		}
 	}

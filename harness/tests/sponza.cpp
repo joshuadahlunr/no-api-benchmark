@@ -32,7 +32,8 @@ constexpr View kSponzaView{.eye = {-6.5f, 1.7f, -0.45f}, .target = {6.0f, 3.6f, 
 
 // Camera across the square from the bistro's terrace, at eye height; the sun over the street behind it
 constexpr View kBistroView{.eye = {-20.0f, 3.0f, -5.0f}, .target = {10.0f, 4.0f, 0.0f}, .fov_y = 1.0f, .near = 0.1f, .far = 250.0f,
-	.sun_towards = {-0.45f, 0.75f, -0.35f}, .fog_density = 0.004f, .ao_radius = 1.0f, .shadow_size = 4096, .shadow_distance = 45.0f};
+	.sun_towards = {-0.45f, 0.75f, -0.35f}, .fog_density = 0.004f, .ao_radius = 1.0f, .shadow_size = 4096, .shadow_distance = 45.0f,
+	.emissive_strength = 6.0f};
 
 V3 v3(const float (&a)[3]) { return {a[0], a[1], a[2]}; }
 
@@ -79,6 +80,7 @@ Config parse(const Params& params, RasterScene which) {
 	c.height = (uint32_t)param_range(params, "height", 1080, 64, 4320);
 	c.width = (c.height * 16 + 8) / 9;
 	c.shadow_size = (which == RasterScene::bistro ? kBistroView : kSponzaView).shadow_size;
+	c.samples = (uint32_t)std::stoul(param_choice(params, "samples", "4", {"1", "4"}));
 	return c;
 }
 
@@ -91,6 +93,8 @@ Loaded load(RasterScene which, const Config& c) {
 	if(bistro)
 		for(auto& m: out.scene.materials)
 			if(m.normal_texture != scene::kDefaultNormal) m.flags |= scene::kNormalGreenDown;
+	for(auto& m: out.scene.materials)
+		for(float& e: m.emissive) e *= view.emissive_strength;
 	auto sky = environment::load({view.sun_towards[0], view.sun_towards[1], view.sun_towards[2]});
 	out.constants = frame_constants(out.scene, c, view, sky);
 	out.sky = std::move(sky.texture);
@@ -265,7 +269,7 @@ constexpr double kMinPsnrSameRun = 40.0;
 // A reference rendered on another GPU: texture filtering and rounding differ in the last bits
 constexpr double kMinPsnrCommitted = 28.0;
 
-VerifyResult verify_raster_reference(const std::string& test, const Image& image, const Image* reference, uint32_t height) {
+VerifyResult verify_raster_reference(const std::string& test, const Image& image, const Image* reference, uint32_t height, uint32_t samples) {
 	// Something drawn at all: a mean brightness that is neither black nor blown out
 	double sum = 0;
 	for(size_t i = 0; i < image.rgba.size(); i += 4) sum += image.rgba[i] + image.rgba[i + 1] + image.rgba[i + 2];
@@ -276,7 +280,9 @@ VerifyResult verify_raster_reference(const std::string& test, const Image& image
 	double min_psnr = kMinPsnrSameRun;
 	const char* against = "the reference backend's image";
 	if(!reference) {
-		const std::string path = std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, test, height);
+		// 4x MSAA's has no suffix; others are named for their sample count
+		const std::string path = samples == 4 ? std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, test, height)
+			: std::format("{}/tests/reference/{}-{}-{}x.png", NAB_SOURCE_DIR, test, height, samples);
 		int w, h, n;
 		stbi_uc* px = stbi_load(path.c_str(), &w, &h, &n, 4);
 		if(!px) return {false, std::format("no --reference given and {} is missing", path)};
@@ -294,12 +300,12 @@ VerifyResult verify_raster_reference(const std::string& test, const Image& image
 
 VerifyResult verify_sponza(const Params& params, const Image& image, const Image* reference) {
 	auto c = sponza::parse(params);
-	return verify_raster_reference(sponza::kName, image, reference, c.height);
+	return verify_raster_reference(sponza::kName, image, reference, c.height, c.samples);
 }
 
 VerifyResult verify_bistro(const Params& params, const Image& image, const Image* reference) {
 	auto c = sponza::parse(params);
-	return verify_raster_reference(bistro::kName, image, reference, c.height);
+	return verify_raster_reference(bistro::kName, image, reference, c.height, c.samples);
 }
 
 }  // namespace nab

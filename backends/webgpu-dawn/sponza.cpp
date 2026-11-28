@@ -127,7 +127,7 @@ public:
 		linear.mipmapFilter = WGPUMipmapFilterMode_Linear;
 		linear.addressModeU = linear.addressModeV = linear.addressModeW = WGPUAddressMode_Repeat;
 		linear.lodMaxClamp = 32.0f;
-		linear.maxAnisotropy = 16;
+		linear.maxAnisotropy = sponza::kMaxAnisotropy;
 		material_sampler_ = wgpuDeviceCreateSampler(dev_.device, &linear);
 
 		make_mipgen();
@@ -138,8 +138,10 @@ public:
 		shadow_depth_ = create_target(cfg_.shadow_size, cfg_.shadow_size, kDepth, WGPUTextureUsage_RenderAttachment);
 		color_ = create_texture(dev_, cfg_.width, cfg_.height, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc);
 		depth_ = create_target(cfg_.width, cfg_.height, kDepth, WGPUTextureUsage_RenderAttachment, 1, cfg_.samples);
-		hdr_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, WGPUTextureUsage_RenderAttachment, 1, cfg_.samples);
-		ambient_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, WGPUTextureUsage_RenderAttachment, 1, cfg_.samples);
+		if(cfg_.samples > 1) {  // at 1x the main pass renders straight into hdr_ and ambient_
+			hdr_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, WGPUTextureUsage_RenderAttachment, 1, cfg_.samples);
+			ambient_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, WGPUTextureUsage_RenderAttachment, 1, cfg_.samples);
+		}
 		const WGPUTextureUsage post_usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
 		hdr_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
 		ambient_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
@@ -161,11 +163,11 @@ public:
 		frame_entries[3].sampler.type = WGPUSamplerBindingType_Filtering;
 		frame_entries[4].texture.sampleType = WGPUTextureSampleType_Float;
 		frame_entries[4].texture.viewDimension = WGPUTextureViewDimension_2D;
-		WGPUBindGroupLayoutEntry material_entries[4] = {layout_entry(0, WGPUShaderStage_Fragment), layout_entry(1, WGPUShaderStage_Fragment),
-			layout_entry(2, WGPUShaderStage_Fragment), layout_entry(3, WGPUShaderStage_Fragment)};
+		WGPUBindGroupLayoutEntry material_entries[5] = {layout_entry(0, WGPUShaderStage_Fragment), layout_entry(1, WGPUShaderStage_Fragment),
+			layout_entry(2, WGPUShaderStage_Fragment), layout_entry(3, WGPUShaderStage_Fragment), layout_entry(4, WGPUShaderStage_Fragment)};
 		material_entries[0].buffer.type = WGPUBufferBindingType_Uniform;
 		material_entries[0].buffer.minBindingSize = sizeof(scene::Material);
-		for(int k = 1; k < 4; ++k) {
+		for(int k = 1; k < 5; ++k) {
 			material_entries[k].texture.sampleType = WGPUTextureSampleType_Float;
 			material_entries[k].texture.viewDimension = WGPUTextureViewDimension_2D;
 		}
@@ -174,7 +176,7 @@ public:
 		frame_layout.entries = frame_entries;
 		group_layouts_[0] = wgpuDeviceCreateBindGroupLayout(dev_.device, &frame_layout);
 		WGPUBindGroupLayoutDescriptor material_layout = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		material_layout.entryCount = 4;
+		material_layout.entryCount = 5;
 		material_layout.entries = material_entries;
 		group_layouts_[1] = wgpuDeviceCreateBindGroupLayout(dev_.device, &material_layout);
 		WGPUPipelineLayoutDescriptor layout_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
@@ -211,16 +213,17 @@ public:
 
 		for(size_t m = 0; m < scene.materials.size(); ++m) {
 			const auto& mat = scene.materials[m];
-			WGPUBindGroupEntry entries[4] = {group_entry(0), group_entry(1), group_entry(2), group_entry(3)};
+			WGPUBindGroupEntry entries[5] = {group_entry(0), group_entry(1), group_entry(2), group_entry(3), group_entry(4)};
 			entries[0].buffer = materials_;
 			entries[0].offset = m * stride;
 			entries[0].size = sizeof(scene::Material);
 			entries[1].textureView = textures_[mat.base_color_texture].view;
 			entries[2].textureView = textures_[mat.normal_texture].view;
 			entries[3].textureView = textures_[mat.metal_rough_texture].view;
+			entries[4].textureView = textures_[mat.emissive_texture].view;
 			WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
 			desc.layout = group_layouts_[1];
-			desc.entryCount = 4;
+			desc.entryCount = 5;
 			desc.entries = entries;
 			material_groups_.push_back(wgpuDeviceCreateBindGroup(dev_.device, &desc));
 		}
@@ -316,7 +319,8 @@ public:
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
 
-		pass = begin(encoder, hdr_msaa_.view, depth_.view, {0, 0, 0, 1}, hdr_.view, ambient_msaa_.view, ambient_.view);
+		pass = cfg_.samples > 1 ? begin(encoder, hdr_msaa_.view, depth_.view, {0, 0, 0, 1}, hdr_.view, ambient_msaa_.view, ambient_.view)
+			: begin(encoder, hdr_.view, depth_.view, {0, 0, 0, 1}, nullptr, ambient_.view, nullptr);
 		wgpuRenderPassEncoderSetPipeline(pass, gpu_driven_ ? gd_opaque_ : opaque_pipeline_);
 		wgpuRenderPassEncoderSetBindGroup(pass, 0, gpu_driven_ ? gd_group_ : frame_group_, 0, nullptr);
 		wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, vertex_bytes);
@@ -537,6 +541,7 @@ private:
 	}
 
 	static void release(Target& t) {
+		if(!t.texture) return;
 		wgpuTextureViewRelease(t.view);
 		wgpuTextureDestroy(t.texture);
 		wgpuTextureRelease(t.texture);

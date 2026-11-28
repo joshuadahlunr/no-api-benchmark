@@ -19,7 +19,7 @@ extension SceneVertex : IGpuLoadable {
 }
 
 extension SceneMaterial : IGpuLoadable {
-	static const uint gpuStride = 48;
+	static const uint gpuStride = 64;
 	static SceneMaterial gpuLoad(GpuAddress at) {
 		var from = GpuReader(at);
 		SceneMaterial m;
@@ -31,7 +31,9 @@ extension SceneMaterial : IGpuLoadable {
 		m.roughness = from.next<float>();
 		m.alphaCutoff = from.next<float>();
 		m.flags = from.next<uint>();
-		m.textureLog2Size = from.next<uint>();
+		m.emissiveTexture = from.next<uint>();
+		m.emissive = from.next<float3>();
+		m.padding = from.next<uint>();
 		return m;
 	}
 }

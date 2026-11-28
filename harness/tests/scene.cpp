@@ -123,24 +123,27 @@ Scene load_gltf(const std::string& path) {
 		out.normal_texture = texture_of(m.normal_texture, kDefaultNormal, false);
 		out.metallic = pbr.metallic_factor;
 		out.roughness = pbr.roughness_factor;
-		// Bistro packs occlusion, roughness and metalness into its KHR_materials_specular texture, the
-		// channels a metallic-roughness texture uses. Its factors were never meant to scale that map
-		// (the source renderer, Falcor, ignores them), so the texture alone decides.
+		// Bistro packs roughness and metalness into its KHR_materials_specular texture, in the channels a
+		// metallic-roughness texture uses. Its factors were never meant to scale that map (the source
+		// renderer, Falcor, ignores them), so the texture alone decides. Its red channel is no ambient
+		// occlusion: it is zero across many of the maps (walls and pavements would go black under the sky).
 		if(!pbr.metallic_roughness_texture.texture && m.has_specular && m.specular.specular_texture.texture) {
 			out.metal_rough_texture = texture_of(m.specular.specular_texture, kDefaultWhite, false);
 			out.metallic = out.roughness = 1.0f;
-			out.flags |= kOcclusionInRed;
 		}
 		out.alpha_cutoff = m.alpha_cutoff;
-		out.flags = (m.alpha_mode == cgltf_alpha_mode_mask ? kAlphaMask : 0) | (m.double_sided ? kDoubleSided : 0);
+		out.flags |= (m.alpha_mode == cgltf_alpha_mode_mask ? kAlphaMask : 0) | (m.double_sided ? kDoubleSided : 0);
+		out.emissive_texture = texture_of(m.emissive_texture, kDefaultWhite, true);
+		const float strength = m.has_emissive_strength ? m.emissive_strength.emissive_strength : 1.0f;
+		for(int k = 0; k < 3; ++k) out.emissive[k] = m.emissive_factor[k] * strength;
 		s.materials.push_back(out);
 	}
 	if(s.materials.empty()) s.materials.push_back({{1, 1, 1, 1}});
 	for(auto& m: s.materials) {
 		const Texture& base = s.textures[m.base_color_texture];
 		if(base.compressed() && ktx2::format_info(base.vk_format).srgb) m.flags |= kBaseColorLinear;
-		auto lg = [&](uint32_t t) { return mip_count(s.textures[t].width, s.textures[t].height) - 1; };
-		m.texture_log2_size = lg(m.base_color_texture) | (lg(m.normal_texture) << 8) | (lg(m.metal_rough_texture) << 16);
+		const Texture& emissive = s.textures[m.emissive_texture];
+		if(emissive.compressed() && ktx2::format_info(emissive.vk_format).srgb) m.flags |= kEmissiveLinear;
 	}
 
 	std::vector<Draw> opaque, masked;

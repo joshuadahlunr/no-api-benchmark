@@ -25,23 +25,25 @@ struct Vertex {
 };
 static_assert(sizeof(Vertex) == 48);
 
-// kBaseColorLinear: the base color texture is in an sRGB format the sampler already decodes, so the
-// shading must not decode it again. kOcclusionInRed: the metallic-roughness texture is a packed
+// kBaseColorLinear / kEmissiveLinear: the base color / emissive texture is in an sRGB format the
+// sampler already decodes, so the shading must not decode it again. kOcclusionInRed: the metallic-roughness texture is a packed
 // occlusion/roughness/metalness one, with ambient occlusion in red. kNormalGreenDown: the normal map
 // follows DirectX's convention (+green down the image) rather than glTF's, as Bistro's do.
-enum MaterialFlags : uint32_t { kAlphaMask = 1, kDoubleSided = 2, kBaseColorLinear = 4, kOcclusionInRed = 8, kNormalGreenDown = 16 };
+enum MaterialFlags : uint32_t {
+	kAlphaMask = 1, kDoubleSided = 2, kBaseColorLinear = 4, kOcclusionInRed = 8, kNormalGreenDown = 16, kEmissiveLinear = 32
+};
 
-// 48 bytes, as the shaders read it
+// 64 bytes, as the shaders read it
 struct Material {
 	float base_color[4];
 	uint32_t base_color_texture = 0, normal_texture = 0, metal_rough_texture = 0;
 	float metallic = 1, roughness = 1, alpha_cutoff = 0.5f;
 	uint32_t flags = 0;
-	// log2 of each texture's larger side, a byte each (base color, normal, metallic-roughness), which
-	// the shaders need to pick a mip level from uv derivatives
-	uint32_t texture_log2_size = 0;
+	uint32_t emissive_texture = 0;  // kDefaultWhite when the material has none
+	float emissive[3] = {0, 0, 0};  // glTF's emissiveFactor times KHR_materials_emissive_strength (and the scene's own scale)
+	uint32_t padding = 0;
 };
-static_assert(sizeof(Material) == 48);
+static_assert(sizeof(Material) == 64);
 
 struct Draw {
 	uint32_t first_index = 0, index_count = 0;
@@ -64,7 +66,9 @@ struct Texture {
 struct Scene {
 	std::vector<Vertex> vertices;
 	std::vector<uint32_t> indices;
-	std::vector<Draw> draws;      // opaque draws first, then the alpha-masked ones
+	// Opaque draws first, then the alpha-masked ones. glTF's blended and transmissive materials are
+	// drawn as opaque ones: there is no transparent pass.
+	std::vector<Draw> draws;
 	uint32_t opaque_draws = 0;
 	std::vector<Material> materials;
 	std::vector<Texture> textures;

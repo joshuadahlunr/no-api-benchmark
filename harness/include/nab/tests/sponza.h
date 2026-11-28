@@ -12,10 +12,10 @@
 //      second that discards, then the sky as a fullscreen triangle at depth 1; resolved at the end.
 //   3. Composite: the resolved radiance exposed, tone mapped and sRGB encoded into the RGBA8 image.
 //      Each draw binds its material's three textures however the API does that.
-// The shading (shaders/common/scene_common.slang) samples at an explicit mip level derived from
-// the uv derivatives, since no-api samples at an explicit level only; no anisotropic filtering
-// anywhere. Every texture is RGBA8 UNORM with a full mip chain the backend builds its usual way
-// (Bistro's are BC7 with the mips they ship with instead; see bistro.h).
+// The shading (shaders/common/scene_common.slang) samples the material textures with SampleGrad and
+// explicit uv derivatives, through a linear, repeating sampler with kMaxAnisotropy anisotropic
+// filtering on every backend. Every texture is RGBA8 UNORM with a full mip chain the backend builds
+// its usual way (Bistro's are BC7 with the mips they ship with instead; see bistro.h).
 //
 // Verification: raw Vulkan's image of the same run is the reference the others are compared with
 // (run_all.py passes it as --reference); raw Vulkan itself, or any backend run alone, is checked
@@ -28,6 +28,9 @@
 namespace nab::sponza {
 
 inline constexpr const char* kName = "sponza";
+// The material sampler's anisotropy on every backend: 4x, because NoGraphicsAPI's sampler has one
+// anisotropic profile, fixed at 4x, and the images have to match
+inline constexpr uint32_t kMaxAnisotropy = 4;
 // The scenes this renderer draws, each its own test with its own camera: Sponza here, and Bistro
 // (nab/tests/bistro.h), which differs only in scene, camera, shadow map and texture format
 enum class RasterScene { sponza, bistro };
@@ -35,10 +38,11 @@ enum class RasterScene { sponza, bistro };
 struct Config {
 	uint32_t width = 0, height = 0;
 	uint32_t shadow_size = 0;  // the shadow map's side, set by the scene
-	uint32_t samples = 4;      // the main pass's MSAA samples, resolved before anything reads the image
+	uint32_t samples = 4;      // the main pass's MSAA samples, resolved before anything reads the image; 1 renders straight into it
 };
 
-// height (default 1080; width is 16:9 of it)
+// height (default 1080; width is 16:9 of it), samples (4 or 1, default 4: NoGraphicsAPI has no
+// multisampling, so the 1x configuration is the one every backend can run)
 Config parse(const Params& params, RasterScene which = RasterScene::sponza);
 
 // The per-frame constants every shader reads, 512 bytes. Matrices are four float4 rows.
@@ -77,6 +81,7 @@ struct View {
 	uint32_t shadow_size = 2048;
 	float shadow_distance = 0;  // how far out the shadow map covers the view; 0 for the whole scene
 	float shadow_bias = 0.02f;  // world units along the sun
+	float emissive_strength = 1.0f;  // scales every material's emission, in the units the sun's color is in
 };
 
 FrameConstants frame_constants(const scene::Scene& s, const Config& c, const View& v, const environment::Environment& sky);

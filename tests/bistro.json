@@ -1,6 +1,6 @@
 {
   "test": "bistro",
-  "description": "Bistro Exterior (bistro-lite, BC7 KTX2), the sponza frame: sun shadow pass + forward PBR pass at 16:9, culled per frame on the CPU (variant=cpu, a draw call each) or on the GPU (variant=gpu, indirect draws); needs assets/fetch.py bistro",
+  "description": "Bistro Exterior (bistro-lite, BC7 KTX2), the sponza frame: sun shadow pass + forward PBR pass at 16:9, culled per frame on the CPU (variant=cpu, a draw call each) or on the GPU (variant=gpu, indirect draws); needs assets/fetch.py bistro; samples 4 is 4x MSAA, 1 renders without (the configuration NoGraphicsAPI, which has no multisampling, runs)",
   "warmup": 20,
   "frames": 200,
   "reference_backend": "vulkan",
@@ -11,6 +11,10 @@
     ],
     "height": [
       1080
+    ],
+    "samples": [
+      4,
+      1
     ]
   }
 }

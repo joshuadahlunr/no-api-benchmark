@@ -7,7 +7,7 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
 - **Tier 1 — Native Core:**
   - `vulkan` (**raw Vulkan, 1.0× baseline**) *(done)*
   - `noapi-vulkan` (proves near-zero overhead on native modern Vulkan) *(done)*
-  - `NoGraphicsAPI` (`sebbbi/NoGraphicsAPI` — the reference native implementation of the "No Graphics API" design)
+  - `NoGraphicsAPI` (`sebbbi/NoGraphicsAPI` — the reference native implementation of the "No Graphics API" design) *(done; separate build group `nographicsapi`; one disclosed patch making mesh shaders, formatless storage reads and <64-bit timestamps optional for Intel Gen12; no MSAA, so it runs Sponza/Bistro at `samples=1` only)*
   - `lightweightvk` (native modern-RHI anchor) *(done)*
   - `luisacompute` (`LuisaGroup/LuisaCompute` — academic unified bindless/stream RHI peer, SIGGRAPH Asia 2022)
   - `webgpu-dawn` (native WebGPU baseline) *(done)*

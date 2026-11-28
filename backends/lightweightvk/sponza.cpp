@@ -142,6 +142,7 @@ public:
 			m.base_color_texture = textures_[m.base_color_texture].index();
 			m.normal_texture = textures_[m.normal_texture].index();
 			m.metal_rough_texture = textures_[m.metal_rough_texture].index();
+			m.emissive_texture = textures_[m.emissive_texture].index();
 		}
 		vertices_ = ctx_.device_buffer(scene.vertices.size() * sizeof(scene::Vertex), scene.vertices.data(), lvk::BufferUsageBits_Vertex);
 		indices_ = ctx_.device_buffer(scene.indices.size() * sizeof(uint32_t), scene.indices.data(), lvk::BufferUsageBits_Index);
@@ -160,12 +161,14 @@ public:
 		depth_ = ctx_.ctx->createTexture({.format = lvk::Format_Z_F32, .dimensions = {cfg_.width, cfg_.height, 1},
 			.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab depth", &result);
 		check(result, "createTexture");
-		hdr_msaa_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_F16, .dimensions = {cfg_.width, cfg_.height, 1},
-			.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab radiance samples", &result);
-		check(result, "createTexture");
-		ambient_msaa_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_F16, .dimensions = {cfg_.width, cfg_.height, 1},
-			.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab ambient samples", &result);
-		check(result, "createTexture");
+		if(cfg_.samples > 1) {  // at 1x the main pass renders straight into hdr_ and ambient_
+			hdr_msaa_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_F16, .dimensions = {cfg_.width, cfg_.height, 1},
+				.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab radiance samples", &result);
+			check(result, "createTexture");
+			ambient_msaa_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_F16, .dimensions = {cfg_.width, cfg_.height, 1},
+				.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab ambient samples", &result);
+			check(result, "createTexture");
+		}
 		auto post_target = [&](lvk::Format format, uint32_t width, uint32_t height, const char* name) {
 			auto t = ctx_.ctx->createTexture({.format = format, .dimensions = {width, height, 1},
 				.usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled}, name, &result);
@@ -192,7 +195,7 @@ public:
 		}
 		material_sampler_ = ctx_.ctx->createSampler({.minFilter = lvk::SamplerFilter_Linear, .magFilter = lvk::SamplerFilter_Linear,
 			.mipMap = lvk::SamplerMip_Linear, .wrapU = lvk::SamplerWrap_Repeat, .wrapV = lvk::SamplerWrap_Repeat, .wrapW = lvk::SamplerWrap_Repeat,
-			.maxAnisotropic = 16},
+			.maxAnisotropic = sponza::kMaxAnisotropy},
 			&result);
 		check(result, "createSampler");
 		shadow_sampler_ = ctx_.ctx->createSampler({.minFilter = lvk::SamplerFilter_Nearest, .magFilter = lvk::SamplerFilter_Nearest,
@@ -254,7 +257,8 @@ public:
 		cmd.cmdEndRendering();
 
 		lvk::TextureHandle shadow = shadow_color_;
-		begin(cmd, hdr_msaa_, depth_, cfg_.width, cfg_.height, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, hdr_, ambient_msaa_, ambient_);
+		if(cfg_.samples > 1) begin(cmd, hdr_msaa_, depth_, cfg_.width, cfg_.height, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, hdr_, ambient_msaa_, ambient_);
+		else begin(cmd, hdr_, depth_, cfg_.width, cfg_.height, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, {}, ambient_, {});
 		cmd.cmdBindRenderPipeline(gpu_driven_ ? gd_opaque_ : opaque_pipeline_);
 		cmd.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
 		cmd.cmdBindVertexBuffer(0, vertices_);
