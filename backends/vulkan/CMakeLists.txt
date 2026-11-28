@@ -1,6 +1,16 @@
 # Raw Vulkan baseline. Uses the same volk, VMA and vk-bootstrap targets no-api pins, so the two
 # Vulkan paths differ only in what sits between the application and the driver.
-nab_add_backend(vulkan
+#
+# Built twice from the same sources:
+#   nab-vulkan-1.4  the baseline every figure is relative to (NAB_VK14): a Vulkan 1.4 device, and
+#                   where binding is per draw (drawcalls, binding_changes, sponza, bistro) bindless:
+#                   every texture in one descriptor array bound once, per-draw data as buffer device
+#                   addresses and indices in push constants. Tests that bind once per pass or
+#                   dispatch (compute, postprocess, ...) already use prebuilt sets and run the same
+#                   code as nab-vulkan.
+#   nab-vulkan      idiomatic Vulkan 1.3: a 1.3 device and a descriptor set per texture / material,
+#                   rebound per draw
+set(nab_vulkan_sources
 	backend.cpp
 	binding_changes.cpp
 	compute.cpp
@@ -13,12 +23,21 @@ nab_add_backend(vulkan
 	resources.cpp
 	sponza.cpp
 )
-target_link_libraries(nab-vulkan PRIVATE
-	nab-vkdevice
-	volk::volk
-	GPUOpen::VulkanMemoryAllocator
-)
+nab_add_backend(vulkan ${nab_vulkan_sources})
+nab_add_backend(vulkan-1.4 ${nab_vulkan_sources})
+target_compile_definitions(nab-vulkan-1.4 PRIVATE NAB_VK14=1)
 
+foreach(target nab-vulkan nab-vulkan-1.4)
+	target_link_libraries(${target} PRIVATE
+		nab-vkdevice
+		volk::volk
+		GPUOpen::VulkanMemoryAllocator
+	)
+	# volk supplies every Vulkan entry point; nothing may link against the loader's prototypes
+	target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
+endforeach()
+
+# Shaders compile once, for nab-vulkan; nab-vulkan-1.4 shares the generated headers
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsPush     STAGE vertex   SYMBOL drawcalls_vs_push)
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsInstance STAGE vertex   SYMBOL drawcalls_vs_instance)
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY fsMain     STAGE fragment SYMBOL drawcalls_fs)
@@ -50,6 +69,15 @@ nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY csCull   STAGE comp
 foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
 endforeach()
+# NAB_VK14 entry points
+nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsPointer         STAGE vertex   SYMBOL drawcalls_vs_pointer)
+nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsInstancePointer STAGE vertex   SYMBOL drawcalls_vs_instance_pointer)
+nab_slang_spirv(nab-vulkan SOURCE shaders/binding_changes.slang ENTRY vsBindless STAGE vertex   SYMBOL binding_changes_vs_bindless)
+nab_slang_spirv(nab-vulkan SOURCE shaders/binding_changes.slang ENTRY fsBindless STAGE fragment SYMBOL binding_changes_fs_bindless)
+nab_slang_spirv(nab-vulkan SOURCE shaders/sponza.slang ENTRY fsOpaqueBindless STAGE fragment SYMBOL sponza_fs_opaque_bindless)
+nab_slang_spirv(nab-vulkan SOURCE shaders/sponza.slang ENTRY fsMaskedBindless STAGE fragment SYMBOL sponza_fs_masked_bindless)
 
-# volk supplies every Vulkan entry point; nothing may link against the loader's prototypes
-target_compile_definitions(nab-vulkan PRIVATE VK_NO_PROTOTYPES VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
+get_target_property(nab_vulkan_all_sources nab-vulkan SOURCES)
+list(FILTER nab_vulkan_all_sources INCLUDE REGEX "/shaders/[^/]+\\.h$")
+target_sources(nab-vulkan-1.4 PRIVATE ${nab_vulkan_all_sources})
+target_include_directories(nab-vulkan-1.4 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/shaders")

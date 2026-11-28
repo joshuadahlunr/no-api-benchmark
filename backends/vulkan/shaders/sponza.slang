@@ -74,3 +74,32 @@ SceneOutput fsSky(SceneFullscreen v) {
 	Surface s;
 	return sceneSky(s, frame, v.ndc);
 }
+
+// nab-vulkan-1.4 (NAB_VK14): every material texture in one array (set 0, binding 5) bound
+// once with the frame's set, so a material change is only its push constants, whose texture indices
+// pick from the array. The other entry points (shadow, sky) don't touch the array or set 1.
+[[vk::binding(5, 0)]] Texture2D<float4> materialTextures[];
+
+struct BindlessSurface : ISceneSurface {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
+		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture
+			: which == kSceneEmissive ? material.emissiveTexture : material.metalRoughTexture;
+		return materialTextures[texture].SampleGrad(materialSampler, uv, ddx, ddy);
+	}
+	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
+	float4 environment(float2 uv, float lod) { return skyTexture.SampleLevel(materialSampler, uv, lod); }
+}
+
+[shader("fragment")]
+SceneOutput fsOpaqueBindless(SceneVaryings v) {
+	let grad = sceneUvGrad(v.uv);
+	BindlessSurface s;
+	return sceneShade(s, frame, material, v, grad, false);
+}
+
+[shader("fragment")]
+SceneOutput fsMaskedBindless(SceneVaryings v) {
+	let grad = sceneUvGrad(v.uv);
+	BindlessSurface s;
+	return sceneShade(s, frame, material, v, grad, true);
+}

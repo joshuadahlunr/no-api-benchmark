@@ -29,7 +29,7 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
 ## no-api backends: Vulkan, native WebGPU, and Browser WebGPU
 `no-api` is tested across its full portability ladder: **no-api/Vulkan**, **no-api/WebGPU (Dawn)**, and **no-api/WebGPU (Chrome, wasm64)**.
 - Each tier has a matching raw baseline: `noapi-vulkan` vs `vulkan`, `noapi-webgpu (Dawn)` vs `webgpu-dawn`, `noapi-webgpu (Chrome)` vs `raw WebGPU (Chrome, Emscripten)` and `TypeGPU`.
-- Heatmap normalization: everything relative to raw Vulkan, with raw WebGPU (Dawn and Chrome) as reference rows. The figure shows the full cost ladder: `Vulkan → noapi-vulkan → Dawn → noapi-dawn → Chrome raw WebGPU → noapi-chrome / TypeGPU`.
+- Heatmap normalization: everything relative to raw Vulkan 1.4 (bindless: one texture array bound once, buffer device addresses in push constants; `nab-vulkan-1.4`), with idiomatic Vulkan 1.3 (a descriptor set per texture or material, `nab-vulkan`) as a row, with raw WebGPU (Dawn and Chrome) as reference rows. The figure shows the full cost ladder: `Vulkan → noapi-vulkan → Dawn → noapi-dawn → Chrome raw WebGPU → noapi-chrome / TypeGPU`.
 - WebGPU feature gaps shape the tests:
   - No hardware RT: the Cornell box runs as a compute path tracer on every backend.
   - No async compute (single queue): `async_compute` cut.

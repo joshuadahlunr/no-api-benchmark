@@ -75,6 +75,9 @@ public:
 	// Copies the first `size` bytes of a buffer (with TRANSFER_SRC usage) to the CPU; waits for the GPU
 	std::vector<uint8_t> read_buffer(const Buffer& buffer, VkDeviceSize size);
 	void destroy(Buffer& buffer);
+	// A buffer's device address; the buffer needs VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, which only
+	// nab-vulkan-1.4 enables (NAB_VK14)
+	VkDeviceAddress address(const Buffer& buffer) const;
 
 	Image create_render_target(uint32_t width, uint32_t height, VkFormat format);
 	// 2D image with a view, any usage

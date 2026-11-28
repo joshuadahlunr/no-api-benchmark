@@ -15,7 +15,11 @@ class VulkanBackend final : public Backend {
 public:
 	explicit VulkanBackend(const BackendOptions& options) : ctx_(options) {}
 
+#if NAB_VK14
+	std::string name() const override { return "vulkan-1.4"; }
+#else
 	std::string name() const override { return "vulkan"; }
+#endif
 	DeviceInfo device_info() const override { return ctx_.info; }
 	std::vector<std::string> tests() const override { return all_tests(); }
 

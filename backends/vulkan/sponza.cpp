@@ -8,6 +8,11 @@
 // way: a compute shader writes the arguments, vkCmdDrawIndexedIndirect draws each array in one call
 // (multiDrawIndirect, drawIndirectFirstInstance), and descriptor indexing replaces the per-material
 // sets: one set holds every texture, the materials and the draws' materials in storage buffers.
+//
+// nab-vulkan-1.4 (NAB_VK14) does the same for the per-draw paths (sponza, bistro's cpu
+// variant): every material texture is an array in the frame's set 0 (binding 5), bound once, and a
+// material change is its push constants alone, whose texture indices pick from the array. There is no
+// set 1. The passes after the main one keep a set per pass: they bind once each, not per draw.
 
 #include "frames.h"
 #include "pipelines.h"
@@ -26,6 +31,8 @@
 #include <post_fs_gtao.h>
 #include <post_vs.h>
 #include <sponza_fs_masked.h>
+#include <sponza_fs_masked_bindless.h>
+#include <sponza_fs_opaque_bindless.h>
 #include <sponza_fs_sky.h>
 #include <sponza_vs_fullscreen.h>
 #include <sponza_fs_opaque.h>
@@ -66,6 +73,12 @@ struct PipelineDesc {
 };
 
 constexpr uint32_t kBloomLevels = 6;
+
+#if NAB_VK14
+constexpr bool kBindless = true;
+#else
+constexpr bool kBindless = false;
+#endif
 
 // A fullscreen pass after the main one (shaders/scene_post.slang): what it runs, reads and writes
 struct PostPass {
@@ -142,14 +155,17 @@ public:
 		NAB_VK(vkCreateSampler(ctx_.device, &linear, nullptr, &material_sampler_));
 
 		const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-		VkDescriptorSetLayoutBinding frame_bindings[5]{
+		const uint32_t texture_count = (uint32_t)textures_.size();
+		VkDescriptorSetLayoutBinding frame_bindings[6]{
 			{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both},
 			{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 			{2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 			{3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
 			{4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+			{5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT},  // NAB_VK14 only
 		};
-		VkDescriptorSetLayoutCreateInfo frame_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = frame_bindings};
+		VkDescriptorSetLayoutCreateInfo frame_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = kBindless ? 6u : 5u,
+			.pBindings = frame_bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &frame_info, nullptr, &set_layouts_[0]));
 		VkDescriptorSetLayoutBinding material_bindings[4]{
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
@@ -160,7 +176,7 @@ public:
 		VkDescriptorSetLayoutCreateInfo material_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = material_bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &material_info, nullptr, &set_layouts_[1]));
 		VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material)};
-		VkPipelineLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = set_layouts_,
+		VkPipelineLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = kBindless ? 1u : 2u, .pSetLayouts = set_layouts_,
 			.pushConstantRangeCount = 1, .pPushConstantRanges = &push};
 		NAB_VK(vkCreatePipelineLayout(ctx_.device, &layout_info, nullptr, &layout_));
 		// The passes after the main one: the constants, four textures, a linear clamped sampler; parameters as push constants
@@ -184,10 +200,11 @@ public:
 		NAB_VK(vkCreateSampler(ctx_.device, &clamped, nullptr, &post_sampler_));
 
 		constexpr uint32_t kPostPasses = 2 + 2 * kBloomLevels;  // GTAO, the bloom down and up chains, the composite
-		const uint32_t sets = 1 + kPostPasses + (uint32_t)materials_.size();
+		const uint32_t material_sets = kBindless ? 0 : (uint32_t)materials_.size();
+		const uint32_t sets = 1 + kPostPasses + material_sets;
 		VkDescriptorPoolSize sizes[3]{
 			{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 + kPostPasses},
-			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPasses + 4 * (uint32_t)materials_.size()},
+			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPasses + 4 * material_sets + (kBindless ? texture_count : 0)},
 			{VK_DESCRIPTOR_TYPE_SAMPLER, 2 + kPostPasses},
 		};
 		VkDescriptorPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = sets, .poolSizeCount = 3, .pPoolSizes = sizes};
@@ -208,7 +225,14 @@ public:
 			};
 			vkUpdateDescriptorSets(ctx_.device, 5, writes, 0, nullptr);
 		}
-		for(auto& m: materials_) {
+		if(kBindless) {
+			std::vector<VkDescriptorImageInfo> images;
+			for(auto& t: textures_) images.push_back({.imageView = t.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+			VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame_set_, .dstBinding = 5, .descriptorCount = texture_count,
+				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images.data()};
+			vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
+		}
+		for(auto& m: kBindless ? std::span<const scene::Material>() : std::span<const scene::Material>(materials_)) {
 			VkDescriptorSet set = allocate(set_layouts_[1]);
 			const uint32_t which[4] = {m.base_color_texture, m.normal_texture, m.metal_rough_texture, m.emissive_texture};
 			VkDescriptorImageInfo images[4];
@@ -223,8 +247,10 @@ public:
 		}
 
 		shadow_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs_shadow), NAB_SPIRV(sponza_fs_shadow), 1, VK_NULL_HANDLE, kColor});
-		opaque_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), NAB_SPIRV(sponza_fs_opaque), 4, VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
-		masked_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), NAB_SPIRV(sponza_fs_masked), 4, VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
+		opaque_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), kBindless ? NAB_SPIRV(sponza_fs_opaque_bindless) : NAB_SPIRV(sponza_fs_opaque), 4,
+			VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
+		masked_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), kBindless ? NAB_SPIRV(sponza_fs_masked_bindless) : NAB_SPIRV(sponza_fs_masked), 4,
+			VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
 		sky_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs_fullscreen), NAB_SPIRV(sponza_fs_sky), 0, VK_NULL_HANDLE, kHdr, DepthMode::sky, cfg_.samples, 2});
 		make_post_passes();
 		if(gpu_driven_) make_gpu_driven(scene);
@@ -323,7 +349,7 @@ public:
 			const auto& d = draws_[i];
 			if(!masked && i >= opaque_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, masked_pipeline_), masked = true;
 			if(d.material != bound) {
-				vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &material_sets_[d.material], 0, nullptr);
+				if(!kBindless) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &material_sets_[d.material], 0, nullptr);
 				vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material), &materials_[d.material]);
 				bound = d.material;
 			}

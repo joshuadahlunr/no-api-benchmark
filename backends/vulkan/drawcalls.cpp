@@ -3,6 +3,10 @@
 // Written the way a performance-minded Vulkan 1.3 renderer would: one descriptor set bound once,
 // dynamic rendering, synchronization2, device-level function pointers via volk, command pools
 // reset whole each frame rather than per command buffer, two frames in flight.
+//
+// nab-vulkan-1.4 (NAB_VK14) binds no descriptor set: the push constants carry a buffer
+// device address, the draw's own object for native / push, the object array for baseinstance and
+// indirect (indexed by the instance index as before).
 
 #include "context.h"
 #include "tests.h"
@@ -11,6 +15,8 @@
 
 #include <drawcalls_fs.h>
 #include <drawcalls_vs_instance.h>
+#include <drawcalls_vs_instance_pointer.h>
+#include <drawcalls_vs_pointer.h>
 #include <drawcalls_vs_push.h>
 
 #include <algorithm>
@@ -113,7 +119,12 @@ public:
 		vkCmdSetViewport(cmd, 0, 1, &viewport);
 		vkCmdSetScissor(cmd, 0, 1, &scissor);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+#if NAB_VK14
+		if(variant_ != Variant::Push)
+			vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VkDeviceAddress), &objects_address_);
+#else
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set_, 0, nullptr);
+#endif
 		VkDeviceSize zero = 0;
 		vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_.buffer, &zero);
 		vkCmdBindIndexBuffer(cmd, indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -122,7 +133,12 @@ public:
 		switch(variant_) {
 		case Variant::Push:
 			for(uint32_t i = 0; i < n; ++i) {
+#if NAB_VK14
+				const VkDeviceAddress object = objects_address_ + i * sizeof(drawcalls::Object);
+				vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof object, &object);
+#else
 				vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(uint32_t), &i);
+#endif
 				vkCmdDrawIndexed(cmd, drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), 0);
 			}
 			break;
@@ -207,7 +223,12 @@ private:
 		auto objects = drawcalls::make_objects(cfg_);
 		vertices_ = ctx_.upload_buffer(vertices.data(), vertices.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 		indices_ = ctx_.upload_buffer(indices.data(), indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+#if NAB_VK14
+		objects_ = ctx_.upload_buffer(objects.data(), objects.size() * sizeof(drawcalls::Object), VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+		objects_address_ = ctx_.address(objects_);
+#else
 		objects_ = ctx_.upload_buffer(objects.data(), objects.size() * sizeof(drawcalls::Object), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+#endif
 		if(variant_ == Variant::Indirect) {
 			auto cmds = drawcalls::make_indirect(cfg_);
 			indirect_ = ctx_.upload_buffer(cmds.data(), cmds.size() * sizeof(drawcalls::DrawIndexedIndirect), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
@@ -215,6 +236,18 @@ private:
 	}
 
 	void create_pipeline() {
+#if NAB_VK14
+		VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(VkDeviceAddress)};
+		VkPipelineLayoutCreateInfo layout_info{
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			.pushConstantRangeCount = 1,
+			.pPushConstantRanges = &push,
+		};
+		NAB_VK(vkCreatePipelineLayout(ctx_.device, &layout_info, nullptr, &layout_));
+		VkShaderModule vs = variant_ == Variant::Push
+			? ctx_.create_shader(drawcalls_vs_pointer, sizeof drawcalls_vs_pointer)
+			: ctx_.create_shader(drawcalls_vs_instance_pointer, sizeof drawcalls_vs_instance_pointer);
+#else
 		VkDescriptorSetLayoutBinding binding{
 			.binding = 0,
 			.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -258,6 +291,7 @@ private:
 		VkShaderModule vs = variant_ == Variant::Push
 			? ctx_.create_shader(drawcalls_vs_push, sizeof drawcalls_vs_push)
 			: ctx_.create_shader(drawcalls_vs_instance, sizeof drawcalls_vs_instance);
+#endif
 		VkShaderModule fs = ctx_.create_shader(drawcalls_fs, sizeof drawcalls_fs);
 		VkPipelineShaderStageCreateInfo stages[2]{
 			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
@@ -343,6 +377,7 @@ private:
 	VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
 	VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
 	VkDescriptorSet set_ = VK_NULL_HANDLE;
+	VkDeviceAddress objects_address_ = 0;
 	VkPipelineLayout layout_ = VK_NULL_HANDLE;
 	VkPipeline pipeline_ = VK_NULL_HANDLE;
 	std::array<FrameSlot, kFramesInFlight> frames_{};

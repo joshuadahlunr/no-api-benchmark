@@ -14,7 +14,11 @@ void fail(VkResult result, const char* what) {
 
 Context::Context(const BackendOptions& options) {
 	vkdev::Requirements req;
+#if NAB_VK14
+	req.api_minor = 4;
+#else
 	req.api_minor = 3;
+#endif
 	req.features13.synchronization2 = VK_TRUE;
 	req.features13.dynamicRendering = VK_TRUE;
 	// Descriptor indexing, for bistro's gpu variant's bindless textures; core in 1.2 and on every 1.3 desktop driver
@@ -27,6 +31,10 @@ Context::Context(const BackendOptions& options) {
 	req.optional_features.textureCompressionETC2 = VK_TRUE;
 	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
 	req.optional_features.samplerAnisotropy = VK_TRUE;
+#if NAB_VK14
+	// nab-vulkan-1.4 reaches per-draw data through buffer device addresses (core in 1.2)
+	req.features12.bufferDeviceAddress = VK_TRUE;
+#endif
 	device_ = vkdev::create_device(options, req);
 
 	instance = device_.instance;
@@ -45,11 +53,18 @@ Context::Context(const BackendOptions& options) {
 		.vkGetDeviceProcAddr = vkGetDeviceProcAddr,
 	};
 	VmaAllocatorCreateInfo vma_info{
+#if NAB_VK14
+		.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+#endif
 		.physicalDevice = physical_device,
 		.device = device,
 		.pVulkanFunctions = &functions,
 		.instance = instance,
+#if NAB_VK14
+		.vulkanApiVersion = VK_API_VERSION_1_4,
+#else
 		.vulkanApiVersion = VK_API_VERSION_1_3,
+#endif
 	};
 	NAB_VK(vmaCreateAllocator(&vma_info, &allocator));
 
@@ -382,6 +397,11 @@ void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record
 	NAB_VK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
 	vkDestroyFence(device, fence, nullptr);
 	vkFreeCommandBuffers(device, one_shot_pool_, 1, &cmd);
+}
+
+VkDeviceAddress Context::address(const Buffer& buffer) const {
+	VkBufferDeviceAddressInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = buffer.buffer};
+	return vkGetBufferDeviceAddress(device, &info);
 }
 
 }  // namespace nab::vk
