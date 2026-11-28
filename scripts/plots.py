@@ -6,7 +6,10 @@
 
 Figures (PDF for LaTeX, PNG for a quick look):
   drawcalls_scaling   CPU time per frame vs draw count, one panel per variant (Fig. B)
-  overhead_heatmap    every backend x every configuration, relative to raw Vulkan (Fig. A)
+  overhead_heatmap    Fig. A: one configuration per test plus the large workloads, relative to raw
+                      Vulkan 1.4; API-overhead tests in CPU time, GPU work in GPU time (FIG_A_COLUMNS)
+  overhead_heatmap_full_{cpu,gpu}
+                      supplement: every backend x every configuration, once per metric
   summary.csv         the table view: every aggregated number either figure is drawn from
   startup.csv         time to first frame per backend and test, split into backend creation, test
                       setup (shader compilation for no-api, which compiles Slang at runtime, while the
@@ -35,7 +38,7 @@ from matplotlib.colors import LinearSegmentedColormap, Normalize  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE = "vulkan"
+BASELINE = "vulkan-1.4"  # raw Vulkan 1.4, bindless (backends/vulkan/CMakeLists.txt)
 
 # ---------------------------------------------------------------------------
 # Identity: every backend keeps one color and one marker in every figure. Colors are the validated
@@ -46,15 +49,16 @@ BASELINE = "vulkan"
 STYLE = {
     #  backend           label              color      marker  dashed
     "noapi-vulkan":   ("no-api (Vulkan)",  "#2a78d6", "o", False),
-    "nogfxapi":       ("NoGraphicsAPI",    "#eb6834", "s", False),
+    "nographicsapi":  ("NoGraphicsAPI",    "#eb6834", "s", False),
     "lightweightvk":  ("LightweightVK",    "#1baf7a", "^", False),
     "igl":            ("IGL",              "#eda100", "D", False),
     "sdl3gpu":        ("SDL3 GPU",         "#e87ba4", "v", False),
     "nvrhi":          ("NVRHI",            "#008300", "P", False),
     "noapi-webgpu":   ("no-api (WebGPU)",  "#6250d6", "X", False),
     "webgpu-wgpu":    ("wgpu-native",      "#e34948", "h", False),
-    "vulkan":         ("Vulkan (raw)",     "#0b0b0b", "o", True),
     "webgpu-dawn":    ("Dawn (raw)",       "#52514e", "s", True),
+    "vulkan":         ("Vulkan 1.3 (raw)", "#8a8985", "D", True),
+    "vulkan-1.4":     ("Vulkan 1.4 (raw)", "#0b0b0b", "o", True),
 }
 ORDER = list(STYLE)
 
@@ -66,7 +70,7 @@ NEUTRAL = "#f0efec"
 # log2(ratio) from 0.25x to 20x; the slow arm runs peach -> red -> maroon so 2x, 4x, 8x and 20x stay
 # distinguishable. OKLab lightness falls monotonically away from the midpoint on both arms.
 HEAT_MIN, HEAT_MAX = 0.25, 20.0
-_HEAT_STOPS = [  # (ratio vs. raw Vulkan, color)
+_HEAT_STOPS = [  # (ratio vs. raw Vulkan 1.4, color)
     (0.25, "#1c5cab"), (0.5, "#6da7ec"), (0.75, "#c4d9f2"), (1.0, NEUTRAL),
     (1.5, "#f5cbb4"), (2.0, "#f0a07c"), (4.0, "#dc5f42"), (8.0, "#b3302f"), (20.0, "#6e1423"),
 ]
@@ -288,32 +292,89 @@ def metric_label(metric: str) -> str:
 # Fig. A: overhead heatmap
 # ---------------------------------------------------------------------------
 
+# The paper's Fig. A: one representative configuration per test (pilot-2a.md, decision 2) plus the large
+# workloads, each judged on the time it exists to measure. API-overhead tests are CPU time per frame
+# (transfer waits on its copy, so its CPU time is the whole round trip); GPU work is GPU time. Ablations
+# that change nothing measurable (addradd) stay in the supplement's full grids.
+#   (block, test, params, metric, label)
+FIG_A_COLUMNS = [
+    ("cpu", "drawcalls", {"variant": "native", "draws": "100000"}, "Draws, direct 100k"),
+    ("cpu", "drawcalls", {"variant": "indirect", "draws": "100000"}, "Draws, indirect 100k"),
+    ("cpu", "binding_changes", {"variant": "texture", "draws": "10000", "distinct": "16"}, "Texture switches 10k"),
+    ("cpu", "binding_changes", {"variant": "both", "draws": "10000", "distinct": "16"}, "Pipeline+texture 10k"),
+    ("cpu", "create_destroy", {"kind": "buffer", "count": "100"}, "Create buffers"),
+    ("cpu", "create_destroy", {"kind": "texture", "count": "100"}, "Create textures"),
+    # Cold is mostly no-api compiling Slang at runtime; warm shows the cost once its shader cache is filled
+    ("cpu", "pipeline_create", {"kind": "graphics", "cache": "cold"}, "Create pipeline, cold"),
+    ("cpu", "pipeline_create", {"kind": "graphics", "cache": "warm"}, "Create pipeline, warm"),
+    ("cpu", "dispatch_chain", {"variant": "independent", "dispatches": "1000"}, "Dispatches 1k"),
+    ("cpu", "transfer", {"direction": "upload", "bytes": "16777216"}, "Upload 16 MB"),
+    ("cpu", "transfer", {"direction": "readback", "bytes": "16777216"}, "Readback 16 MB"),
+    ("gpu", "dispatch_chain", {"variant": "dependent", "dispatches": "1000"}, "Barriers 1k"),
+    ("gpu", "postprocess", {"passes": "16"}, "Postprocess 16"),
+    ("gpu", "sort", {"n": "1048576"}, "Sort 1M"),
+    ("gpu", "sgemm", {"n": "1024"}, "SGEMM 1024"),
+    ("gpu", "sponza", {"height": "1080", "samples": "1"}, "Sponza"),
+    ("gpu", "bistro", {"height": "1080", "samples": "1", "variant": "gpu"}, "Bistro"),
+    ("gpu", "cornell", {"detail": "6"}, "Cornell"),
+    ("gpu", "gpt2", {"tokens": "64"}, "GPT-2"),
+]
+FIG_A_BLOCKS = {"cpu": "API overhead: CPU time", "gpu": "GPU work: GPU time"}
+FIG_A_HIDDEN = {"addradd"}  # ablation suffixes left out of Fig. A
+
+
 def column_label(test: str, params: tuple) -> str:
     p = params_dict(params)
     if test == "drawcalls":
         draws = int(p["draws"])
         n = f"{draws // 1_000_000}M" if draws >= 1_000_000 else f"{draws // 1000}k" if draws >= 1000 else str(draws)
         return f"drawcalls {p['variant']} {n}"
-    return f"{test} " + " ".join(f"{v}" for _, v in params)
+    return f"{test} " + " ".join(f"{k}={v}" for k, v in params)
 
 
-def plot_overhead_heatmap(table: dict, metric: str, out: Path, devices: list[str]):
-    columns = sorted({(k[1], k[2]) for k in table},
+def plot_overhead_heatmap(table: dict, out: Path, devices: list[str]):
+    """Fig. A: the curated columns, each with its own metric"""
+    columns = []
+    for block, test, params, label in FIG_A_COLUMNS:
+        key = tuple(sorted(params.items()))
+        if any(k[1] == test and k[2] == key for k in table):
+            columns.append((test, key, f"{block}_ns", label, block))
+        else:
+            print(f"note: Fig. A column '{label}' has no results; left out", file=sys.stderr)
+    backends = [b for b in backends_in(table) if not ((a := ablation_of(b)) and a[1] in FIG_A_HIDDEN)]
+    draw_heatmap(table, backends, columns, out / "overhead_heatmap", devices, "Time vs. raw Vulkan 1.4", max_width=7.0)
+
+
+def plot_full_heatmaps(table: dict, out: Path, devices: list[str]):
+    """Supplement: every configuration of every test, once per metric"""
+    configs = sorted({(k[1], k[2]) for k in table},
                      key=lambda c: (c[0], list(VARIANT_LABEL).index(params_dict(c[1]).get("variant", "native"))
                                     if params_dict(c[1]).get("variant") in VARIANT_LABEL else 99,
                                     int(params_dict(c[1]).get("draws", 0)),
                                     # remaining params: numbers numerically, so runs order identically
                                     tuple((k, (0, float(v), "") if v.replace(".", "", 1).isdigit() else (1, 0.0, v))
                                           for k, v in c[1])))
-    backends = backends_in(table)
+    for metric in ("cpu_ns", "gpu_ns"):
+        # Tests that record no time in this metric (no GPU timestamps around a create or a transfer) would
+        # only add columns of n/a
+        columns = [(test, params, metric, column_label(test, params), None) for test, params in configs
+                   if metric in table.get((BASELINE, test, params), {})]
+        draw_heatmap(table, backends_in(table), columns, out / f"overhead_heatmap_full_{metric_label(metric).lower()}",
+                     devices, f"{metric_label(metric)} time vs. raw Vulkan 1.4", max_width=14.0)
+
+
+def draw_heatmap(table: dict, backends: list[str], columns: list, stem: Path, devices: list[str], bar_label: str,
+                 max_width: float):
+    """columns: (test, params, metric, label, block). Consecutive columns of one block get a header and
+    a gap between blocks."""
     if BASELINE not in backends:
-        print(f"no {BASELINE} results; skipping the heatmap", file=sys.stderr)
+        print(f"no {BASELINE} results; skipping {stem.name}", file=sys.stderr)
         return
 
     values, texts, timeouts = [], [], set()
     for y, backend in enumerate(backends):
         row, row_text = [], []
-        for x, (test, params) in enumerate(columns):
+        for x, (test, params, metric, _, _) in enumerate(columns):
             entry = table.get((backend, test, params))
             base = table.get((BASELINE, test, params))
             if entry and entry["status"] == "timeout":
@@ -324,14 +385,15 @@ def plot_overhead_heatmap(table: dict, metric: str, out: Path, devices: list[str
             elif entry and base and metric in entry and metric in base and base[metric]["median"] > 0:
                 ratio = entry[metric]["median"] / base[metric]["median"]
                 row.append(math.log2(ratio))
-                row_text.append(f"{ratio:.2f}")
+                # Three significant figures at most, so 1035x fits a cell as well as 0.25x does
+                row_text.append(f"{ratio:.0f}" if ratio >= 100 else f"{ratio:.1f}" if ratio >= 10 else f"{ratio:.2f}")
             else:
                 row.append(float("nan"))
                 row_text.append("n/a")
         values.append(row)
         texts.append(row_text)
 
-    width = min(7.0, 1.2 + 0.32 * len(columns))
+    width = min(max_width, 1.2 + 0.32 * len(columns))
     fig, ax = plt.subplots(figsize=(width, 0.35 + 0.2 * len(backends)))
     ax.grid(False)
     ax.set_facecolor(NEUTRAL)
@@ -360,7 +422,7 @@ def plot_overhead_heatmap(table: dict, metric: str, out: Path, devices: list[str
             dark_cell = not math.isnan(v) and (v < -1.2 or v > 1.8)
             ax.text(x, y, text, ha="center", va="center", fontsize=4.5,
                     color="white" if dark_cell else (INK_SECONDARY if text == "n/a" else INK))
-    ax.set_xticks(range(len(columns)), [column_label(*c) for c in columns], rotation=60, ha="right",
+    ax.set_xticks(range(len(columns)), [c[3] for c in columns], rotation=45 if max_width <= 7 else 60, ha="right",
                   rotation_mode="anchor")
     ax.set_yticks(range(len(backends)), [style(b)[0] for b in backends])
     ax.tick_params(length=0)
@@ -371,15 +433,25 @@ def plot_overhead_heatmap(table: dict, metric: str, out: Path, devices: list[str
     ax.set_yticks([y - 0.5 for y in range(1, len(backends))], minor=True)
     ax.grid(which="minor", color="white", linewidth=0.8)
     ax.tick_params(which="minor", length=0)
+    # Blocks: a wider white gap between them and a header over each
+    starts = [x for x, c in enumerate(columns) if c[4] and (x == 0 or columns[x - 1][4] != c[4])]
+    for i, x0 in enumerate(starts):
+        x1 = starts[i + 1] if i + 1 < len(starts) else len(columns)
+        if x0:
+            ax.axvline(x0 - 0.5, color="white", linewidth=3, zorder=5)
+        ax.text((x0 + x1 - 1) / 2, -0.62, FIG_A_BLOCKS.get(columns[x0][4], columns[x0][4]), ha="center",
+                va="bottom", fontsize=6, color=INK)
+        ax.plot([x0 - 0.4, x1 - 0.6], [-0.58, -0.58], color=INK_SECONDARY, linewidth=0.5, clip_on=False)
+    ax.set_ylim(len(backends) - 0.5, -0.5)  # the header rules sit outside the axes; don't let them widen it
     bar = fig.colorbar(image, ax=ax, fraction=0.03, pad=0.01, ticks=[math.log2(t) for t in HEAT_TICKS])
-    bar.ax.set_yticklabels([f"{t:g}x" for t in HEAT_TICKS])
+    bar.ax.set_yticklabels([f"{t:g}x" for t in HEAT_TICKS[:-1]] + [f"\u2265{HEAT_TICKS[-1]:g}x"])
     bar.outline.set_visible(False)
-    bar.set_label(f"{metric_label(metric)} time vs. raw Vulkan", fontsize=6)
+    bar.set_label(bar_label, fontsize=6)
     if timeouts:
         limit = max((t for _, _, t in timeouts if t), default=None)
         bar.ax.text(0.5, 1.03, "T/O: timed out" + (f"\n(run > {limit:g} s)" if limit else ""),
                     transform=bar.ax.transAxes, ha="center", va="bottom", fontsize=4.5, color=INK_SECONDARY)
-    save(fig, out / "overhead_heatmap", devices)
+    save(fig, stem, devices)
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +502,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results", nargs="+", type=Path, help="results JSON files from run_all.py")
     ap.add_argument("--out", type=Path, default=ROOT / "paper" / "figures")
-    ap.add_argument("--metric", choices=["cpu", "gpu", "frame"], default="cpu")
+    ap.add_argument("--metric", choices=["cpu", "gpu", "frame"], default="cpu", help="Fig. B's metric")
     args = ap.parse_args()
 
     setup_matplotlib()
@@ -440,7 +512,8 @@ def main() -> int:
         print(f"warning: results from several GPUs mixed together: {devices}", file=sys.stderr)
     metric = f"{args.metric}_ns"
     plot_drawcalls_scaling(table, metric, args.out, devices)
-    plot_overhead_heatmap(table, metric, args.out, devices)
+    plot_overhead_heatmap(table, args.out, devices)
+    plot_full_heatmaps(table, args.out, devices)
     write_csv(table, args.out)
     write_startup_csv(table, args.out)
     return 0
