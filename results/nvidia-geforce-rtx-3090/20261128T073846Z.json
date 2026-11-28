@@ -1,0 +1,591 @@
+{
+ "meta": {
+  "schema": 1,
+  "started": "2026-11-28T07:38:46Z",
+  "quick": false,
+  "repeats": 3,
+  "timeout_s": 600,
+  "repo": {
+   "commit": "6b0158709045c6be43494e33de2b6a2f712d01b5",
+   "dirty": true,
+   "patched": {
+    "third_party/lightweightvk": [
+     "optional-input-attachment-indexing"
+    ]
+   },
+   "submodules": {
+    "third_party/NoGraphicsAPI": "ffd9f2ab6b7442dcfbe0cb0051d84d0edb078d89",
+    "third_party/cgltf": "360db1a95480fe102ae9c69b27c5d101167ff5ba",
+    "third_party/lightweightvk": "d62da9f73cf03d93e1c9e2b0624877d70a99f65b",
+    "third_party/no-api": "7c242005ffff511133584e67d18204aac199d159",
+    "third_party/no-api/external/slang": "6eb89786ca882d71049c8568638e247f60864b6f",
+    "third_party/no-api/external/slang/external/WindowsToolchain": "9dc178a86fcbbf13c94b4cd4cb046f238d26c8da",
+    "third_party/no-api/external/slang/external/catch2": "69e0473f6e98d47c93518424c08ee69ee632c0f0",
+    "third_party/no-api/external/slang/external/cmark": "924936d0427cb25a61169739a7660230bffa6ea6",
+    "third_party/no-api/external/slang/external/fast_float": "e0b53eaf63c6d00e0725788ef1dbb759aa321d79",
+    "third_party/no-api/external/slang/external/glm": "efec5db081e3aad807d0731e172ac597f6a39447",
+    "third_party/no-api/external/slang/external/glslang": "d1f52c8993a501bd52d4fbd044bfeb9ecdceb9f4",
+    "third_party/no-api/external/slang/external/imgui": "8936b58fe26e8c3da834b8f60b06511d537b4c63",
+    "third_party/no-api/external/slang/external/lua": "3fe7be956f23385aa1950dc31e2f25127ccfc0ea",
+    "third_party/no-api/external/slang/external/lz4": "7f71be01f2c6f6b2c3cddb67eef8c38eab12ffd4",
+    "third_party/no-api/external/slang/external/metal-cpp": "a63bd172ddcba73a3d87ca32032b66ad41ddb9a6",
+    "third_party/no-api/external/slang/external/mimalloc": "8c532c32c3c96e5ba1f2283e032f69ead8add00f",
+    "third_party/no-api/external/slang/external/miniz": "6ef6c68f4fcbb8287aa8edf9c6670804932f41c6",
+    "third_party/no-api/external/slang/external/nlohmann-json": "d96329f8d6dee5da67c5ebd861acab25445d0ddb",
+    "third_party/no-api/external/slang/external/optix-dev": "a1280c1863ff19d87f8e827468a4cc906ba9032a",
+    "third_party/no-api/external/slang/external/replxx": "1f149bfe20bf6e49c1afd4154eaf0032c8c2fda2",
+    "third_party/no-api/external/slang/external/slang-rhi": "079b75b54c49e6546fd611c9a91a25307c279668",
+    "third_party/no-api/external/slang/external/slang-user-skills": "5bf94dc23702a8fe699c1a834c7a59b7d0daf232",
+    "third_party/no-api/external/slang/external/spirv-headers": "496543121ce6419f23d6fa5d7194ba66c36212d2",
+    "third_party/no-api/external/slang/external/spirv-tools": "ef96ed763b43b59b33b31b362f09a02b729fa1c9",
+    "third_party/no-api/external/slang/external/tinyobjloader": "d541711a794343de4ef5ea76f037c9fb9c127a55",
+    "third_party/no-api/external/slang/external/unordered_dense": "73f3cbb237e84d483afafc743f1f14ec53e12314",
+    "third_party/no-api/external/slang/external/vulkan": "387259ecf4b0fe0cfac161b1d0b0a74e42796710",
+    "third_party/stb": "d14d46f6b44456eb88beac58cba833a4135d4c89"
+   }
+  },
+  "host": {
+   "platform": "Linux-7.3.5-2-cachyos-x86_64-with-glibc2.44",
+   "python": "3.14.10"
+  },
+  "gpu_clocks_before": {
+   "nvidia_smi": "NVIDIA GeForce RTX 3090, 210 MHz, 2100 MHz, 405 MHz, Disabled, 420.00 W",
+   "card0": {
+    "gt_min_freq_mhz": "1600",
+    "gt_max_freq_mhz": "1600",
+    "gt_boost_freq_mhz": "1600"
+   }
+  },
+  "cpu_affinity": "2",
+  "cpu_core_types": {
+   "core": "0-15",
+   "atom": "16-23"
+  },
+  "cpu_governor": "performance",
+  "cpu_turbo": "off",
+  "busy_processes": [
+   [
+    "python",
+    1.01
+   ]
+  ],
+  "machine_warnings": [
+   "'python' is using 101% of a core"
+  ],
+  "finished": "2026-11-28T07:38:48Z",
+  "gpu_clocks_after": {
+   "nvidia_smi": "NVIDIA GeForce RTX 3090, 1800 MHz, 2100 MHz, 9751 MHz, Disabled, 420.00 W",
+   "card0": {
+    "gt_min_freq_mhz": "1600",
+    "gt_max_freq_mhz": "1600",
+    "gt_boost_freq_mhz": "1600"
+   }
+  }
+ },
+ "runs": [
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:47Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "buffer"
+   },
+   "status": "ok",
+   "detail": "all 16384 words of the buffer match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 2956.555,
+     "stddev": 18.468960107087394,
+     "min": 2923,
+     "p5": 2932.95,
+     "median": 2951,
+     "p95": 2985,
+     "p99": 2993.01,
+     "max": 2995
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 2991.35,
+     "stddev": 18.380880934264226,
+     "min": 2958,
+     "p5": 2967.95,
+     "median": 2986,
+     "p95": 3020,
+     "p99": 3028,
+     "max": 3030
+    }
+   },
+   "startup": {
+    "backend_ns": 178423084,
+    "test_ns": 263216,
+    "first_frame_ns": 4056,
+    "to_first_frame_ns": 178692338
+   },
+   "repeat": 0,
+   "exit_code": 0
+  },
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:47Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "texture"
+   },
+   "status": "ok",
+   "detail": "all 65536 words of the texture match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 131764.355,
+     "stddev": 2175.2819557265557,
+     "min": 129997,
+     "p5": 130455.2,
+     "median": 131099.5,
+     "p95": 135737.44999999998,
+     "p99": 139812.61,
+     "max": 148163
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 131806.42,
+     "stddev": 2176.4477798218495,
+     "min": 130038,
+     "p5": 130493.2,
+     "median": 131144,
+     "p95": 135779.3,
+     "p99": 139854.75999999998,
+     "max": 148208
+    }
+   },
+   "startup": {
+    "backend_ns": 142105395,
+    "test_ns": 667755,
+    "first_frame_ns": 151742,
+    "to_first_frame_ns": 142926873
+   },
+   "repeat": 0,
+   "exit_code": 0
+  },
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:48Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "buffer"
+   },
+   "status": "ok",
+   "detail": "all 16384 words of the buffer match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 2873.865,
+     "stddev": 17.213316540738404,
+     "min": 2821,
+     "p5": 2849,
+     "median": 2871.5,
+     "p95": 2899,
+     "p99": 2909.02,
+     "max": 2935
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 2908.73,
+     "stddev": 17.25909853996031,
+     "min": 2856,
+     "p5": 2884,
+     "median": 2906.5,
+     "p95": 2933.05,
+     "p99": 2943.04,
+     "max": 2969
+    }
+   },
+   "startup": {
+    "backend_ns": 140069290,
+    "test_ns": 226583,
+    "first_frame_ns": 3812,
+    "to_first_frame_ns": 140301865
+   },
+   "repeat": 1,
+   "exit_code": 0
+  },
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:48Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "texture"
+   },
+   "status": "ok",
+   "detail": "all 65536 words of the texture match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 133876.88,
+     "stddev": 2213.9275034546104,
+     "min": 132281,
+     "p5": 132516.55,
+     "median": 133305.5,
+     "p95": 137313,
+     "p99": 142267.75999999998,
+     "max": 153825
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 133921.295,
+     "stddev": 2215.173647690427,
+     "min": 132326,
+     "p5": 132559.6,
+     "median": 133350.5,
+     "p95": 137358.15,
+     "p99": 142327.72999999998,
+     "max": 153869
+    }
+   },
+   "startup": {
+    "backend_ns": 137680141,
+    "test_ns": 677558,
+    "first_frame_ns": 152769,
+    "to_first_frame_ns": 138512492
+   },
+   "repeat": 1,
+   "exit_code": 0
+  },
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:48Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "buffer"
+   },
+   "status": "ok",
+   "detail": "all 16384 words of the buffer match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 2838.505,
+     "stddev": 20.13547021561749,
+     "min": 2783,
+     "p5": 2801.65,
+     "median": 2838,
+     "p95": 2874,
+     "p99": 2884.04,
+     "max": 2898
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 2883.68,
+     "stddev": 20.26799343272404,
+     "min": 2828,
+     "p5": 2846.65,
+     "median": 2883,
+     "p95": 2918.1,
+     "p99": 2931.0299999999997,
+     "max": 2943
+    }
+   },
+   "startup": {
+    "backend_ns": 134566822,
+    "test_ns": 230794,
+    "first_frame_ns": 3871,
+    "to_first_frame_ns": 134803471
+   },
+   "repeat": 2,
+   "exit_code": 0
+  },
+  {
+   "schema": 1,
+   "timestamp": "2026-11-28T07:38:48Z",
+   "backend": "nographicsapi",
+   "test": "create_destroy",
+   "params": {
+    "count": "100",
+    "kind": "texture"
+   },
+   "status": "ok",
+   "detail": "all 65536 words of the texture match",
+   "verified": true,
+   "device": {
+    "api": "vulkan",
+    "api_version": "1.4.357",
+    "name": "NVIDIA GeForce RTX 3090",
+    "driver_name": "NVIDIA",
+    "driver_info": "620.73.04",
+    "driver_version": "2601664768",
+    "vendor_id": 4318,
+    "device_id": 8708,
+    "framework": "nographicsapi",
+    "mesh_shaders": "yes",
+    "nga_patches": "optional-gen12-features",
+    "nga_version": "ffd9f2ab6b74"
+   },
+   "host": {
+    "arch": "x86_64",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700K",
+    "cpu_governor": "performance",
+    "kernel": "7.3.5-2-cachyos",
+    "os": "Linux"
+   },
+   "config": {
+    "warmup": 10,
+    "frames": 200,
+    "validation": false,
+    "build_type": "Release",
+    "compiler": "gcc 16.2.1 20260810"
+   },
+   "metrics": {
+    "cpu_ns": {
+     "n": 200,
+     "mean": 133294.635,
+     "stddev": 1912.9235621288526,
+     "min": 131727,
+     "p5": 132087.05,
+     "median": 132772.5,
+     "p95": 136068.6,
+     "p99": 140975.02,
+     "max": 149115
+    },
+    "gpu_ns": {
+     "n": 0,
+     "mean": 0,
+     "stddev": 0,
+     "min": 0,
+     "p5": 0,
+     "median": 0,
+     "p95": 0,
+     "p99": 0,
+     "max": 0
+    },
+    "frame_ns": {
+     "n": 200,
+     "mean": 133339.675,
+     "stddev": 1919.115499619394,
+     "min": 131765,
+     "p5": 132129.05,
+     "median": 132812.5,
+     "p95": 136145.7,
+     "p99": 141020.43,
+     "max": 149158
+    }
+   },
+   "startup": {
+    "backend_ns": 136747811,
+    "test_ns": 680523,
+    "first_frame_ns": 152580,
+    "to_first_frame_ns": 137583175
+   },
+   "repeat": 2,
+   "exit_code": 0
+  }
+ ]
+}
