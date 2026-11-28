@@ -9,7 +9,6 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
   - `noapi-vulkan` (proves near-zero overhead on native modern Vulkan) *(done)*
   - `NoGraphicsAPI` (`sebbbi/NoGraphicsAPI` — the reference native implementation of the "No Graphics API" design) *(done; separate build group `nographicsapi`; one disclosed patch making mesh shaders, formatless storage reads and <64-bit timestamps optional for Intel Gen12; no MSAA, so it runs Sponza/Bistro at `samples=1` only)*
   - `lightweightvk` (native modern-RHI anchor) *(done)*
-  - `luisacompute` (`LuisaGroup/LuisaCompute` — academic unified bindless/stream RHI peer, SIGGRAPH Asia 2022)
   - `webgpu-dawn` (native WebGPU baseline) *(done)*
   - `noapi-webgpu` (isolates `no-api`'s WebGPU emulation cost from browser/WASM overhead) *(done)*
   - `no-api` ablations (`rootbuf`, `samplerlookup`, `addradd`) — direct causal evidence for `no-api`'s WebGPU emulation design *(done)*
@@ -20,7 +19,7 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
   - `raw WebGPU (Chrome, JS)` *(optional, subset: `drawcalls`, `binding_changes`, `sponza`)* — separates C++/wasm64 overhead from hand-written JS WebGPU
 - **Tier 3 — Web Ecosystem Case Study (Sponza only, no microbenchmarks):**
   - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) rendering the same Sponza glTF, camera, and resolution in Chrome. Framed explicitly as an end-to-end deployment comparison against standard web 3D engines, not an RHI microbenchmark.
-- **Related-work-only frameworks (Table 1 feature & portability matrix, not benchmarked):** `meta/igl`, `SDL3 GPU`, `NVRHI`, `wgpu`. Table 1 highlights the empty intersection: pointer/bindless RHI + browser WebGPU.
+- **Related-work-only frameworks (Table 1 feature & portability matrix, not benchmarked):** `meta/igl`, `SDL3 GPU`, `NVRHI`, `wgpu`, `LuisaCompute` (cut from Tier 1 on 2026-11-27: a compute-first DSL framework with no web target or root-pointer model, whose own shader codegen would make GPU-time gaps compiler-vs-Slang rather than API-vs-API, at the cost of porting every shader to its DSL). Table 1 highlights the empty intersection: pointer/bindless RHI + browser WebGPU.
 - **Large workloads:** PBR Sponza (CPU-driven raster), **GPU-driven Bistro (downsized)** (textures capped at ≤1024 px / compressed so it fits cleanly in Chrome and WebGPU memory limits while keeping the full draw/material/texture count to stress bindless heaps and compute culling → indirect draws), Cornell box (compute path tracer with a software BVH on every framework), GPT-2 inference.
 - **Microbenchmarks (locked in [pilot-2a.md](pilot-2a.md)):** draw-call throughput (direct and multi-draw-indirect), binding/pipeline changes, chains of tiny dispatches with barriers, resource create/destroy, upload/readback, post-process pass chain. *(`async_compute` cut; `reduce` and `scan` moved to supplement.)*
 - **Startup & web deployment:** pipeline/shader creation (cold and cached), time to first frame, native binary size, browser WASM + Slang-WASM bundle size (gzipped), LOC per backend.
@@ -41,7 +40,7 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
 ## Credibility (no-api is the author's own project)
 Reviewers will look for bias, so:
 - Implement every competitor the way its own samples/docs recommend, and cite the sample each implementation is based on.
-- Ask competing libraries' maintainers (e.g. NoGraphicsAPI, LightweightVK, LuisaCompute, TypeGPU) to review their backends before submission.
+- Ask competing libraries' maintainers (e.g. NoGraphicsAPI, LightweightVK, TypeGPU) to review their backends before submission.
 - Normalize everything to raw Vulkan, and report results where `no-api` loses (including Slang-WASM bundle size, cold compile time, and WebGPU GPU regressions).
 - Frame Tier 3 (Three.js / Babylon.js) honestly as high-level scene-graph engines on an end-to-end scene, never as an RHI microbenchmark comparison.
 - Publish the harness, raw JSON, browser runner, and plotting scripts as an artifact (aim for a reproducibility badge).
@@ -68,7 +67,7 @@ shaders/                # Slang sources → SPIR-V / WGSL
 assets/                 # fetch/prep scripts for Sponza, downsized Bistro, GPT-2 124M weights (not committed)
 harness/                # common: timing, CLI, JSON results, scene/model loaders, reference checks
   backend.h             # small interface each framework implements per test
-backends/<framework>/   # native C++ backends (vulkan, noapi-vulkan, nographicsapi, webgpu-dawn, noapi-webgpu, lightweightvk, luisacompute)
+backends/<framework>/   # native C++ backends (vulkan, noapi-vulkan, nographicsapi, webgpu-dawn, noapi-webgpu, lightweightvk)
 web/                    # browser harness + Emscripten builds + TypeGPU / Three.js Sponza case study
 tests/                  # test definitions (params, sweep ranges, correctness criteria)
 scripts/run_all.py      # runs the matrix, locks clocks, writes results/<gpu>/<date>.json
@@ -77,7 +76,7 @@ paper/                  # LaTeX (acmart sigconf)
 ```
 
 ## Methodology
-- Native and Emscripten shaders are written once in Slang and shared, so shader codegen isn't a variable. LuisaCompute and TypeGPU use their idiomatic embedded DSL shader paths (C++ DSL and TS/WGSL, respectively), matching how users actually write them.
+- Native and Emscripten shaders are written once in Slang and shared, so shader codegen isn't a variable. TypeGPU uses its idiomatic embedded TS/WGSL shader path, matching how users actually write them.
 - GPU timestamps and CPU submit time recorded separately. Warm up N frames, then report median / p95 / p99 over M frames, across several process/page launches.
 - Fixed resolution, vsync off (`--disable-gpu-vsync` in Chrome), clocks locked where possible, validation off. Pinned driver and browser versions recorded in the results.
 - Correctness gates: FLIP/PSNR against a reference image for render tests; GPT-2 logits checked against the Hugging Face reference within tolerance.
@@ -87,7 +86,7 @@ paper/                  # LaTeX (acmart sigconf)
 2. ~~**Pilot (Tier 1 native):** raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + LightweightVK.~~
    - ~~**2a:** microbenchmarks, startup and compute kernels.~~ *(Done — see [pilot-2a.md](pilot-2a.md): RTX 3090 3-repeat pilot completed, Fig. B locked to draw-call scaling, `async_compute` cut, `reduce`/`scan` moved to supplement.)*
    - ~~**2b:** large workloads (Sponza, Cornell, GPT-2) across the 5 pilot Tier 1 backends.~~ *(Done)*
-   - **2c:** **GPU-driven Bistro (downsized)** asset prep + implementation across Tier 1, plus the `sebbbi/NoGraphicsAPI` and `LuisaCompute` backends (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).
+   - **2c:** **GPU-driven Bistro (downsized)** asset prep + implementation across Tier 1, plus the `sebbbi/NoGraphicsAPI` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2). *(Done; LuisaCompute cut to related work.)*
 3. **Browser tier (Tier 2 + Tier 3):**
    - Emscripten/wasm64 build of the harness + `noapi-webgpu` and `webgpu-dawn` (`raw WebGPU (Chrome, Emscripten)`), automated via headless/controlled Chrome emitting the same JSON schema.
    - `TypeGPU` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).

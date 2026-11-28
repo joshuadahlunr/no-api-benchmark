@@ -13,6 +13,3 @@
 [submodule "third_party/NoGraphicsAPI"]
 	path = third_party/NoGraphicsAPI
 	url = https://github.com/sebbbi/NoGraphicsAPI.git
-[submodule "third_party/LuisaCompute"]
-	path = third_party/LuisaCompute
-	url = https://github.com/LuisaGroup/LuisaCompute.git
