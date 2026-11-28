@@ -77,7 +77,7 @@ public:
 			auto out = ctx_.read_texture(t, cfg_.edge, cfg_.edge);
 			return words_image(out.rgba.data(), out.rgba.size());
 		}
-		HeapPool pool(ctx_.device, gpu::MemoryType::gpu_only, 0);
+		HeapPool pool(ctx_.device, gpu::MemoryType::gpu_only, 1);
 		auto r = pool.allocate(cfg_.bytes);
 		ctx_.upload({r.gpu, cfg_.bytes}, bytes.data(), cfg_.bytes);
 		auto out = ctx_.read({r.gpu, cfg_.bytes});
@@ -97,7 +97,7 @@ private:
 
 class Transfer final : public Test {
 public:
-	Transfer(Context& ctx, const Params& params) : ctx_(ctx), cfg_(transfer::parse(params)), host_(transfer::pattern(cfg_)), gpu_(ctx.device, gpu::MemoryType::gpu_only, 0) {
+	Transfer(Context& ctx, const Params& params) : ctx_(ctx), cfg_(transfer::parse(params)), host_(transfer::pattern(cfg_)), gpu_(ctx.device, gpu::MemoryType::gpu_only, 1) {
 		auto r = gpu_.allocate(cfg_.bytes);
 		device_ = {r.gpu, cfg_.bytes};
 		if(cfg_.upload) {

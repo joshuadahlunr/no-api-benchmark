@@ -79,7 +79,8 @@ void check_errors(const char* where) {
 
 // --- HeapPool -----------------------------------------------------------------------------------
 
-HeapPool::HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk) : device_(device), memory_(memory), chunk_(chunk) {}
+HeapPool::HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk)
+	: device_(device), memory_(memory), chunk_(chunk ? chunk : memory == gpu::MemoryType::cpu_visible ? 16ull << 20 : 256ull << 20) {}
 
 HeapPool::~HeapPool() {
 	for(auto& h: heaps_) gpu::destroy_gpu_heap(h);
@@ -216,7 +217,7 @@ void Context::run(const std::function<void(gpu::CommandBuffer*)>& record) {
 
 void Context::upload(gpu::GpuRange destination, const void* data, uint64_t bytes) {
 	finish();
-	gpu::UploadQueue uploads(device, std::clamp<uint64_t>(align_up(bytes, 16), 1 << 20, 64ull << 20));
+	gpu::UploadQueue uploads(device, std::clamp<uint64_t>(align_up(bytes, 16), 1 << 20, 32ull << 20));
 	if(!uploads.valid()) fail("UploadQueue");
 	uploads.upload_buffer({destination.gpu, bytes}, {data, bytes});
 	uploads.wait();
@@ -228,7 +229,7 @@ void Context::upload_texture(gpu::Texture* texture, const gpu::TextureDesc& desc
 	run([&](gpu::CommandBuffer* c) { gpu::initialize_texture(c, texture); });
 	uint64_t largest = 0;
 	for(auto& l: levels) largest = std::max<uint64_t>(largest, l.size());
-	gpu::UploadQueue uploads(device, std::clamp<uint64_t>(align_up(largest, 16), 1 << 20, 64ull << 20));
+	gpu::UploadQueue uploads(device, std::clamp<uint64_t>(align_up(largest, 16), 1 << 20, 32ull << 20));
 	if(!uploads.valid()) fail("UploadQueue");
 	for(uint32_t m = 0; m < levels.size(); ++m)
 		gpu::upload_texture(uploads, texture, desc, {levels[m].data(), levels[m].size()}, {.mip_level = m});

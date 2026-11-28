@@ -58,7 +58,7 @@ public:
 			out = ctx_.read_texture(target, pipeline_create::kGraphicsEdge, pipeline_create::kGraphicsEdge);
 			gpu::destroy_render_view(view);
 		} else {
-			HeapPool gpu_heap(ctx_.device, gpu::MemoryType::gpu_only, 0), cpu_heap(ctx_.device, gpu::MemoryType::cpu_visible, 0);
+			HeapPool gpu_heap(ctx_.device, gpu::MemoryType::gpu_only, 1), cpu_heap(ctx_.device, gpu::MemoryType::cpu_visible, 1);
 			const uint64_t bytes = pipeline_create::kComputeWords * 4;
 			auto buffer = gpu_heap.allocate(bytes);
 			auto root = cpu_heap.allocate(sizeof(OutputRoot), 16);

@@ -54,10 +54,12 @@ struct Mapped {
 
 // Suballocates GPU heaps of one memory type in chunks, the way NoGraphicsAPI leaves allocation to the
 // application. Allocations are 16-byte aligned (256 for anything indirect or index data might use).
-// Freed only all at once, with the pool.
+// Freed only all at once, with the pool. cpu_visible memory is device-local and host-visible, which
+// without resizable BAR (NVIDIA's default on Linux) is a 256 MiB heap for the whole process, so its
+// chunks are small; chunk 0 picks the default for the memory type, 1 sizes each heap to its allocation.
 class HeapPool {
 public:
-	HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk = 256ull << 20);
+	HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk = 0);
 	~HeapPool();
 	HeapPool(const HeapPool&) = delete;
 	HeapPool& operator=(const HeapPool&) = delete;
