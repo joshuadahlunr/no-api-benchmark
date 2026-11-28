@@ -1,7 +1,7 @@
 # Offline Slang -> SPIR-V compilation for backends that take precompiled shaders.
 #
 # The options mirror what no-api passes to Slang at runtime (slang_compiler.hpp): the spirv_1_5
-# profile, Slang's default optimization level, and an inverted Y so clip space matches WebGPU's.
+# profile, maximal optimization (-O3), and an inverted Y so clip space matches WebGPU's.
 # Keeping them identical means shader codegen is not a variable between no-api and the baselines.
 
 set(NAB_SHADER_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../shaders/common")
@@ -29,7 +29,7 @@ function(nab_slang_spirv target)
 		OUTPUT "${spv}" "${hdr}"
 		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
 		COMMAND "${NAB_SLANGC}" "${src}"
-			-target spirv -profile spirv_1_5 ${invert_y}
+			-target spirv -profile spirv_1_5 -O3 ${invert_y}
 			-entry "${A_ENTRY}" -stage "${A_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
 			-warnings-disable 39001  # explicit binding overlap: kernels.slang aliases a slot as two buffer types on purpose
@@ -46,7 +46,7 @@ endfunction()
 # nab_slang_wgsl(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier>)
 #
 # Compiles one entry point to WGSL, the way no-api's WebGPU backend compiles Slang at runtime
-# (profile glsl_450, no other options), and embeds the text in <SYMBOL>.h like nab_embed_text.
+# (profile glsl_450, -O3), and embeds the text in <SYMBOL>.h like nab_embed_text.
 function(nab_slang_wgsl target)
 	cmake_parse_arguments(A "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
 	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
@@ -58,7 +58,7 @@ function(nab_slang_wgsl target)
 		OUTPUT "${wgsl}" "${hdr}"
 		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
 		COMMAND "${NAB_SLANGC}" "${src}"
-			-target wgsl -profile glsl_450
+			-target wgsl -profile glsl_450 -O3
 			-entry "${A_ENTRY}" -stage "${A_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
 			-warnings-disable 39001

@@ -28,9 +28,9 @@ struct VertexIn {
 struct BindlessSurface : ISceneSurface {
 	SceneMaterial material;
 
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
-		return kTextures2D[texture].SampleLevel(kSamplers[pc.materialSampler], uv, lod);
+		return kTextures2D[texture].SampleGrad(kSamplers[pc.materialSampler], uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return kTextures2D[pc.shadowMap].SampleLevel(kSamplers[pc.shadowSampler], uv, 0.0); }
 	float4 environment(float2 uv, float lod) { return kTextures2D[pc.sky].SampleLevel(kSamplers[pc.materialSampler], uv, lod); }
@@ -53,10 +53,10 @@ float4 vsShadow(float3 position : POSITION) : SV_Position { return sceneShadowVe
 float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDepth(position.z); }
 
 SceneOutput shade(SceneVaryings v, bool alphaMask) {
-	let lod = sceneUvLod(v.uv);
+	let grad = sceneUvGrad(v.uv);
 	BindlessSurface s;
 	s.material = pc.materials[pc.material];
-	return sceneShade(s, *pc.frame, s.material, v, lod, alphaMask);
+	return sceneShade(s, *pc.frame, s.material, v, grad, alphaMask);
 }
 
 [shader("fragment")]

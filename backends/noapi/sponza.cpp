@@ -219,6 +219,7 @@ constexpr GpuSamplerDesc kMaterialSampler{
 	.mag_filter = FILTER_LINEAR,
 	.min_filter = FILTER_LINEAR,
 	.mip_filter = FILTER_LINEAR,
+	.max_anisotropy = 16,
 };
 
 // KTX2 names its formats by VkFormat; no-api's compressed FORMATs follow the same order as Vulkan's
@@ -259,27 +260,29 @@ public:
 		hdr_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, post_usage);
 		ambient_ = create(cfg_.width, cfg_.height, FORMAT_RGBA16_FLOAT, post_usage);
 		ao_ = create(cfg_.width, cfg_.height, FORMAT_RGBA8_UNORM, post_usage);
-		for(uint32_t i = 0; i < kBloomLevels; ++i) {
-			const uint32_t w = std::max(cfg_.width >> (i + 1), 1u), h = std::max(cfg_.height >> (i + 1), 1u);
-			bloom_down_.push_back(create(w, h, FORMAT_RGBA16_FLOAT, post_usage));
-			if(i + 1 < kBloomLevels) bloom_up_.push_back(create(w, h, FORMAT_RGBA16_FLOAT, post_usage));
-		}
+		const uint32_t bloom_w = std::max(cfg_.width >> 1, 1u), bloom_h = std::max(cfg_.height >> 1, 1u);
+		bloom_down_ = create(bloom_w, bloom_h, FORMAT_RGBA16_FLOAT, post_usage, kBloomLevels);
+		for(auto& t: bloom_up_) t = create(bloom_w, bloom_h, FORMAT_RGBA16_FLOAT, post_usage, kBloomLevels - 1);
 
 		// The heap: the scene's textures at their scene index, then the shadow map, the sky, and what the passes after the main one read
 		const uint32_t shadow_index = (uint32_t)textures_.size(), sky_index = shadow_index + 1;
-		std::vector<const Texture*> post_inputs{&hdr_, &ambient_, &ao_};
-		for(auto& t: bloom_down_) post_inputs.push_back(&t);
-		for(auto& t: bloom_up_) post_inputs.push_back(&t);
-		auto* heap = gpuMalloc<GpuTextureDescriptor>(q_, sky_index + 1 + post_inputs.size(), MEMORY_DESCRIPTOR_HEAP);
+		const uint32_t post_count = 3 + kBloomLevels + (kBloomLevels - 1);
+		auto* heap = gpuMalloc<GpuTextureDescriptor>(q_, sky_index + 1 + post_count, MEMORY_DESCRIPTOR_HEAP);
 		owned_.push_back(heap);
 		for(uint32_t i = 0; i < shadow_index; ++i) heap[i] = gpuTextureViewDescriptor(q_, textures_[i].texture, GpuViewDesc{});
 		heap[shadow_index] = gpuTextureViewDescriptor(q_, shadow_color_.texture, GpuViewDesc{});
 		heap[sky_index] = gpuTextureViewDescriptor(q_, sky_.texture, GpuViewDesc{});
-		for(uint32_t i = 0; i < post_inputs.size(); ++i) {
-			heap[sky_index + 1 + i] = gpuTextureViewDescriptor(q_, post_inputs[i]->texture, GpuViewDesc{});
-			heap_index_[post_inputs[i]] = sky_index + 1 + i;
-		}
-		heap_index_[&sky_] = sky_index;
+		uint32_t slot = sky_index + 1;
+		auto add_view = [&](const Texture& tex, uint32_t mip = 0) {
+			heap[slot] = gpuTextureViewDescriptor(q_, tex.texture, GpuViewDesc{.baseMip = static_cast<uint8_t>(mip), .mipCount = 1});
+			return slot++;
+		};
+		sky_index_ = sky_index;
+		hdr_index_ = add_view(hdr_);
+		ambient_index_ = add_view(ambient_);
+		ao_index_ = add_view(ao_);
+		for(uint32_t i = 0; i < kBloomLevels; ++i) bloom_down_index_[i] = add_view(bloom_down_, i);
+		for(uint32_t i = 0; i + 1 < kBloomLevels; ++i) bloom_up_index_[i] = add_view(bloom_up_[i & 1], i);
 		heap_ = gpuHostToDevicePointer(q_, heap);
 		gpuSyncMemoryEXT(q_, heap_);
 
@@ -332,9 +335,7 @@ public:
 			if(p) gpuFreePipeline(q_, p);
 		for(auto d: {depth_state_, sky_depth_state_})
 			if(d) gpuFreeDepthStencilState(q_, d);
-		for(auto* t: {&sky_, &hdr_, &hdr_msaa_, &ambient_, &ambient_msaa_, &ao_}) free_texture(q_, *t);
-		for(auto& t: bloom_down_) free_texture(q_, t);
-		for(auto& t: bloom_up_) free_texture(q_, t);
+		for(auto* t: {&sky_, &hdr_, &hdr_msaa_, &ambient_, &ambient_msaa_, &ao_, &bloom_down_, &bloom_up_[0], &bloom_up_[1]}) free_texture(q_, *t);
 		for(auto& t: textures_) free_texture(q_, t);
 		for(auto* t: {&shadow_color_, &shadow_depth_, &color_, &depth_}) free_texture(q_, *t);
 		for(gpu* b: {vertices_, indices_, constants_, materials_, roots_, pass_roots_, post_roots_, fullscreen_indices_, cull_draws_, draw_materials_, cull_root_, draw_root_, shadow_args_, opaque_args_, masked_args_})
@@ -453,22 +454,26 @@ private:
 	// input a pass doesn't read names the sky, which no pass renders to.
 	void make_post_passes() {
 		std::vector<PostRoot> roots;
-		auto pass = [&](GpuPipeline* pipeline, std::array<const Texture*, 4> inputs, const Texture* target, float tx = 0, float ty = 0) {
-			PostRoot r{constants_, {}, {}, {tx, ty, float(target->width), float(target->height)}};
-			for(uint32_t k = 0; k < 4; ++k) r.inputs[k] = heap_index_.at(inputs[k] ? inputs[k] : &sky_);
+		auto pass = [&](GpuPipeline* pipeline, std::array<uint32_t, 4> inputs, const Texture* target, uint32_t mip = 0, float tx = 0, float ty = 0) {
+			const uint32_t w = std::max(target->width >> mip, 1u), h = std::max(target->height >> mip, 1u);
+			PostRoot r{constants_, {}, {}, {tx, ty, float(w), float(h)}};
+			for(uint32_t k = 0; k < 4; ++k) r.inputs[k] = inputs[k] == UINT32_MAX ? sky_index_ : inputs[k];
 			roots.push_back(r);
-			post_passes_.push_back({pipeline, target});
+			post_passes_.push_back({pipeline, target, mip});
 		};
-		pass(gtao_pipeline_, {&ambient_}, &ao_);
+		pass(gtao_pipeline_, {ambient_index_, UINT32_MAX, UINT32_MAX, UINT32_MAX}, &ao_);
 		for(uint32_t i = 0; i < kBloomLevels; ++i) {
-			const Texture* above = i ? &bloom_down_[i - 1] : &hdr_;
-			pass(down_pipeline_, {above}, &bloom_down_[i], 1.0f / above->width, 1.0f / above->height);
+			const uint32_t above = i ? bloom_down_index_[i - 1] : hdr_index_;
+			const uint32_t aw = i ? std::max(bloom_down_.width >> (i - 1), 1u) : hdr_.width;
+			const uint32_t ah = i ? std::max(bloom_down_.height >> (i - 1), 1u) : hdr_.height;
+			pass(down_pipeline_, {above, UINT32_MAX, UINT32_MAX, UINT32_MAX}, &bloom_down_, i, 1.0f / aw, 1.0f / ah);
 		}
 		for(uint32_t i = kBloomLevels - 1; i-- > 0;) {
-			const Texture* below = i + 2 < kBloomLevels ? &bloom_up_[i + 1] : &bloom_down_[i + 1];
-			pass(up_pipeline_, {&bloom_down_[i], below}, &bloom_up_[i], 1.0f / below->width, 1.0f / below->height);
+			const uint32_t below = i + 2 < kBloomLevels ? bloom_up_index_[i + 1] : bloom_down_index_[i + 1];
+			const uint32_t bw = std::max(bloom_down_.width >> (i + 1), 1u), bh = std::max(bloom_down_.height >> (i + 1), 1u);
+			pass(up_pipeline_, {bloom_down_index_[i], below, UINT32_MAX, UINT32_MAX}, &bloom_up_[i & 1], i, 1.0f / bw, 1.0f / bh);
 		}
-		pass(composite_pipeline_, {&hdr_, &ambient_, &ao_, &bloom_up_[0]}, &color_);
+		pass(composite_pipeline_, {hdr_index_, ambient_index_, ao_index_, bloom_up_index_[0]}, &color_);
 		post_roots_ = upload_gpu(q_, roots.data(), roots.size() * sizeof(PostRoot));
 	}
 
@@ -481,7 +486,7 @@ private:
 
 		for(size_t i = 0; i < post_passes_.size(); ++i) {
 			gpuBarrier(cmd, STAGE_RASTER_COLOR_OUT, STAGE_PIXEL_SHADER);
-			GpuColorAttachment c{.texture = post_passes_[i].target->texture, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_STORE, .clearValue = {0, 0, 0, 1}};
+			GpuColorAttachment c{.texture = post_passes_[i].target->texture, .mipLevel = post_passes_[i].mip, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_STORE, .clearValue = {0, 0, 0, 1}};
 			gpuBeginRenderPass(cmd, GpuRenderPassDesc{.colorAttachments = {&c, 1}});
 			gpuSetPipeline(cmd, post_passes_[i].pipeline);
 			gpu* root = post_roots_ + i * sizeof(PostRoot);
@@ -576,11 +581,14 @@ private:
 	GpuPipeline *cull_ = nullptr, *gd_shadow_ = nullptr, *gd_opaque_ = nullptr, *gd_masked_ = nullptr;
 	GpuDepthStencilState* depth_state_ = nullptr;
 	Texture sky_, hdr_, hdr_msaa_, ambient_, ambient_msaa_, ao_;
-	std::vector<Texture> bloom_down_, bloom_up_;  // the last up level is the last down level
-	std::map<const Texture*, uint32_t> heap_index_;
+	Texture bloom_down_, bloom_up_[2];  // one mip chain down; two ping-pong chains up so a pass never samples the texture it renders to
+	uint32_t sky_index_ = 0, hdr_index_ = 0, ambient_index_ = 0, ao_index_ = 0;
+	std::array<uint32_t, kBloomLevels> bloom_down_index_{};
+	std::array<uint32_t, kBloomLevels - 1> bloom_up_index_{};
 	struct PostPass {
 		GpuPipeline* pipeline;
 		const Texture* target;
+		uint32_t mip;
 	};
 	std::vector<PostPass> post_passes_;
 	gpu *pass_roots_ = nullptr, *post_roots_ = nullptr, *fullscreen_indices_ = nullptr;  // the sky's root, the post passes', in order

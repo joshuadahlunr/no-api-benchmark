@@ -28,9 +28,9 @@ struct VertexIn {
 struct BindlessSurface : ISceneSurface {
 	SceneMaterial material;
 
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
-		return kTextures2D[NonUniformResourceIndex(texture)].SampleLevel(kSamplers[pc.materialSampler], uv, lod);
+		return kTextures2D[NonUniformResourceIndex(texture)].SampleGrad(kSamplers[pc.materialSampler], uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return kTextures2D[pc.shadowMap].SampleLevel(kSamplers[pc.shadowSampler], uv, 0.0); }
 	float4 environment(float2 uv, float lod) { return kTextures2D[pc.sky].SampleLevel(kSamplers[pc.materialSampler], uv, lod); }
@@ -49,7 +49,7 @@ BistroVaryings vsMain(VertexIn v, uint instance : SV_VulkanInstanceID) {
 SceneOutput shade(ScenePoint p, uint draw, bool alphaMask) {
 	BindlessSurface s;
 	s.material = pc.materials[pc.drawMaterials[draw]];
-	return sceneShadePoint(s, *pc.frame, s.material, p, sceneUvLod(p.uv), alphaMask);
+	return sceneShadePoint(s, *pc.frame, s.material, p, sceneUvGrad(p.uv), alphaMask);
 }
 
 [shader("fragment")]

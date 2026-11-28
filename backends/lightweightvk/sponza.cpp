@@ -191,7 +191,8 @@ public:
 			check(result, "createTexture");
 		}
 		material_sampler_ = ctx_.ctx->createSampler({.minFilter = lvk::SamplerFilter_Linear, .magFilter = lvk::SamplerFilter_Linear,
-			.mipMap = lvk::SamplerMip_Linear, .wrapU = lvk::SamplerWrap_Repeat, .wrapV = lvk::SamplerWrap_Repeat, .wrapW = lvk::SamplerWrap_Repeat},
+			.mipMap = lvk::SamplerMip_Linear, .wrapU = lvk::SamplerWrap_Repeat, .wrapV = lvk::SamplerWrap_Repeat, .wrapW = lvk::SamplerWrap_Repeat,
+			.maxAnisotropic = 16},
 			&result);
 		check(result, "createSampler");
 		shadow_sampler_ = ctx_.ctx->createSampler({.minFilter = lvk::SamplerFilter_Nearest, .magFilter = lvk::SamplerFilter_Nearest,

@@ -127,6 +127,7 @@ public:
 		linear.mipmapFilter = WGPUMipmapFilterMode_Linear;
 		linear.addressModeU = linear.addressModeV = linear.addressModeW = WGPUAddressMode_Repeat;
 		linear.lodMaxClamp = 32.0f;
+		linear.maxAnisotropy = 16;
 		material_sampler_ = wgpuDeviceCreateSampler(dev_.device, &linear);
 
 		make_mipgen();

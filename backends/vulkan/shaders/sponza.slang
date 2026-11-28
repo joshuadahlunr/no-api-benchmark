@@ -22,11 +22,11 @@ struct VertexIn {
 }
 
 struct Surface : ISceneSurface {
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		switch(which) {
-		case kSceneBaseColor: return baseColorTexture.SampleLevel(materialSampler, uv, lod);
-		case kSceneNormal: return normalTexture.SampleLevel(materialSampler, uv, lod);
-		default: return metalRoughTexture.SampleLevel(materialSampler, uv, lod);
+		case kSceneBaseColor: return baseColorTexture.SampleGrad(materialSampler, uv, ddx, ddy);
+		case kSceneNormal: return normalTexture.SampleGrad(materialSampler, uv, ddx, ddy);
+		default: return metalRoughTexture.SampleGrad(materialSampler, uv, ddx, ddy);
 		}
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
@@ -51,16 +51,16 @@ float4 fsShadow(float4 position : SV_Position) : SV_Target { return scenePackDep
 
 [shader("fragment")]
 SceneOutput fsOpaque(SceneVaryings v) {
-	let lod = sceneUvLod(v.uv);
+	let grad = sceneUvGrad(v.uv);
 	Surface s;
-	return sceneShade(s, frame, material, v, lod, false);
+	return sceneShade(s, frame, material, v, grad, false);
 }
 
 [shader("fragment")]
 SceneOutput fsMasked(SceneVaryings v) {
-	let lod = sceneUvLod(v.uv);
+	let grad = sceneUvGrad(v.uv);
 	Surface s;
-	return sceneShade(s, frame, material, v, lod, true);
+	return sceneShade(s, frame, material, v, grad, true);
 }
 
 // The sky, a fullscreen triangle drawn last in the main pass, where the scene left the depth at 1

@@ -56,3 +56,21 @@ extension SceneFrame : IGpuLoadable {
 		return f;
 	}
 }
+
+// Loads each SceneFrame field on demand from its GpuAddress instead of materializing all 512 bytes
+// up front, keeping live register pressure low enough for SIMD16 fragment shading.
+struct GpuSceneFrame : ISceneFrame {
+	GpuAddress at;
+	__init(GpuPtr<SceneFrame> p) { at = p.address; }
+	float4 getLightViewProj(int r) { return asfloat(at.offset(64 + r * 16).loadU32x4()); }
+	float4 getCameraPos() { return asfloat(at.offset(128).loadU32x4()); }
+	float4 getSunDir() { return asfloat(at.offset(144).loadU32x4()); }
+	float4 getSunColor() { return asfloat(at.offset(160).loadU32x4()); }
+	float4 getAmbient() { return asfloat(at.offset(176).loadU32x4()); }
+	float4 getInvViewProj(int r) { return asfloat(at.offset(192 + r * 16).loadU32x4()); }
+	float4 getViewRow(int r) { return asfloat(at.offset(256 + r * 16).loadU32x4()); }
+	float4 getSh(int i) { return asfloat(at.offset(320 + i * 16).loadU32x4()); }
+	float4 getLighting() { return asfloat(at.offset(464).loadU32x4()); }
+	float4 getProjection() { return asfloat(at.offset(480).loadU32x4()); }
+	float4 getEffects() { return asfloat(at.offset(496).loadU32x4()); }
+}

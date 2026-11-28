@@ -26,6 +26,7 @@ Context::Context(const BackendOptions& options) {
 	req.optional_features.textureCompressionBC = VK_TRUE;
 	req.optional_features.textureCompressionETC2 = VK_TRUE;
 	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
+	req.optional_features.samplerAnisotropy = VK_TRUE;
 	device_ = vkdev::create_device(options, req);
 
 	instance = device_.instance;

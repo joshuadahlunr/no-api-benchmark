@@ -133,7 +133,10 @@ public:
 		NAB_VK(vkCreateSampler(ctx_.device, &nearest, nullptr, &shadow_sampler_));
 		VkSamplerCreateInfo linear{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
 			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT, .maxLod = VK_LOD_CLAMP_NONE};
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.anisotropyEnable = ctx_.features.samplerAnisotropy ? VK_TRUE : VK_FALSE,
+			.maxAnisotropy = ctx_.features.samplerAnisotropy ? std::min(16.0f, ctx_.properties.limits.maxSamplerAnisotropy) : 1.0f,
+			.maxLod = VK_LOD_CLAMP_NONE};
 		NAB_VK(vkCreateSampler(ctx_.device, &linear, nullptr, &material_sampler_));
 
 		const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;

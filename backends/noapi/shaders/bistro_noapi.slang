@@ -42,11 +42,11 @@ float4 bistroShadowDrawVertex(uint vertex) {
 }
 
 SceneOutput bistroFragment(ScenePoint v, uint draw, bool alphaMask) {
-	let lod = sceneUvLod(v.uv);
+	let grad = sceneUvGrad(v.uv);
 	let root = *gpuFragmentData<BistroRoot>();
 	HeapSurface s;
 	s.material = root.materials[int(root.drawMaterials[int(draw)])];
 	s.shadowMap = root.shadowMap;
 	s.skyTexture = root.skyTexture;
-	return sceneShadePoint(s, *root.frame, s.material, v, lod, alphaMask);
+	return sceneShadePoint(s, GpuSceneFrame(root.frame), s.material, v, grad, alphaMask);
 }

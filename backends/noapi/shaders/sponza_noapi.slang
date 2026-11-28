@@ -29,7 +29,7 @@ struct SponzaRoot : IGpuLoadable {
 }
 
 GpuSamplerDesc materialSampler() {
-	return GpuSamplerDesc(ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, FILTER_LINEAR, FILTER_LINEAR, FILTER_LINEAR);
+	return GpuSamplerDesc(ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, ADDRESS_MODE_REPEAT, FILTER_LINEAR, FILTER_LINEAR, FILTER_LINEAR, 16u);
 }
 GpuSamplerDesc shadowSampler() {
 	return GpuSamplerDesc(ADDRESS_MODE_CLAMP, ADDRESS_MODE_CLAMP, ADDRESS_MODE_CLAMP, FILTER_NEAREST, FILTER_NEAREST, FILTER_NEAREST);
@@ -40,9 +40,9 @@ struct HeapSurface : ISceneSurface {
 	uint shadowMap;
 	uint skyTexture;
 
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
-		return gpuSample(texture, gpuGetSamplerIndex(materialSampler()), float3(uv, 0.0), 0u, lod);
+		return gpuSample2DGrad(texture, gpuGetSamplerIndex(materialSampler()), uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return gpuSample(shadowMap, gpuGetSamplerIndex(shadowSampler()), float3(uv, 0.0), 0u, 0.0); }
 	float4 environment(float2 uv, float lod) { return gpuSample(skyTexture, gpuGetSamplerIndex(materialSampler()), float3(uv, 0.0), 0u, lod); }
@@ -59,18 +59,18 @@ float4 sponzaShadowVertex(uint vertex) {
 }
 
 SceneOutput sponzaFragment(SceneVaryings v, bool alphaMask) {
-	let lod = sceneUvLod(v.uv);
+	let grad = sceneUvGrad(v.uv);
 	let root = *gpuFragmentData<SponzaRoot>();
 	HeapSurface s;
 	s.material = *root.material;
 	s.shadowMap = root.shadowMap;
 	s.skyTexture = root.skyTexture;
-	return sceneShade(s, *root.frame, s.material, v, lod, alphaMask);
+	return sceneShade(s, GpuSceneFrame(root.frame), s.material, v, grad, alphaMask);
 }
 
 SceneOutput sponzaSky(float2 ndc) {
 	let root = *gpuFragmentData<SponzaRoot>();
 	HeapSurface s;
 	s.skyTexture = root.skyTexture;
-	return sceneSky(s, *root.frame, ndc);
+	return sceneSky(s, GpuSceneFrame(root.frame), ndc);
 }

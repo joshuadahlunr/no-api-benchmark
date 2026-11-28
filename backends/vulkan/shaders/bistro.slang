@@ -46,9 +46,9 @@ void csCull(uint3 id : SV_DispatchThreadID) {
 struct IndexedSurface : ISceneSurface {
 	SceneMaterial material;
 
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
-		return textures[NonUniformResourceIndex(texture)].SampleLevel(materialSampler, uv, lod);
+		return textures[NonUniformResourceIndex(texture)].SampleGrad(materialSampler, uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
 	float4 environment(float2 uv, float lod) { return skyTexture.SampleLevel(materialSampler, uv, lod); }
@@ -67,7 +67,7 @@ BistroVaryings vsMain(VertexIn v, uint instance : SV_VulkanInstanceID) {
 SceneOutput shade(ScenePoint p, uint draw, bool alphaMask) {
 	IndexedSurface s;
 	s.material = materials[drawMaterials[draw]];
-	return sceneShadePoint(s, frame, s.material, p, sceneUvLod(p.uv), alphaMask);
+	return sceneShadePoint(s, frame, s.material, p, sceneUvGrad(p.uv), alphaMask);
 }
 
 [shader("fragment")]

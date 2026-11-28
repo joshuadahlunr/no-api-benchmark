@@ -37,30 +37,30 @@ struct VertexIn {
 	float2 uv : TEXCOORD0;
 }
 
-float4 sampleSlot(uint slot, float2 uv, float lod) {
+float4 sampleSlot(uint slot, float2 uv, float2 ddx, float2 ddy) {
 	let at = float3(uv, float(slot & 0xffffu));
 	switch(slot >> 16) {
-		case 0: return bucket0.SampleLevel(materialSampler, at, lod);
-		case 1: return bucket1.SampleLevel(materialSampler, at, lod);
-		case 2: return bucket2.SampleLevel(materialSampler, at, lod);
-		case 3: return bucket3.SampleLevel(materialSampler, at, lod);
-		case 4: return bucket4.SampleLevel(materialSampler, at, lod);
-		case 5: return bucket5.SampleLevel(materialSampler, at, lod);
-		case 6: return bucket6.SampleLevel(materialSampler, at, lod);
-		case 7: return bucket7.SampleLevel(materialSampler, at, lod);
-		case 8: return bucket8.SampleLevel(materialSampler, at, lod);
-		case 9: return bucket9.SampleLevel(materialSampler, at, lod);
-		case 10: return bucket10.SampleLevel(materialSampler, at, lod);
-		default: return bucket11.SampleLevel(materialSampler, at, lod);
+		case 0: return bucket0.SampleGrad(materialSampler, at, ddx, ddy);
+		case 1: return bucket1.SampleGrad(materialSampler, at, ddx, ddy);
+		case 2: return bucket2.SampleGrad(materialSampler, at, ddx, ddy);
+		case 3: return bucket3.SampleGrad(materialSampler, at, ddx, ddy);
+		case 4: return bucket4.SampleGrad(materialSampler, at, ddx, ddy);
+		case 5: return bucket5.SampleGrad(materialSampler, at, ddx, ddy);
+		case 6: return bucket6.SampleGrad(materialSampler, at, ddx, ddy);
+		case 7: return bucket7.SampleGrad(materialSampler, at, ddx, ddy);
+		case 8: return bucket8.SampleGrad(materialSampler, at, ddx, ddy);
+		case 9: return bucket9.SampleGrad(materialSampler, at, ddx, ddy);
+		case 10: return bucket10.SampleGrad(materialSampler, at, ddx, ddy);
+		default: return bucket11.SampleGrad(materialSampler, at, ddx, ddy);
 	}
 }
 
 struct BucketSurface : ISceneSurface {
 	SceneMaterial material;
 
-	float4 sample(uint which, float2 uv, float lod) {
+	float4 sample(uint which, float2 uv, float2 ddx, float2 ddy) {
 		let texture = which == kSceneBaseColor ? material.baseTexture : which == kSceneNormal ? material.normalTexture : material.metalRoughTexture;
-		return sampleSlot(textureSlots[texture], uv, lod);
+		return sampleSlot(textureSlots[texture], uv, ddx, ddy);
 	}
 	float4 shadow(float2 uv) { return shadowMap.SampleLevel(shadowSampler, uv, 0.0); }
 	float4 environment(float2 uv, float lod) { return skyTexture.SampleLevel(materialSampler, uv, lod); }
@@ -79,7 +79,7 @@ BistroVaryings vsMain(VertexIn v, uint instance : SV_VulkanInstanceID) {
 SceneOutput shade(ScenePoint p, uint draw, bool alphaMask) {
 	BucketSurface s;
 	s.material = materials[drawMaterials[draw]];
-	return sceneShadePoint(s, frame, s.material, p, sceneUvLod(p.uv), alphaMask);
+	return sceneShadePoint(s, frame, s.material, p, sceneUvGrad(p.uv), alphaMask);
 }
 
 [shader("fragment")]

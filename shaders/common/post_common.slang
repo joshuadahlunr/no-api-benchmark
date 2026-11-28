@@ -57,7 +57,7 @@ float4 postGtao<P : IPostInputs>(P p, SceneFrame f, float2 uv) {
 	let radius = f.effects.y / (center.z * f.projection.xy) * 0.5;
 	let noise = postInterleavedNoise(uv * size);
 	var visibility = 0.0;
-	[ForceUnroll] for(int slice = 0; slice < kPostAoSlices; ++slice) {
+	for(int slice = 0; slice < kPostAoSlices; ++slice) {
 		// The slice: phi in view space (+y up), its screen direction with v down; XeGTAO's formulation
 		let phi = (float(slice) + noise) * (kScenePi / float(kPostAoSlices));
 		let direction = float3(cos(phi), sin(phi), 0.0);
@@ -72,7 +72,7 @@ float4 postGtao<P : IPostInputs>(P p, SceneFrame f, float2 uv) {
 		var horizonCos1 = cos(n - kScenePi * 0.5);
 		let low0 = horizonCos0;
 		let low1 = horizonCos1;
-		[ForceUnroll] for(int step = 1; step <= kPostAoSteps; ++step) {
+		for(int step = 1; step <= kPostAoSteps; ++step) {
 			let t = (float(step) - 0.5 + noise * 0.5) / float(kPostAoSteps);
 			let offset = omega * radius * t * t;
 			let delta0 = postViewPositionAt(p, f, uv + offset) - center;
@@ -102,14 +102,14 @@ float4 postBloomDown<P : IPostInputs>(P p, float2 uv) {
 	let t = p.params().xy;
 	// The 13 taps: a 3x3 grid two texels apart, and a 2x2 one a texel apart around the center
 	float3 outer = 0.0, edges = 0.0, inner = 0.0;
-	[ForceUnroll] for(int y = -1; y <= 1; ++y)
-		[ForceUnroll] for(int x = -1; x <= 1; ++x) {
+	for(int y = -1; y <= 1; ++y)
+		for(int x = -1; x <= 1; ++x) {
 			let tap = p.sample(0, uv + t * float2(x * 2, y * 2)).rgb;
 			if(x != 0 && y != 0) outer += tap;
 			else if(x != 0 || y != 0) edges += tap;
 		}
-	[ForceUnroll] for(int y = 0; y < 2; ++y)
-		[ForceUnroll] for(int x = 0; x < 2; ++x) inner += p.sample(0, uv + t * float2(x * 2 - 1, y * 2 - 1)).rgb;
+	for(int y = 0; y < 2; ++y)
+		for(int x = 0; x < 2; ++x) inner += p.sample(0, uv + t * float2(x * 2 - 1, y * 2 - 1)).rgb;
 	let sum = p.sample(0, uv).rgb * 0.125 + outer * 0.03125 + edges * 0.0625 + inner * 0.125;
 	return float4(min(sum, 64.0), 1.0);  // clamped, so a lone very bright texel doesn't flicker into a square
 }
@@ -117,8 +117,8 @@ float4 postBloomDown<P : IPostInputs>(P p, float2 uv) {
 float4 postBloomUp<P : IPostInputs>(P p, float2 uv) {
 	let t = p.params().xy;
 	float3 sum = 0.0;
-	[ForceUnroll] for(int y = -1; y <= 1; ++y)
-		[ForceUnroll] for(int x = -1; x <= 1; ++x) sum += p.sample(1, uv + t * float2(x, y)).rgb * ((x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0);
+	for(int y = -1; y <= 1; ++y)
+		for(int x = -1; x <= 1; ++x) sum += p.sample(1, uv + t * float2(x, y)).rgb * ((x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0);
 	return float4(p.sample(0, uv).rgb + sum, 1.0);
 }
 
@@ -131,8 +131,8 @@ float4 postComposite<P : IPostInputs>(P p, SceneFrame f, float2 uv) {
 	let texel = 1.0 / p.params().zw;
 	let ambientDepth = p.sample(1, uv);
 	float ao = 0.0, weight = 0.0;
-	[ForceUnroll] for(int y = -2; y < 2; ++y)
-		[ForceUnroll] for(int x = -2; x < 2; ++x) {
+	for(int y = -2; y < 2; ++y)
+		for(int x = -2; x < 2; ++x) {
 			let at = uv + (float2(x, y) + 0.5) * texel;
 			let w = 1.0 / (1e-3 + abs(p.sample(1, at).w - ambientDepth.w) / ambientDepth.w * 50.0);
 			ao += p.sample(2, at).r * w;

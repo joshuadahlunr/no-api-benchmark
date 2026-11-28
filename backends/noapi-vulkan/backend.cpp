@@ -33,6 +33,7 @@ Context::Context(const BackendOptions& options) {
 	req.optional_features.textureCompressionBC = VK_TRUE;
 	req.optional_features.textureCompressionETC2 = VK_TRUE;
 	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
+	req.optional_features.samplerAnisotropy = VK_TRUE;
 	// no-api decides what to use from what the physical device reports, so its optional extensions
 	// are enabled whenever the device has them, as gpuSetupDefaultVulkanEXT does. The swapchain one
 	// is left out: there is no surface here.
