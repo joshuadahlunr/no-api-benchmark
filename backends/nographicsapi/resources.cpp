@@ -1,14 +1,17 @@
 // NoGraphicsAPI create_destroy and transfer.
 //
-// create_destroy: a buffer is a gpu_only GPU heap (create_gpu_heap / destroy_gpu_heap, its only
-// allocation call); a texture is a TextureHeap of its size, the texture placed in it, and its
-// sampled descriptor written to a heap slot (what sampling it takes), then all three undone. Nothing
-// is submitted.
+// create_destroy: the application-side suballocation NoGraphicsAPI leaves memory to, through its
+// utility library (as VMA is for raw Vulkan): a buffer is a HeapAllocator range of one gpu_only heap;
+// a texture is placed by a TextureAllocator in one TextureHeap (create_texture) with its sampled
+// descriptor written to a heap slot (what sampling it takes), then freed (destroy_texture). The heaps
+// are made once at setup. Nothing is submitted.
 // transfer: the utility UploadQueue for uploads (copy into its staging ring, copy_memory, wait), made
 // once; readback is copy_memory into a readback heap made once, a wait, and a memcpy.
 
 #include "tests.h"
 
+#include <NoGraphicsAPIUtility/heap_allocator.hpp>
+#include <NoGraphicsAPIUtility/texture_allocator.hpp>
 #include <NoGraphicsAPIUtility/upload_queue.hpp>
 
 #include <nab/tests/common.h>
@@ -26,15 +29,29 @@ namespace {
 class CreateDestroy final : public Test {
 public:
 	CreateDestroy(Context& ctx, const Params& params) : ctx_(ctx), cfg_(create_destroy::parse(params)) {
-		heaps_.resize(cfg_.count);
-		texture_heaps_.resize(cfg_.count);
+		allocations_.resize(cfg_.count);
 		textures_.resize(cfg_.count);
-		if(cfg_.texture) slot_ = ctx_.texture_slots.allocate(cfg_.count);
 		desc_ = {.extent = {cfg_.edge, cfg_.edge, 1}, .format = gpu::Format::rgba8_unorm, .usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
-		size_ = gpu::get_texture_size_align(ctx_.device, desc_).size;
+		// One heap each, room for every resource of a frame twice over, suballocated by the utility allocators
+		if(cfg_.texture) {
+			slot_ = ctx_.texture_slots.allocate(cfg_.count);
+			const uint64_t align = gpu::get_device_caps(ctx_.device).texture_heap_alignment;
+			const uint64_t size = (gpu::get_texture_size_align(ctx_.device, desc_).size + align - 1) / align * align;
+			texture_heap_ = gpu::create_texture_heap(ctx_.device, 2 * cfg_.count * size);
+			if(!texture_heap_.owner) fail("create_texture_heap");
+			texture_allocator_ = std::make_unique<gpu::TextureAllocator>(ctx_.device, texture_heap_, cfg_.count);
+		} else {
+			heap_ = gpu::create_gpu_heap(ctx_.device, 2 * cfg_.count * cfg_.bytes, gpu::MemoryType::gpu_only);
+			if(!heap_.owner) fail("create_gpu_heap");
+			allocator_ = std::make_unique<gpu::HeapAllocator>(heap_.range, cfg_.count);
+		}
 	}
 
 	~CreateDestroy() override {
+		texture_allocator_.reset();
+		allocator_.reset();
+		if(texture_heap_.owner) gpu::destroy_texture_heap(texture_heap_);
+		if(heap_.owner) gpu::destroy_gpu_heap(heap_);
 		if(cfg_.texture) ctx_.texture_slots.release(slot_, cfg_.count);
 	}
 
@@ -43,21 +60,17 @@ public:
 		auto t0 = std::chrono::steady_clock::now();
 		if(cfg_.texture) {
 			for(uint32_t i = 0; i < cfg_.count; ++i) {
-				texture_heaps_[i] = gpu::create_texture_heap(ctx_.device, size_);
-				if(!texture_heaps_[i].owner) fail("create_texture_heap");
-				textures_[i] = check(gpu::create_texture(ctx_.device, desc_, texture_heaps_[i], 0), "create_texture");
-				gpu::write_texture_descriptor(ctx_.texture_heap, slot_ + i, textures_[i], gpu::TextureDescriptorType::sampled);
+				textures_[i] = texture_allocator_->allocate(desc_);
+				if(!textures_[i].texture) fail("TextureAllocator::allocate");
+				gpu::write_texture_descriptor(ctx_.texture_heap, slot_ + i, textures_[i].texture, gpu::TextureDescriptorType::sampled);
 			}
-			for(uint32_t i = 0; i < cfg_.count; ++i) {
-				gpu::destroy_texture(textures_[i]);
-				gpu::destroy_texture_heap(texture_heaps_[i]);
-			}
+			for(auto& t: textures_) texture_allocator_->free(t);
 		} else {
-			for(auto& h: heaps_) {
-				h = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::gpu_only);
-				if(!h.owner) fail("create_gpu_heap");
+			for(auto& a: allocations_) {
+				a = allocator_->allocate(cfg_.bytes);
+				if(!a.range.size) fail("HeapAllocator::allocate");
 			}
-			for(auto& h: heaps_) gpu::destroy_gpu_heap(h);
+			for(auto& a: allocations_) allocator_->free(a);
 		}
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -71,16 +84,16 @@ public:
 		if(cfg_.texture) {
 			auto desc = desc_;
 			desc.usage = desc.usage | gpu::TextureUsage::transfer_source;
-			TexturePool pool(ctx_.device, 0);
+			TexturePool pool(ctx_.device, 1);
 			gpu::Texture* t = pool.create(desc);
 			ctx_.upload_texture(t, desc, {&bytes, 1});
 			auto out = ctx_.read_texture(t, cfg_.edge, cfg_.edge);
 			return words_image(out.rgba.data(), out.rgba.size());
 		}
-		HeapPool pool(ctx_.device, gpu::MemoryType::gpu_only, 1);
-		auto r = pool.allocate(cfg_.bytes);
-		ctx_.upload({r.gpu, cfg_.bytes}, bytes.data(), cfg_.bytes);
-		auto out = ctx_.read({r.gpu, cfg_.bytes});
+		auto a = allocator_->allocate(cfg_.bytes);
+		ctx_.upload({a.range.gpu, cfg_.bytes}, bytes.data(), cfg_.bytes);
+		auto out = ctx_.read({a.range.gpu, cfg_.bytes});
+		allocator_->free(a);
 		return words_image(out.data(), out.size());
 	}
 
@@ -88,11 +101,13 @@ private:
 	Context& ctx_;
 	create_destroy::Config cfg_;
 	gpu::TextureDesc desc_{};
-	uint64_t size_ = 0;
 	uint32_t slot_ = 0;
-	std::vector<gpu::GpuHeap> heaps_;
-	std::vector<gpu::TextureHeap> texture_heaps_;
-	std::vector<gpu::Texture*> textures_;
+	gpu::GpuHeap heap_{};
+	gpu::TextureHeap texture_heap_{};
+	std::unique_ptr<gpu::HeapAllocator> allocator_;
+	std::unique_ptr<gpu::TextureAllocator> texture_allocator_;
+	std::vector<gpu::HeapAllocation<gpu::byte>> allocations_;
+	std::vector<gpu::PlacedTexture> textures_;
 };
 
 class Transfer final : public Test {
