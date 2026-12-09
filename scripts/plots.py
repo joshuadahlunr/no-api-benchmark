@@ -363,10 +363,19 @@ def plot_full_heatmaps(table: dict, out: Path, devices: list[str]):
                      devices, f"{metric_label(metric)} time vs. Vulkan 1.4 (bindless)", max_width=14.0)
 
 
+def format_time(ns: float) -> str:
+    """A median as compact as a heatmap cell needs: two significant figures below 10, whole numbers above."""
+    for unit, scale in (("s", 1e9), ("ms", 1e6), ("\u00b5s", 1e3)):
+        if ns >= scale:
+            value = ns / scale
+            return f"{value:.1f}{unit}" if value < 10 else f"{value:.0f}{unit}"
+    return f"{ns:.0f}ns"
+
+
 def draw_heatmap(table: dict, backends: list[str], columns: list, stem: Path, devices: list[str], bar_label: str,
                  max_width: float):
     """columns: (test, params, metric, label, block). Consecutive columns of one block get a header and
-    a gap between blocks."""
+    a gap between blocks. Colors are time relative to the baseline; cell labels are the measured median."""
     if BASELINE not in backends:
         print(f"no {BASELINE} results; skipping {stem.name}", file=sys.stderr)
         return
@@ -385,8 +394,7 @@ def draw_heatmap(table: dict, backends: list[str], columns: list, stem: Path, de
             elif entry and base and metric in entry and metric in base and base[metric]["median"] > 0:
                 ratio = entry[metric]["median"] / base[metric]["median"]
                 row.append(math.log2(ratio))
-                # Three significant figures at most, so 1035x fits a cell as well as 0.25x does
-                row_text.append(f"{ratio:.0f}" if ratio >= 100 else f"{ratio:.1f}" if ratio >= 10 else f"{ratio:.2f}")
+                row_text.append(format_time(entry[metric]["median"]))
             else:
                 row.append(float("nan"))
                 row_text.append("n/a")
@@ -400,7 +408,7 @@ def draw_heatmap(table: dict, backends: list[str], columns: list, stem: Path, de
     norm = Normalize(vmin=math.log2(HEAT_MIN), vmax=math.log2(HEAT_MAX))  # values outside are clipped
     image = ax.imshow(values, cmap=DIVERGING, norm=norm, aspect="auto", interpolation="nearest")
     # Cell labels only fit while cells are wide enough (~0.2in at 4.5pt); past that the colors carry the
-    # figure and the exact ratios live in summary.csv.
+    # figure and the exact times live in summary.csv.
     cell_width = (width - 1.2) / len(columns)
     # Unsupported / missing cells are hatched so they never read as "1x" (the colormap's gray midpoint)
     for y, row in enumerate(values):
