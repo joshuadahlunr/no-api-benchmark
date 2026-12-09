@@ -12,7 +12,7 @@ namespace noapi {
 
 Context::Context(const BackendOptions& options) : device(wgpudev::create_device(options)) {
 	suffix = apply_ablations();
-	queue = gpuCreateQueue(device.adapter, device.device, device.limits);
+	queue = gpuCreateQueue(device.instance, device.adapter, device.device, device.limits);
 	if(!queue) {
 		wgpudev::destroy_device(device);
 		throw std::runtime_error("gpuCreateQueue failed");

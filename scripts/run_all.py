@@ -243,7 +243,8 @@ def main() -> int:
     backends = {}
     for bin_dir in bin_dirs:
         for p in sorted(bin_dir.glob("nab-*")):
-            if not (p.is_file() and os.access(p, os.X_OK)):
+            # A browser build's .wasm is executable too; its launcher is nab-<backend>-chrome
+            if not (p.is_file() and os.access(p, os.X_OK)) or p.suffix in (".wasm", ".js"):
                 continue
             name = p.name.removeprefix("nab-")
             if name in backends:

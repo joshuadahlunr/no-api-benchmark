@@ -5,14 +5,14 @@
 # The prebuilt release is used rather than a source build because a source build of Slang has to
 # leave its glslang wrapper (and with it spirv-opt) out, which would leave every shader unoptimized.
 
-set(NAB_SLANG_VERSION "2026.18.3")
+set(NAB_SLANG_VERSION "2026.23.1")
 
 # SHA-256 digests as published on the GitHub release
-set(_slang_sha256_linux-x86_64  "4d664ca905124ae68204ee05170f5acd8dc53956baf850b2e7b23215cfb78f7b")
-set(_slang_sha256_linux-aarch64 "03d5b855bf43e9e25ca580c321c38e58cee5f5c73db79abb1dbb837ca11bd1da")
-set(_slang_sha256_macos-aarch64 "6c8bf066a4254e8d053f864a52ea18388702d409ed9f20b3d6da66e8d772c906")
-set(_slang_sha256_macos-x86_64  "8ce872b8b2c991d824b6f0b3a314d4bd8fc43b932d09cbc8f59f2d93cfcbd029")
-set(_slang_sha256_windows-x86_64 "80d43de4e9d2558e24eb3a11b731d0ee595010affd489cfb4c78aca61d39d7f1")
+set(_slang_sha256_linux-x86_64  "2f62c0dec237609f810f9a0cdec8c1ee70e84c272a98d51f351773ff0657fdea")
+set(_slang_sha256_linux-aarch64 "a639419b4b4c3ec37e33841384f608a37967f2085b94d473ddbe41b7d77c7444")
+set(_slang_sha256_macos-aarch64 "34b09a55e2c3b1417e11846a259638f178b725c74613b04e863c095016fb21c6")
+set(_slang_sha256_macos-x86_64  "7133f615559b3ce894fbb38602c73754ab56dd219afad394d3196ff9f82115b5")
+set(_slang_sha256_windows-x86_64 "76382805ade1a6569d86f75c37b1460d938967fa741ea5820e54152058ab06e5")
 
 # Fail loudly if no-api has moved its Slang pin and this file was not updated to match
 set(_noapi_slang "${CMAKE_CURRENT_SOURCE_DIR}/third_party/no-api/external/slang")
@@ -39,9 +39,9 @@ elseif(CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
 else()
 	message(FATAL_ERROR "No pinned Slang release for processor ${CMAKE_HOST_SYSTEM_PROCESSOR}")
 endif()
-if(APPLE)
+if(CMAKE_HOST_APPLE)
 	set(_slang_os macos)
-elseif(WIN32)
+elseif(CMAKE_HOST_WIN32)
 	set(_slang_os windows)
 else()
 	set(_slang_os linux)
@@ -59,6 +59,24 @@ FetchContent_Declare(slang_prebuilt
 )
 FetchContent_MakeAvailable(slang_prebuilt)
 
-set(NOAPI_SLANG_ROOT "${slang_prebuilt_SOURCE_DIR}" CACHE PATH "" FORCE)
+# The wasm -O3 build inlines every use of two templates slang-ir.cpp only instantiates implicitly, dropping them; the patch instantiates them explicitly
+if(EMSCRIPTEN)
+	set(_slang_patch "${CMAKE_CURRENT_SOURCE_DIR}/patches/slang-wasm-explicit-instantiations.patch")
+	execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${_noapi_slang}" apply --reverse --check "${_slang_patch}" RESULT_VARIABLE _slang_patched ERROR_QUIET)
+	if(NOT _slang_patched EQUAL 0)
+		execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${_noapi_slang}" apply "${_slang_patch}" RESULT_VARIABLE _slang_applied)
+		if(NOT _slang_applied EQUAL 0)
+			message(FATAL_ERROR "patches/slang-wasm-explicit-instantiations.patch does not apply to ${_noapi_slang}")
+		endif()
+		message(STATUS "Slang: applied patch slang-wasm-explicit-instantiations")
+	endif()
+endif()
+
+# The prebuilt library is native, so a browser build has no-api compile its Slang submodule (the same tag, checked above) for wasm64 instead
+if(EMSCRIPTEN)
+	set(NOAPI_SLANG_ROOT "" CACHE PATH "" FORCE)
+else()
+	set(NOAPI_SLANG_ROOT "${slang_prebuilt_SOURCE_DIR}" CACHE PATH "" FORCE)
+endif()
 find_program(NAB_SLANGC slangc HINTS "${slang_prebuilt_SOURCE_DIR}/bin" NO_DEFAULT_PATH REQUIRED)
 message(STATUS "Slang ${NAB_SLANG_VERSION}: ${NAB_SLANGC}")

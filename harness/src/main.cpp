@@ -29,6 +29,9 @@
 #ifndef NAB_BUILD_TYPE
 #define NAB_BUILD_TYPE "unknown"
 #endif
+#ifndef NAB_BACKEND_SUFFIX
+#define NAB_BACKEND_SUFFIX ""
+#endif
 
 namespace nab {
 
@@ -251,7 +254,7 @@ int main(int argc, char** argv) {
 	j.begin_object();
 	j.field("schema", 1);
 	j.field("timestamp", utc_now());
-	j.field("backend", backend->name());
+	j.field("backend", backend->name() + NAB_BACKEND_SUFFIX);
 	j.field("test", opts.test);
 	j.key("params").begin_object();
 	for(auto& [k, v]: opts.params.values) j.field(k, v);

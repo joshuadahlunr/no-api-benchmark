@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
 #include <unistd.h>
 #endif
 
@@ -43,6 +43,7 @@ void record_error(ErrorLog* log, std::string_view kind, std::string_view message
 	if(log->count++ == 0) log->first = std::format("{}: {}", kind, message);
 }
 
+#ifndef __EMSCRIPTEN__
 // The validation layer announces where it logs on stdout, which carries the JSON result; while it
 // starts up, stdout goes to stderr instead
 class StdoutToStderr {
@@ -69,6 +70,7 @@ public:
 private:
 	int saved_ = -1;
 };
+#endif
 
 const char* adapter_type(WGPUAdapterType t) {
 	switch(t) {
@@ -85,6 +87,11 @@ Device create_device(const BackendOptions& options) {
 	Device out;
 	out.errors = std::make_unique<ErrorLog>();
 
+#ifdef __EMSCRIPTEN__
+	// The browser has no toggles: web/run.py starts Chrome with allow_unsafe_apis and timestamp_quantization off
+	// instead, and its WebGPU validation is always on
+	(void)options.validation;
+#else
 	std::optional<StdoutToStderr> quiet;
 	if(options.validation) {
 		// Dawn creates its VkInstance from the loader, which honours these; messages go to stderr so
@@ -98,9 +105,12 @@ Device create_device(const BackendOptions& options) {
 	WGPUDawnTogglesDescriptor instance_toggle_desc = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
 	instance_toggle_desc.enabledToggleCount = std::size(instance_toggles);
 	instance_toggle_desc.enabledToggles = instance_toggles;
+#endif
 	WGPUInstanceFeatureName instance_features[] = {WGPUInstanceFeatureName_TimedWaitAny};
 	WGPUInstanceDescriptor instance_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+#ifndef __EMSCRIPTEN__
 	instance_desc.nextInChain = &instance_toggle_desc.chain;
+#endif
 	instance_desc.requiredFeatureCount = std::size(instance_features);
 	instance_desc.requiredFeatures = instance_features;
 	out.instance = wgpuCreateInstance(&instance_desc);
@@ -109,7 +119,9 @@ Device create_device(const BackendOptions& options) {
 	WGPURequestAdapterOptions adapter_options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
 	adapter_options.featureLevel = WGPUFeatureLevel_Core;
 	adapter_options.powerPreference = WGPUPowerPreference_HighPerformance;
+#ifndef __EMSCRIPTEN__
 	adapter_options.backendType = WGPUBackendType_Vulkan;
+#endif
 	struct AdapterResult { WGPUAdapter adapter = nullptr; std::string message; } adapter_result;
 	WGPURequestAdapterCallbackInfo adapter_callback = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
 	adapter_callback.mode = WGPUCallbackMode_WaitAnyOnly;
@@ -122,7 +134,7 @@ Device create_device(const BackendOptions& options) {
 	WGPUFutureWaitInfo adapter_wait{.future = wgpuInstanceRequestAdapter(out.instance, &adapter_options, adapter_callback)};
 	if(wgpuInstanceWaitAny(out.instance, 1, &adapter_wait, UINT64_MAX) != WGPUWaitStatus_Success || !adapter_result.adapter) {
 		wgpuInstanceRelease(out.instance);
-		throw std::runtime_error("no Vulkan WebGPU adapter: " + adapter_result.message);
+		throw std::runtime_error("no WebGPU adapter: " + adapter_result.message);
 	}
 	out.adapter = adapter_result.adapter;
 
@@ -134,13 +146,22 @@ Device create_device(const BackendOptions& options) {
 	std::string device_name(view(adapter_info.device));
 	auto& info = out.info;
 	info.api = "webgpu";
+#ifdef __EMSCRIPTEN__
+	info.api_version = "browser";
+	// Chrome masks the device name to its PCI id ("0xa721"); the description is the name native Dawn reports
+	info.extra["browser_device"] = device_name;
+	if(!view(adapter_info.description).empty()) device_name = std::string(view(adapter_info.description));
+#else
 	info.api_version = "dawn chromium/" NAB_DAWN_VERSION;
+#endif
 	info.device_name = device_name;
 	info.driver_name = std::string(view(adapter_info.architecture));
 	info.driver_info = std::string(view(adapter_info.description));
 	info.vendor_id = adapter_info.vendorID;
 	info.device_id = adapter_info.deviceID;
+#ifndef __EMSCRIPTEN__
 	info.extra["dawn_backend"] = adapter_info.backendType == WGPUBackendType_Vulkan ? "vulkan" : "other";
+#endif
 	info.extra["adapter_type"] = adapter_type(adapter_info.adapterType);
 	info.extra["adapter_vendor"] = std::string(view(adapter_info.vendor));
 	const bool cpu_adapter = adapter_info.adapterType == WGPUAdapterType_CPU;
@@ -148,8 +169,8 @@ Device create_device(const BackendOptions& options) {
 
 	if(!options.device.empty() && device_name.find(options.device) == std::string::npos) {
 		destroy_device(out);
-		throw std::runtime_error("Dawn's high-performance adapter is '" + device_name + "', not '" + options.device +
-			"'; Dawn's C API cannot pick another one");
+		throw std::runtime_error("the high-performance adapter is '" + device_name + "', not '" + options.device +
+			"'; WebGPU cannot pick another one");
 	}
 	if(cpu_adapter && options.device.empty()) {
 		destroy_device(out);
@@ -169,13 +190,14 @@ Device create_device(const BackendOptions& options) {
 	for(auto feature: kNoapiOptionalFeatures)
 		if(wgpuAdapterHasFeature(out.adapter, feature)) features.push_back(feature);
 
+	WGPUDeviceDescriptor device_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
+#ifndef __EMSCRIPTEN__
 	const char* device_disabled[] = {"timestamp_quantization"};
 	WGPUDawnTogglesDescriptor device_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
 	device_toggles.disabledToggleCount = std::size(device_disabled);
 	device_toggles.disabledToggles = device_disabled;
-
-	WGPUDeviceDescriptor device_desc = WGPU_DEVICE_DESCRIPTOR_INIT;
 	device_desc.nextInChain = &device_toggles.chain;
+#endif
 	device_desc.requiredFeatureCount = features.size();
 	device_desc.requiredFeatures = features.data();
 	device_desc.requiredLimits = &out.limits;
@@ -290,7 +312,7 @@ double FrameTimestamps::read_ns() {
 	wait(device_, map_);
 	if(map_status_ != WGPUMapAsyncStatus_Success) throw std::runtime_error("mapping the timestamp readback buffer failed");
 	auto* ts = static_cast<const uint64_t*>(wgpuBufferGetConstMappedRange(readback_, 0, 2 * sizeof(uint64_t)));
-	// Dawn resolves timestamps to nanoseconds
+	// WebGPU resolves timestamps to nanoseconds
 	double ns = ts[1] >= ts[0] ? (double)(ts[1] - ts[0]) : 0.0;
 	wgpuBufferUnmap(readback_);
 	return ns;

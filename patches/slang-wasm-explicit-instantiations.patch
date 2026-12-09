@@ -1,0 +1,17 @@
+diff --git a/source/slang/ir/slang-ir.cpp b/source/slang/ir/slang-ir.cpp
+index e0a5396e7..4f210210f 100644
+--- a/source/slang/ir/slang-ir.cpp
++++ b/source/slang/ir/slang-ir.cpp
+@@ -9968,6 +9968,12 @@ IRTargetSpecificDecoration* findBestTargetDecoration(
+ template IRTargetSpecificDecoration* findBestTargetDecoration<IRRequirePreludeDecoration>(
+     IRInst* val,
+     CapabilityName targetCapabilityAtom);
++template IRTargetSpecificDecoration* findBestTargetDecoration<IRRequirePreludeDecoration>(
++    IRInst* val,
++    CapabilitySet const& targetCaps);
++template IRTargetSpecificDecoration* findBestTargetDecoration<IRTargetSpecificDefinitionDecoration>(
++    IRInst* val,
++    CapabilitySet const& targetCaps);
+ 
+ bool findTargetIntrinsicDefinition(
+     IRInst* callee,

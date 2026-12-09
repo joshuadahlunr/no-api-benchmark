@@ -29,6 +29,20 @@ endif()
 # One switch for every benchmarked library, so no framework gets an optimization the others don't
 option(NAB_ENABLE_LTO "Build every benchmarked library and backend with LTO" OFF)
 
+# The browser tier: an Emscripten build of the WebGPU rows (raw Dawn, no-api/WebGPU) that runs in Chrome.
+# Configure with emcmake; see web/README.md.
+if(EMSCRIPTEN)
+	if(NOT NAB_BUILD_GROUP MATCHES "^(core|noapi-ablations)$")
+		message(FATAL_ERROR "Only the core and noapi-ablations groups have a browser build")
+	endif()
+	set(NAB_ENABLE_WEBGPU ON CACHE BOOL "" FORCE)
+	set(NAB_BACKEND_VULKAN OFF CACHE BOOL "" FORCE)
+	set(NAB_BACKEND_NOAPI_VULKAN OFF CACHE BOOL "" FORCE)
+	# Directory wide because every object linked into one module has to agree: wasm64 (no-api's gpu* pointers carry a tag above bit 61) and native wasm exceptions (the harness reports results through them)
+	add_compile_options(-m64 -fwasm-exceptions)
+	add_link_options(-m64 -fwasm-exceptions)
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 	set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
@@ -76,7 +90,11 @@ if(NAB_BUILD_GROUP STREQUAL "nographicsapi")
 	return()
 endif()
 
-set(NOAPI_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
+if(EMSCRIPTEN)
+	set(NOAPI_ENABLE_VULKAN OFF CACHE BOOL "" FORCE)
+else()
+	set(NOAPI_ENABLE_VULKAN ON CACHE BOOL "" FORCE)
+endif()
 set(NOAPI_ENABLE_WEBGPU ${NAB_ENABLE_WEBGPU} CACHE BOOL "" FORCE)
 set(NOAPI_ENABLE_LTO ${NAB_ENABLE_LTO} CACHE BOOL "" FORCE)
 set(NOAPI_ENABLE_ABLATIONS ${NAB_NOAPI_ABLATIONS} CACHE BOOL "" FORCE)

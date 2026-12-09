@@ -9,6 +9,18 @@
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
 #endif
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/emscripten.h>
+#endif
+
+#if defined(__EMSCRIPTEN__)
+// The page can't see the CPU or its governor; web/run.py adds those from the machine it runs on
+constexpr const char* kBrowserInfo = R"js(
+	["browser=" + navigator.userAgent,
+	 "cross_origin_isolated=" + (self.crossOriginIsolated ? "true" : "false"),
+	 "hardware_concurrency=" + navigator.hardwareConcurrency].join("\n")
+)js";
+#endif
 
 namespace nab {
 
@@ -25,7 +37,17 @@ std::string read_first_line(const char* path) {
 
 std::map<std::string, std::string> host_info() {
 	std::map<std::string, std::string> out;
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__EMSCRIPTEN__)
+	std::string all = emscripten_run_script_string(kBrowserInfo);
+	for(size_t start = 0; start < all.size();) {
+		size_t end = all.find('\n', start);
+		if(end == std::string::npos) end = all.size();
+		auto line = all.substr(start, end - start);
+		if(auto eq = line.find('='); eq != std::string::npos) out[line.substr(0, eq)] = line.substr(eq + 1);
+		start = end + 1;
+	}
+	out["arch"] = "wasm64";
+#elif defined(__unix__) || defined(__APPLE__)
 	utsname u{};
 	if(uname(&u) == 0) {
 		out["os"] = u.sysname;

@@ -1,0 +1,69 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>no-api-bench</title>
+</head>
+<body>
+<pre id="log"></pre>
+<script>
+// Driven by web/run.py: /config names the module, its arguments, the files to copy into its
+// filesystem before main() and the ones to send back after; /report receives the outcome.
+(async () => {
+	const config = await (await fetch("/config")).json();
+	const stdout = [], stderr = [];
+	const log = document.getElementById("log");
+	let reported = false;
+
+	function report(exitCode, error) {
+		if(reported) return;
+		reported = true;
+		const files = {};
+		for(const path of config.outputs) {
+			try {
+				const bytes = Module.FS.readFile(path);
+				let binary = "";
+				for(let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+				files[path] = btoa(binary);
+			} catch(e) {
+				files[path] = null;
+			}
+		}
+		fetch("/report", {
+			method: "POST",
+			headers: {"Content-Type": "application/json"},
+			body: JSON.stringify({exit_code: exitCode, error: error || null, stdout, stderr, files}),
+		});
+	}
+
+	window.addEventListener("error", e => report(1, "uncaught: " + e.message));
+	window.addEventListener("unhandledrejection", e => report(1, "unhandled rejection: " + (e.reason && e.reason.stack || e.reason)));
+
+	window.Module = {
+		arguments: config.args,
+		print: line => stdout.push(line),
+		printErr: line => { stderr.push(line); log.textContent += line + "\n"; },
+		preRun: [module => {
+			module.addRunDependency("nab-inputs");
+			Promise.all(config.inputs.map(async ([url, path]) => {
+				const response = await fetch(url);
+				if(!response.ok) throw new Error(url + ": " + response.status);
+				module.FS.mkdirTree(path.substring(0, path.lastIndexOf("/")));
+				module.FS.writeFile(path, new Uint8Array(await response.arrayBuffer()));
+			})).then(() => {
+				for(const path of config.outputs) module.FS.mkdirTree(path.substring(0, path.lastIndexOf("/")));
+				module.removeRunDependency("nab-inputs");
+			}, e => report(1, "copying inputs: " + e));
+		}],
+		onExit: code => report(code),
+		onAbort: what => report(1, "abort: " + what),
+	};
+
+	const script = document.createElement("script");
+	script.src = config.module;
+	script.onerror = () => report(1, "failed to load " + config.module);
+	document.body.appendChild(script);
+})().catch(e => fetch("/report", {method: "POST", body: JSON.stringify({exit_code: 1, error: "runner: " + e, stdout: [], stderr: [], files: {}})}));
+</script>
+</body>
+</html>
