@@ -58,7 +58,7 @@ STYLE = {
     "webgpu-wgpu":    ("wgpu-native",      "#e34948", "h", False),
     "webgpu-dawn":    ("Dawn (raw)",       "#52514e", "s", True),
     "vulkan":         ("Vulkan 1.3 (raw)", "#8a8985", "D", True),
-    "vulkan-1.4":     ("Vulkan 1.4 (raw)", "#0b0b0b", "o", True),
+    "vulkan-1.4":     ("Vulkan 1.4 (bindless)", "#0b0b0b", "o", True),
 }
 ORDER = list(STYLE)
 
@@ -342,7 +342,7 @@ def plot_overhead_heatmap(table: dict, out: Path, devices: list[str]):
         else:
             print(f"note: Fig. A column '{label}' has no results; left out", file=sys.stderr)
     backends = [b for b in backends_in(table) if not ((a := ablation_of(b)) and a[1] in FIG_A_HIDDEN)]
-    draw_heatmap(table, backends, columns, out / "overhead_heatmap", devices, "Time vs. raw Vulkan 1.4", max_width=7.0)
+    draw_heatmap(table, backends, columns, out / "overhead_heatmap", devices, "Time vs. Vulkan 1.4 (bindless)", max_width=7.0)
 
 
 def plot_full_heatmaps(table: dict, out: Path, devices: list[str]):
@@ -360,7 +360,7 @@ def plot_full_heatmaps(table: dict, out: Path, devices: list[str]):
         columns = [(test, params, metric, column_label(test, params), None) for test, params in configs
                    if metric in table.get((BASELINE, test, params), {})]
         draw_heatmap(table, backends_in(table), columns, out / f"overhead_heatmap_full_{metric_label(metric).lower()}",
-                     devices, f"{metric_label(metric)} time vs. raw Vulkan 1.4", max_width=14.0)
+                     devices, f"{metric_label(metric)} time vs. Vulkan 1.4 (bindless)", max_width=14.0)
 
 
 def draw_heatmap(table: dict, backends: list[str], columns: list, stem: Path, devices: list[str], bar_label: str,
