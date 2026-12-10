@@ -1,6 +1,7 @@
 /build*/
 /.cache/
 /assets/data/
+/web/node_modules/
 __pycache__/
 *.pyc
 

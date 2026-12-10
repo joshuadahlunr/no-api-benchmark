@@ -47,20 +47,26 @@ BASELINE = "vulkan-1.4"  # raw Vulkan 1.4, bindless (backends/vulkan/CMakeLists.
 # telling two hues apart (several slots sit below 3:1 contrast, hence direct labels as well).
 # ---------------------------------------------------------------------------
 STYLE = {
-    #  backend           label              color      marker  dashed
-    "noapi-vulkan":   ("no-api (Vulkan)",  "#2a78d6", "o", False),
-    "nographicsapi":  ("NoGraphicsAPI",    "#eb6834", "s", False),
-    "lightweightvk":  ("LightweightVK",    "#1baf7a", "^", False),
-    "igl":            ("IGL",              "#eda100", "D", False),
-    "sdl3gpu":        ("SDL3 GPU",         "#e87ba4", "v", False),
-    "nvrhi":          ("NVRHI",            "#008300", "P", False),
-    "noapi-webgpu":   ("no-api (WebGPU)",  "#6250d6", "X", False),
-    "webgpu-wgpu":    ("wgpu-native",      "#e34948", "h", False),
-    "webgpu-dawn":    ("Dawn (raw)",       "#52514e", "s", True),
-    "vulkan":         ("Vulkan 1.3 (raw)", "#8a8985", "D", True),
-    "vulkan-1.4":     ("Vulkan 1.4 (bindless)", "#0b0b0b", "o", True),
+    #  backend                label                       color      marker  dashed
+    "noapi-vulkan":        ("no-api (Vulkan)",          "#2a78d6", "o", False),
+    "nographicsapi":       ("NoGraphicsAPI",            "#eb6834", "s", False),
+    "lightweightvk":       ("LightweightVK",            "#1baf7a", "^", False),
+    "igl":                 ("IGL",                      "#eda100", "D", False),
+    "sdl3gpu":             ("SDL3 GPU",                 "#e87ba4", "v", False),
+    "nvrhi":               ("NVRHI",                    "#008300", "P", False),
+    "noapi-webgpu":        ("no-api (WebGPU, Dawn)",    "#6250d6", "X", False),
+    "noapi-webgpu-chrome": ("no-api (Chrome, wasm64)",  "#8c3fb5", "P", False),
+    "typegpu-chrome":      ("TypeGPU (Chrome, TS)",     "#d94f70", "v", False),
+    "threejs-chrome":      ("Three.js (Chrome, WebGPU)","#b07d12", "h", False),
+    "webgpu-wgpu":         ("wgpu-native",              "#e34948", "h", False),
+    "webgpu-dawn":         ("Dawn (raw)",               "#52514e", "s", True),
+    "webgpu-dawn-chrome":  ("WebGPU (Chrome, wasm64)",  "#6c6a66", "D", True),
+    "webgpu-js-chrome":    ("WebGPU (Chrome, JS)",      "#9a9893", "^", True),
+    "vulkan":              ("Vulkan 1.3 (raw)",         "#8a8985", "D", True),
+    "vulkan-1.4":          ("Vulkan 1.4 (bindless)",    "#0b0b0b", "o", True),
 }
 ORDER = list(STYLE)
+TIER3_BACKENDS: set[str] = set()  # threejs-chrome covers all 15 tests and appears across all plots
 
 INK = "#0b0b0b"
 INK_SECONDARY = "#52514e"
@@ -152,8 +158,8 @@ def setup_matplotlib():
 # Loading and aggregation
 # ---------------------------------------------------------------------------
 
-# Process start -> first frame submitted, and the pieces it is made of (harness/src/main.cpp)
-STARTUP_PARTS = ("to_first_frame_ns", "backend_ns", "test_ns", "first_frame_ns")
+# Process start -> first frame submitted, and the pieces it is made of (harness/src/main.cpp, web/run.py)
+STARTUP_PARTS = ("to_first_frame_ns", "backend_ns", "test_ns", "first_frame_ns", "module_load_ns", "browser_cold_ns")
 
 
 def config_key(run: dict) -> tuple:
@@ -213,7 +219,7 @@ def backends_in(table: dict) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def plot_drawcalls_scaling(table: dict, metric: str, out: Path, devices: list[str]):
-    rows = [(k, v) for k, v in table.items() if k[1] == "drawcalls"]
+    rows = [(k, v) for k, v in table.items() if k[1] == "drawcalls" and k[0] not in TIER3_BACKENDS]
     if not rows:
         return
     variants = [v for v in VARIANT_LABEL if any(params_dict(k[2]).get("variant") == v for k, _ in rows)]
@@ -341,7 +347,8 @@ def plot_overhead_heatmap(table: dict, out: Path, devices: list[str]):
             columns.append((test, key, f"{block}_ns", label, block))
         else:
             print(f"note: Fig. A column '{label}' has no results; left out", file=sys.stderr)
-    backends = [b for b in backends_in(table) if not ((a := ablation_of(b)) and a[1] in FIG_A_HIDDEN)]
+    backends = [b for b in backends_in(table)
+                if b not in TIER3_BACKENDS and not ((a := ablation_of(b)) and a[1] in FIG_A_HIDDEN)]
     draw_heatmap(table, backends, columns, out / "overhead_heatmap", devices, "Time vs. Vulkan 1.4 (bindless)", max_width=7.0)
 
 
@@ -359,8 +366,57 @@ def plot_full_heatmaps(table: dict, out: Path, devices: list[str]):
         # only add columns of n/a
         columns = [(test, params, metric, column_label(test, params), None) for test, params in configs
                    if metric in table.get((BASELINE, test, params), {})]
-        draw_heatmap(table, backends_in(table), columns, out / f"overhead_heatmap_full_{metric_label(metric).lower()}",
+        draw_heatmap(table, [b for b in backends_in(table) if b not in TIER3_BACKENDS], columns,
+                     out / f"overhead_heatmap_full_{metric_label(metric).lower()}",
                      devices, f"{metric_label(metric)} time vs. Vulkan 1.4 (bindless)", max_width=14.0)
+
+
+# ---------------------------------------------------------------------------
+# Browser Sponza callout / mini-chart (roadmap.md: Tier 1 -> Tier 2 -> Tier 3)
+# ---------------------------------------------------------------------------
+
+SPONZA_LADDER = [
+    "vulkan-1.4",
+    "noapi-vulkan",
+    "webgpu-dawn",
+    "noapi-webgpu",
+    "webgpu-dawn-chrome",
+    "webgpu-js-chrome",
+    "noapi-webgpu-chrome",
+    "typegpu-chrome",
+    "threejs-chrome",
+]
+
+
+def plot_browser_sponza(table: dict, out: Path, devices: list[str]):
+    """Side-by-side GPU time and CPU submit time on Sponza across the portability & browser ecosystem ladder."""
+    for samples in ("1", "4"):
+        key = tuple(sorted({"height": "1080", "samples": samples}.items()))
+        present = [b for b in SPONZA_LADDER if (b, "sponza", key) in table and "gpu_ns" in table[(b, "sponza", key)]]
+        if len(present) >= 2 and any(b.endswith("-chrome") for b in present):
+            break
+    else:
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 0.45 + 0.22 * len(present)), sharey=True)
+    ys = list(range(len(present)))
+    for ax, (metric, title) in zip(axes, (("gpu_ns", "GPU frame time (ms)"), ("cpu_ns", "CPU submit time (ms)"))):
+        vals = [table[(b, "sponza", key)][metric]["median"] / 1e6 for b in present]
+        lo = [(table[(b, "sponza", key)][metric]["median"] - table[(b, "sponza", key)][metric]["min"]) / 1e6 for b in present]
+        hi = [(table[(b, "sponza", key)][metric]["max"] - table[(b, "sponza", key)][metric]["median"]) / 1e6 for b in present]
+        colors = [style(b)[1] for b in present]
+        ax.barh(ys, vals, height=0.62, color=colors, edgecolor="none", zorder=3)
+        ax.errorbar(vals, ys, xerr=[lo, hi], fmt="none", ecolor=INK, elinewidth=0.6, capsize=1.5, zorder=4)
+        hi_max = max(v + h for v, h in zip(vals, hi)) if vals else 1.0
+        ax.set_xlim(0, hi_max * 1.22)
+        for y, v in zip(ys, vals):
+            ax.text(v + hi_max * 0.02, y, f"{v:.2f}" if v < 10 else f"{v:.1f}", va="center", ha="left", fontsize=5.5, color=INK)
+        ax.set_title(title, color=INK)
+        ax.set_xlabel("ms / frame")
+        ax.grid(axis="y", visible=False)
+    axes[0].set_yticks(ys, [style(b)[0] for b in present])
+    axes[0].invert_yaxis()
+    save(fig, out / "browser_sponza", devices)
 
 
 def format_time(ns: float) -> str:
@@ -522,8 +578,14 @@ def main() -> int:
     plot_drawcalls_scaling(table, metric, args.out, devices)
     plot_overhead_heatmap(table, args.out, devices)
     plot_full_heatmaps(table, args.out, devices)
+    plot_browser_sponza(table, args.out, devices)
     write_csv(table, args.out)
     write_startup_csv(table, args.out)
+    import deployment
+    rows = deployment.collect_backend_rows()
+    deployment.attach_timing_metrics(rows, args.results)
+    csv_path = deployment.write_deployment_outputs(rows, args.out)
+    print(f"wrote {csv_path}")
     return 0
 
 

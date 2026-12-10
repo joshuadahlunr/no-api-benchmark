@@ -70,32 +70,40 @@ Scene load_gltf(const std::string& path) {
 	const std::string dir = std::filesystem::path(path).parent_path().string();
 	std::vector<Texture> images(data->images_count);
 	{
-		std::vector<std::thread> threads;
 		std::vector<std::string> errors(data->images_count);
-		const uint32_t workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-		for(uint32_t w = 0; w < workers; ++w)
-			threads.emplace_back([&, w] {
-				for(size_t i = w; i < data->images_count; i += workers) {
-					const cgltf_image& im = data->images[i];
-					if(!im.uri) { errors[i] = "embedded images are not supported"; continue; }
-					std::string file = dir + "/" + im.uri;
-					bool ktx2 = (im.mime_type && std::string_view(im.mime_type) == "image/ktx2") || file.ends_with(".ktx2");
-					if(ktx2) {
-						try {
-							auto k = ktx2::read(file);
-							if(k.layers != 1 || k.faces != 1 || k.depth != 1) { errors[i] = file + ": a scene texture has to be a single 2D image"; continue; }
-							images[i] = {k.width, k.height, false, {}, k.vk_format, std::move(k.levels)};
-						} catch(const std::exception& e) { errors[i] = e.what(); }
-						continue;
-					}
-					int x, y, n;
-					stbi_uc* px = stbi_load(file.c_str(), &x, &y, &n, 4);
-					if(!px) { errors[i] = std::format("cannot decode {}: {}", file, stbi_failure_reason()); continue; }
-					images[i] = {(uint32_t)x, (uint32_t)y, false, std::vector<uint8_t>(px, px + (size_t)x * y * 4)};
-					stbi_image_free(px);
+		auto decode_worker = [&](uint32_t w, uint32_t step) {
+			for(size_t i = w; i < data->images_count; i += step) {
+				const cgltf_image& im = data->images[i];
+				if(!im.uri) { errors[i] = "embedded images are not supported"; continue; }
+				std::string file = dir + "/" + im.uri;
+				bool ktx2 = (im.mime_type && std::string_view(im.mime_type) == "image/ktx2") || file.ends_with(".ktx2");
+				if(ktx2) {
+					try {
+						auto k = ktx2::read(file);
+						if(k.layers != 1 || k.faces != 1 || k.depth != 1) { errors[i] = file + ": a scene texture has to be a single 2D image"; continue; }
+						images[i] = {k.width, k.height, false, {}, k.vk_format, std::move(k.levels)};
+					} catch(const std::exception& e) { errors[i] = e.what(); }
+					continue;
 				}
-			});
-		for(auto& t: threads) t.join();
+				int x, y, n;
+				stbi_uc* px = stbi_load(file.c_str(), &x, &y, &n, 4);
+				if(!px) { errors[i] = std::format("cannot decode {}: {}", file, stbi_failure_reason()); continue; }
+				images[i] = {(uint32_t)x, (uint32_t)y, false, std::vector<uint8_t>(px, px + (size_t)x * y * 4)};
+				stbi_image_free(px);
+			}
+		};
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+		decode_worker(0, 1);
+#else
+		const uint32_t workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+		if(workers <= 1) {
+			decode_worker(0, 1);
+		} else {
+			std::vector<std::thread> threads;
+			for(uint32_t w = 0; w < workers; ++w) threads.emplace_back(decode_worker, w, workers);
+			for(auto& t: threads) t.join();
+		}
+#endif
 		for(auto& e: errors)
 			if(!e.empty()) throw std::runtime_error(e);
 	}

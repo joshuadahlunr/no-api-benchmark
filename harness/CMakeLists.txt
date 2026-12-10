@@ -1,6 +1,5 @@
 # The driver every backend executable links: main(), timing, statistics, verification, JSON.
-add_library(nab-harness STATIC
-	src/main.cpp
+add_library(nab-harness-core STATIC
 	src/host_info.cpp
 	src/ktx2.cpp
 	src/verify.cpp
@@ -15,13 +14,24 @@ add_library(nab-harness STATIC
 	tests/kernels.cpp
 	tests/microbenchmarks.cpp
 )
-target_include_directories(nab-harness
+target_include_directories(nab-harness-core
 	PUBLIC include
 	PRIVATE src ${PROJECT_SOURCE_DIR}/third_party/stb ${PROJECT_SOURCE_DIR}/third_party/cgltf)
 find_package(Threads REQUIRED)
-target_link_libraries(nab-harness PRIVATE Threads::Threads libzstd_static)
-target_compile_definitions(nab-harness PRIVATE NAB_BUILD_TYPE="$<CONFIG>"
+target_link_libraries(nab-harness-core PRIVATE Threads::Threads libzstd_static)
+target_compile_definitions(nab-harness-core PUBLIC NAB_BUILD_TYPE="$<CONFIG>"
 	NAB_SOURCE_DIR="${PROJECT_SOURCE_DIR}" NAB_ASSET_DIR="${PROJECT_SOURCE_DIR}/assets/data")
+
+add_library(nab-harness STATIC src/main.cpp)
+target_include_directories(nab-harness PRIVATE src ${PROJECT_SOURCE_DIR}/third_party/stb)
+target_link_libraries(nab-harness PUBLIC nab-harness-core)
+
+# Host data/verification helper for pure JS/TS browser backends (kept out of bin/ so run_all.py ignores it)
+if(NOT EMSCRIPTEN AND NAB_BUILD_GROUP STREQUAL "core")
+	add_executable(nab-prep src/prep.cpp)
+	target_include_directories(nab-prep PRIVATE src ${PROJECT_SOURCE_DIR}/third_party/stb)
+	target_link_libraries(nab-prep PRIVATE nab-harness-core)
+endif()
 # A browser build's rows are reported apart from the same backend's native ones
 if(EMSCRIPTEN)
 	target_compile_definitions(nab-harness PRIVATE NAB_BACKEND_SUFFIX="-chrome")

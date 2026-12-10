@@ -83,13 +83,21 @@ uint16_t to_half(float f) {
 
 template<typename F>
 void parallel_rows(uint32_t rows, F&& row) {
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+	for(uint32_t y = 0; y < rows; ++y) row(y);
+#else
 	const uint32_t workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+	if(workers <= 1) {
+		for(uint32_t y = 0; y < rows; ++y) row(y);
+		return;
+	}
 	std::vector<std::thread> threads;
 	for(uint32_t w = 0; w < workers; ++w)
 		threads.emplace_back([&, w] {
 			for(uint32_t y = w; y < rows; y += workers) row(y);
 		});
 	for(auto& t: threads) t.join();
+#endif
 }
 
 // The Van der Corput sequence: i's bits mirrored about the binary point

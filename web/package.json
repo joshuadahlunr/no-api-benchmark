@@ -1,0 +1,19 @@
+{
+  "name": "no-api-bench-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "three": "0.187.0",
+    "typegpu": "0.12.12"
+  },
+  "devDependencies": {
+    "@types/three": "^0.187.0",
+    "@webgpu/types": "^0.1.64",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "unplugin-typegpu": "^0.12.0"
+  }
+}

@@ -13,12 +13,12 @@ The paper presents **no-api** (the user's project): bringing Sebastian Aaltonen'
   - `noapi-webgpu` (isolates `no-api`'s WebGPU emulation cost from browser/WASM overhead) *(done)*
   - `no-api` ablations (`rootbuf`, `samplerlookup`, `addradd`) — direct causal evidence for `no-api`'s WebGPU emulation design *(done)*
 - **Tier 2 — Browser Core (apples-to-apples WebGPU in Chrome):**
-  - `noapi-webgpu (Chrome, wasm64)` — exact same C++/Slang workload code compiled via Emscripten
-  - `raw WebGPU (Chrome, Emscripten)` — `backends/webgpu-dawn` compiled via Emscripten, separating `no-api` overhead from Chrome/WASM/Dawn-IPC overhead
-  - `TypeGPU (Chrome, JS/TS)` — modern JS/TS WebGPU abstraction peer
-  - `raw WebGPU (Chrome, JS)` *(optional, subset: `drawcalls`, `binding_changes`, `sponza`)* — separates C++/wasm64 overhead from hand-written JS WebGPU
-- **Tier 3 — Web Ecosystem Case Study (Sponza only, no microbenchmarks):**
-  - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) rendering the same Sponza glTF, camera, and resolution in Chrome. Framed explicitly as an end-to-end deployment comparison against standard web 3D engines, not an RHI microbenchmark.
+  - `noapi-webgpu (Chrome, wasm64)` — exact same C++/Slang workload code compiled via Emscripten *(done)*
+  - `raw WebGPU (Chrome, Emscripten)` — `backends/webgpu-dawn` compiled via Emscripten, separating `no-api` overhead from Chrome/WASM/Dawn-IPC overhead *(done)*
+  - `TypeGPU (Chrome, JS/TS)` — modern JS/TS WebGPU abstraction peer *(done)*
+  - `raw WebGPU (Chrome, JS)` — hand-written JS/TS WebGPU across all 15 tests over the shared Slang WGSL shaders, separating C++/wasm64 overhead from direct V8 `navigator.gpu` calls *(done)*
+- **Tier 3 — Web Ecosystem Engine (`WebGPURenderer` + TSL):**
+  - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) across all 15 tests in Chrome: full `THREE.RenderPipeline` (`pass` + `GTAONode` + `DenoiseNode` + `BloomNode` + `NeutralToneMapping`) on Sponza and Bistro (CPU-culled; GPU-driven multi-material indirect reported `unsupported`), TSL compute shaders (`renderer.compute`) on all 7 compute tests (`dispatch_chain`, `reduce`, `scan`, `sort`, `sgemm`, `cornell`, `gpt2`), and Three.js `Mesh`/`BatchedMesh`/`setIndirect`/`QuadMesh`/`NodeMaterial` microbenchmarks. *(Three.js done)*
 - **Related-work-only frameworks (Table 1 feature & portability matrix, not benchmarked):** `meta/igl`, `SDL3 GPU`, `NVRHI`, `wgpu`, `LuisaCompute` (cut from Tier 1 on 2026-11-27: a compute-first DSL framework with no web target or root-pointer model, whose own shader codegen would make GPU-time gaps compiler-vs-Slang rather than API-vs-API, at the cost of porting every shader to its DSL). Table 1 highlights the empty intersection: pointer/bindless RHI + browser WebGPU.
 - **Large workloads:** PBR Sponza (CPU-driven raster), **GPU-driven Bistro (downsized)** (textures capped at ≤1024 px / compressed so it fits cleanly in Chrome and WebGPU memory limits while keeping the full draw/material/texture count to stress bindless heaps and compute culling → indirect draws), Cornell box (compute path tracer with a software BVH on every framework), GPT-2 inference.
 - **Microbenchmarks (locked in [pilot-2a.md](pilot-2a.md)):** draw-call throughput (direct and multi-draw-indirect), binding/pipeline changes, chains of tiny dispatches with barriers, resource create/destroy, upload/readback, post-process pass chain. *(`async_compute` cut; `reduce` and `scan` moved to supplement.)*
@@ -86,13 +86,13 @@ paper/                  # LaTeX (acmart sigconf)
 2. ~~**Pilot (Tier 1 native):** raw Vulkan + raw WebGPU + no-api/Vulkan + no-api/WebGPU (plus ablation variants) + LightweightVK.~~
    - ~~**2a:** microbenchmarks, startup and compute kernels.~~ *(Done — see [pilot-2a.md](pilot-2a.md): RTX 3090 3-repeat pilot completed, Fig. B locked to draw-call scaling, `async_compute` cut, `reduce`/`scan` moved to supplement.)*
    - ~~**2b:** large workloads (Sponza, Cornell, GPT-2) across the 5 pilot Tier 1 backends.~~ *(Done)*
-   - **2c:** **GPU-driven Bistro (downsized)** asset prep + implementation across Tier 1, plus the `sebbbi/NoGraphicsAPI` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2). *(Done; LuisaCompute cut to related work.)*
-3. **Browser tier (Tier 2 + Tier 3):**
-   - Emscripten/wasm64 build of the harness + `noapi-webgpu` and `webgpu-dawn` (`raw WebGPU (Chrome, Emscripten)`), automated via headless/controlled Chrome emitting the same JSON schema.
-   - `TypeGPU` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).
-   - Optional `raw WebGPU (Chrome, JS)` subset (`drawcalls`, `binding_changes`, `sponza`).
-   - `Three.js (WebGPURenderer)` (and optionally `Babylon.js WebGPU`) Sponza case study.
-   - Measure browser WASM + Slang-WASM bundle sizes (raw and gzipped) and cold time-to-first-frame.
+   - ~~**2c:** **GPU-driven Bistro (downsized)** asset prep + implementation across Tier 1, plus the `sebbbi/NoGraphicsAPI` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).~~ *(Done; LuisaCompute cut to related work.)*
+3. ~~**Browser tier (Tier 2 + Tier 3):**~~ *(Done)*
+   - ~~Emscripten/wasm64 build of the harness + `noapi-webgpu` and `webgpu-dawn` (`raw WebGPU (Chrome, Emscripten)`), automated via headless/controlled Chrome emitting the same JSON schema.~~ *(Done)*
+   - ~~`TypeGPU` backend (microbenchmarks + Sponza, Bistro, Cornell, GPT-2).~~ *(Done — `build-js/bin/nab-typegpu-chrome`, all 15 tests in `'use gpu'` TypeScript)*
+   - ~~`raw WebGPU (Chrome, JS)` across all 15 tests.~~ *(Done — `build-js/bin/nab-webgpu-js-chrome`)*
+   - ~~`Three.js (WebGPURenderer)` across all 15 tests (full `RenderPipeline` GTAO+Denoise+Bloom on Sponza & Bistro + TSL compute + microbenchmarks).~~ *(Done — `build-js/bin/nab-threejs-chrome`)*
+   - ~~Measure browser WASM + Slang-WASM bundle sizes (raw and gzipped) and cold time-to-first-frame.~~ *(Done — `scripts/deployment.py` & `scripts/plots.py`)*
 4. **Full runs & paper:** investigate the `noapi-webgpu` regressions noted in [pilot-2a.md](pilot-2a.md); run full native + browser matrix with locked clocks on NVIDIA, Intel, and Apple Silicon; generate figures; write paper.
 
 ## Verification

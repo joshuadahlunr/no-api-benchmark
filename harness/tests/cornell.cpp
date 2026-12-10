@@ -391,21 +391,29 @@ Scene build(uint32_t detail) {
 std::vector<uint32_t> render_reference(const Scene& scene, const Config& c) {
 	std::vector<uint32_t> out((size_t)c.size * c.size);
 	const Tracer tracer{scene.nodes.data(), scene.triangles.data()};
+	auto run_worker = [&](uint32_t w, uint32_t step) {
+		for(uint32_t y = w; y < c.size; y += step)
+			for(uint32_t x = 0; x < c.size; ++x) {
+				uint32_t rng = hash32(y * c.size + x);
+				V3 sum = {0, 0, 0};
+				for(uint32_t s = 0; s < c.spp; ++s) sum = sum + tracer.sample(x, y, c.size, c.bounces, rng);
+				V3 m = sum / float(c.spp);
+				auto g = [](float v) { return std::sqrt(std::clamp(v, 0.0f, 1.0f)); };
+				out[(size_t)y * c.size + x] = pack({g(m.x), g(m.y), g(m.z)});
+			}
+	};
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+	run_worker(0, 1);
+#else
 	const uint32_t workers = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
-	std::vector<std::thread> threads;
-	for(uint32_t w = 0; w < workers; ++w)
-		threads.emplace_back([&, w] {
-			for(uint32_t y = w; y < c.size; y += workers)
-				for(uint32_t x = 0; x < c.size; ++x) {
-					uint32_t rng = hash32(y * c.size + x);
-					V3 sum = {0, 0, 0};
-					for(uint32_t s = 0; s < c.spp; ++s) sum = sum + tracer.sample(x, y, c.size, c.bounces, rng);
-					V3 m = sum / float(c.spp);
-					auto g = [](float v) { return std::sqrt(std::clamp(v, 0.0f, 1.0f)); };
-					out[(size_t)y * c.size + x] = pack({g(m.x), g(m.y), g(m.z)});
-				}
-		});
-	for(auto& t: threads) t.join();
+	if(workers <= 1) {
+		run_worker(0, 1);
+	} else {
+		std::vector<std::thread> threads;
+		for(uint32_t w = 0; w < workers; ++w) threads.emplace_back(run_worker, w, workers);
+		for(auto& t: threads) t.join();
+	}
+#endif
 	return out;
 }
 

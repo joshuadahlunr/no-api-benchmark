@@ -7,63 +7,105 @@
 <body>
 <pre id="log"></pre>
 <script>
-// Driven by web/run.py: /config names the module, its arguments, the files to copy into its
-// filesystem before main() and the ones to send back after; /report receives the outcome.
+// Driven by web/run.py: /config names the module (either an Emscripten .js+.wasm build or a pure
+// JS/TS bundle), its arguments, any files to stage into Emscripten's FS before main(), and any
+// output files to read back after; /report receives the outcome and cold module load time.
 (async () => {
 	const config = await (await fetch("/config")).json();
 	const stdout = [], stderr = [];
 	const log = document.getElementById("log");
 	let reported = false;
+	let tScriptStart = 0;
+	let moduleLoadNs = 0;
+
+	function markModuleLoaded() {
+		if (moduleLoadNs === 0 && tScriptStart > 0) {
+			moduleLoadNs = (performance.now() - tScriptStart) * 1e6;
+		}
+	}
 
 	function report(exitCode, error) {
-		if(reported) return;
+		if (reported) return;
 		reported = true;
+		markModuleLoaded();
 		const files = {};
-		for(const path of config.outputs) {
+		for (const path of config.outputs) {
 			try {
-				const bytes = Module.FS.readFile(path);
+				const bytes = window.Module && window.Module.FS ? window.Module.FS.readFile(path) : null;
+				if (!bytes) { files[path] = null; continue; }
 				let binary = "";
-				for(let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+				for (let i = 0; i < bytes.length; i += 0x8000) {
+					binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+				}
 				files[path] = btoa(binary);
-			} catch(e) {
+			} catch (e) {
 				files[path] = null;
 			}
 		}
 		fetch("/report", {
 			method: "POST",
 			headers: {"Content-Type": "application/json"},
-			body: JSON.stringify({exit_code: exitCode, error: error || null, stdout, stderr, files}),
+			body: JSON.stringify({
+				exit_code: exitCode,
+				error: error || null,
+				stdout,
+				stderr,
+				files,
+				module_load_ns: moduleLoadNs,
+			}),
 		});
 	}
 
 	window.addEventListener("error", e => report(1, "uncaught: " + e.message));
 	window.addEventListener("unhandledrejection", e => report(1, "unhandled rejection: " + (e.reason && e.reason.stack || e.reason)));
 
+	async function stageInputs(module) {
+		const queue = config.inputs.slice();
+		const workers = Array.from({length: Math.min(8, queue.length)}, async () => {
+			while (queue.length > 0) {
+				const [url, path] = queue.shift();
+				const response = await fetch(url);
+				if (!response.ok) throw new Error(url + ": " + response.status);
+				const dir = path.substring(0, path.lastIndexOf("/"));
+				if (dir) module.FS.mkdirTree(dir);
+				module.FS.writeFile(path, new Uint8Array(await response.arrayBuffer()));
+			}
+		});
+		await Promise.all(workers);
+		for (const path of config.outputs) {
+			const dir = path.substring(0, path.lastIndexOf("/"));
+			if (dir) module.FS.mkdirTree(dir);
+		}
+	}
+
 	window.Module = {
 		arguments: config.args,
-		print: line => stdout.push(line),
-		printErr: line => { stderr.push(line); log.textContent += line + "\n"; },
+		markLoaded: markModuleLoaded,
+		print: line => stdout.push(String(line)),
+		printErr: line => { stderr.push(String(line)); log.textContent += line + "\n"; },
 		preRun: [module => {
+			markModuleLoaded();
+			if (!config.inputs.length && !config.outputs.length) return;
 			module.addRunDependency("nab-inputs");
-			Promise.all(config.inputs.map(async ([url, path]) => {
-				const response = await fetch(url);
-				if(!response.ok) throw new Error(url + ": " + response.status);
-				module.FS.mkdirTree(path.substring(0, path.lastIndexOf("/")));
-				module.FS.writeFile(path, new Uint8Array(await response.arrayBuffer()));
-			})).then(() => {
-				for(const path of config.outputs) module.FS.mkdirTree(path.substring(0, path.lastIndexOf("/")));
-				module.removeRunDependency("nab-inputs");
-			}, e => report(1, "copying inputs: " + e));
+			stageInputs(module).then(
+				() => module.removeRunDependency("nab-inputs"),
+				e => report(1, "copying inputs: " + e)
+			);
 		}],
 		onExit: code => report(code),
 		onAbort: what => report(1, "abort: " + what),
 	};
 
+	tScriptStart = performance.now();
 	const script = document.createElement("script");
+	if (!config.is_wasm) script.type = "module";
 	script.src = config.module;
 	script.onerror = () => report(1, "failed to load " + config.module);
 	document.body.appendChild(script);
-})().catch(e => fetch("/report", {method: "POST", body: JSON.stringify({exit_code: 1, error: "runner: " + e, stdout: [], stderr: [], files: {}})}));
+})().catch(e => fetch("/report", {
+	method: "POST",
+	body: JSON.stringify({exit_code: 1, error: "runner: " + e, stdout: [], stderr: [], files: {}, module_load_ns: 0}),
+}));
 </script>
 </body>
 </html>

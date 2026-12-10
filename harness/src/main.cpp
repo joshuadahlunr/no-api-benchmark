@@ -33,34 +33,6 @@
 #define NAB_BACKEND_SUFFIX ""
 #endif
 
-namespace nab {
-
-std::string Params::get(const std::string& key, const std::string& fallback) const {
-	read_.insert(key);
-	auto it = values.find(key);
-	return it == values.end() ? fallback : it->second;
-}
-
-int64_t Params::get_int(const std::string& key, int64_t fallback) const {
-	read_.insert(key);
-	auto it = values.find(key);
-	if(it == values.end()) return fallback;
-	char* end = nullptr;
-	long long v = std::strtoll(it->second.c_str(), &end, 0);
-	if(end == it->second.c_str() || *end != '\0')
-		throw std::invalid_argument("parameter " + key + "=" + it->second + " is not an integer");
-	return v;
-}
-
-std::vector<std::string> Params::unused() const {
-	std::vector<std::string> out;
-	for(auto& [k, v]: values)
-		if(!read_.contains(k)) out.push_back(k);
-	return out;
-}
-
-}  // namespace nab
-
 namespace {
 
 struct Options {
