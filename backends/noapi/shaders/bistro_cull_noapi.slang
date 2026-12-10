@@ -60,7 +60,7 @@ void bistroStoreArgs(GpuPtr<uint> args, uint slot, DrawArgs a) {
 void bistroCull(uint index) {
 	let root = *gpuComputeData<CullRoot>();
 	if(index >= root.drawCount) return;
-	let frame = *root.frame;
+	let frame = loadCullMatrices(root.frame);
 	let d = root.draws[int(index)];
 	bistroStoreArgs(root.shadowArgs, index, bistroShadowArgs(frame, d, index));
 	bistroStoreArgs(d.masked != 0 ? root.maskedArgs : root.opaqueArgs, d.mainSlot, bistroMainArgs(frame, d, index));

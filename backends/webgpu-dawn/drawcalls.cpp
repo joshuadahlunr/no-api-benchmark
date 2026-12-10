@@ -19,8 +19,6 @@
 #include <drawcalls_vs_dynamic.h>
 #include <drawcalls_vs_instance.h>
 
-#include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -29,11 +27,9 @@ namespace nab::dawn {
 
 namespace {
 
-constexpr uint32_t kFramesInFlight = 2;
-
 class Drawcalls final : public Test {
 public:
-	Drawcalls(wgpudev::Device& device, const Params& params) : dev_(device), cfg_(drawcalls::parse(params)) {
+	Drawcalls(wgpudev::Device& device, const Params& params) : dev_(device), cfg_(drawcalls::parse(params)), frames_(device) {
 		if(cfg_.variant == "push")
 			throw Unsupported("core WebGPU has no push constants; its per-draw data is a dynamic offset (variant native)");
 		if(cfg_.variant == "native") variant_ = Variant::Dynamic;
@@ -44,45 +40,28 @@ public:
 
 		create_buffers();
 		create_pipeline();
-		create_target();
-		for(auto& f: frames_) f.timestamps = std::make_unique<wgpudev::FrameTimestamps>(dev_);
+		target_ = create_texture(dev_, cfg_.width, cfg_.height, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc);
 		wgpudev::check_errors(dev_);
 	}
 
 	~Drawcalls() override {
-		for(auto& f: frames_)
-			if(f.pending) (void)f.timestamps->read_ns();
-		frames_ = {};
+		wait_idle(dev_);
 		if(bind_group_) wgpuBindGroupRelease(bind_group_);
 		if(bind_group_layout_) wgpuBindGroupLayoutRelease(bind_group_layout_);
 		if(pipeline_layout_) wgpuPipelineLayoutRelease(pipeline_layout_);
 		if(pipeline_) wgpuRenderPipelineRelease(pipeline_);
-		if(target_view_) wgpuTextureViewRelease(target_view_);
-		if(target_) wgpuTextureRelease(target_);
+		destroy(target_);
 		for(WGPUBuffer b: {vertices_, indices_, objects_, indirect_})
 			if(b) wgpuBufferRelease(b);
 	}
 
 	FrameResult frame(uint64_t index) override {
 		FrameResult result;
-		auto& f = frames_[index % kFramesInFlight];
-		if(f.pending) collect(f, result.gpu);
-
+		frames_.acquire(index, result.gpu);
 		auto t0 = std::chrono::steady_clock::now();
 
-		WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(dev_.device, nullptr);
-		f.timestamps->begin(encoder);
-
-		WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-		color.view = target_view_;
-		color.loadOp = WGPULoadOp_Clear;
-		color.storeOp = WGPUStoreOp_Store;
-		color.clearValue = {0, 0, 0, 0};  // drawcalls::kClearColor
-		WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-		pass_desc.colorAttachmentCount = 1;
-		pass_desc.colorAttachments = &color;
-		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
-
+		WGPUCommandEncoder encoder = frames_.begin();
+		WGPURenderPassEncoder pass = begin_pass(encoder, target_.view);
 		wgpuRenderPassEncoderSetPipeline(pass, pipeline_);
 		wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, WGPU_WHOLE_SIZE);
 		wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
@@ -110,107 +89,25 @@ public:
 
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
-		f.timestamps->end(encoder);
-		WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
-		wgpuCommandEncoderRelease(encoder);
-		wgpuQueueSubmit(dev_.queue, 1, &commands);
-		wgpuCommandBufferRelease(commands);
+		frames_.submit();
 
-		auto t1 = std::chrono::steady_clock::now();
-		result.cpu_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
-		// Measurement only, so outside the timed region, as the Vulkan backends' fence is
-		f.timestamps->submitted();
-		f.pending = true;
-		f.frame = index;
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		frames_.submitted();
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override {
-		std::vector<GpuSample> out;
-		std::array<FrameSlot*, kFramesInFlight> order{};
-		for(uint32_t i = 0; i < kFramesInFlight; ++i) order[i] = &frames_[i];
-		std::sort(order.begin(), order.end(), [](auto* a, auto* b) { return a->frame < b->frame; });
-		for(auto* f: order)
-			if(f->pending) collect(*f, out);
-		return out;
-	}
-
-	nab::Image readback() override {
-		const uint32_t row_bytes = cfg_.width * 4;
-		const uint32_t padded_row = (uint32_t)align_up(row_bytes, 256);  // copy rows are 256-byte aligned
-		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-		desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
-		desc.size = (uint64_t)padded_row * cfg_.height;
-		WGPUBuffer buffer = wgpuDeviceCreateBuffer(dev_.device, &desc);
-
-		WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(dev_.device, nullptr);
-		WGPUTexelCopyTextureInfo source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-		source.texture = target_;
-		WGPUTexelCopyBufferInfo dest = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-		dest.buffer = buffer;
-		dest.layout.bytesPerRow = padded_row;
-		dest.layout.rowsPerImage = cfg_.height;
-		WGPUExtent3D extent{cfg_.width, cfg_.height, 1};
-		wgpuCommandEncoderCopyTextureToBuffer(encoder, &source, &dest, &extent);
-		WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
-		wgpuCommandEncoderRelease(encoder);
-		wgpuQueueSubmit(dev_.queue, 1, &commands);
-		wgpuCommandBufferRelease(commands);
-
-		WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
-		WGPUBufferMapCallbackInfo callback = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
-		callback.mode = WGPUCallbackMode_WaitAnyOnly;
-		callback.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void* userdata, void*) { *static_cast<WGPUMapAsyncStatus*>(userdata) = s; };
-		callback.userdata1 = &status;
-		wgpudev::wait(dev_, wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, desc.size, callback));
-		if(status != WGPUMapAsyncStatus_Success) {
-			wgpuBufferRelease(buffer);
-			throw std::runtime_error("mapping the readback buffer failed");
-		}
-
-		nab::Image out;
-		out.width = cfg_.width;
-		out.height = cfg_.height;
-		out.rgba.resize((size_t)row_bytes * cfg_.height);
-		auto* mapped = static_cast<const uint8_t*>(wgpuBufferGetConstMappedRange(buffer, 0, desc.size));
-		for(uint32_t y = 0; y < cfg_.height; ++y)
-			std::memcpy(out.rgba.data() + (size_t)y * row_bytes, mapped + (size_t)y * padded_row, row_bytes);
-		wgpuBufferUnmap(buffer);
-		wgpuBufferRelease(buffer);
-		wgpudev::check_errors(dev_);
-		return out;
-	}
+	std::vector<GpuSample> drain() override { return frames_.drain(); }
+	nab::Image readback() override { return read_texture(dev_, target_); }
 
 private:
 	enum class Variant { Dynamic, BaseInstance, Indirect };
-
-	struct FrameSlot {
-		std::unique_ptr<wgpudev::FrameTimestamps> timestamps;
-		bool pending = false;
-		uint64_t frame = 0;
-	};
-
-	void collect(FrameSlot& f, std::vector<GpuSample>& out) {
-		out.push_back({f.frame, f.timestamps->read_ns()});
-		f.pending = false;
-	}
-
-	WGPUBuffer upload(const void* data, uint64_t size, WGPUBufferUsage usage) {
-		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-		desc.usage = usage | WGPUBufferUsage_CopyDst;
-		desc.size = align_up(size, 4);
-		WGPUBuffer buffer = wgpuDeviceCreateBuffer(dev_.device, &desc);
-		if(!buffer) throw std::runtime_error("wgpuDeviceCreateBuffer failed");
-		wgpuQueueWriteBuffer(dev_.queue, buffer, 0, data, size);
-		return buffer;
-	}
 
 	void create_buffers() {
 		auto vertices = drawcalls::make_vertices(cfg_);
 		auto indices = drawcalls::make_indices();
 		auto objects = drawcalls::make_objects(cfg_);
-		vertices_ = upload(vertices.data(), vertices.size() * sizeof(float), WGPUBufferUsage_Vertex);
-		indices_ = upload(indices.data(), indices.size() * sizeof(uint32_t), WGPUBufferUsage_Index);
+		vertices_ = create_buffer(dev_, vertices.size() * sizeof(float), WGPUBufferUsage_Vertex, vertices.data());
+		indices_ = create_buffer(dev_, indices.size() * sizeof(uint32_t), WGPUBufferUsage_Index, indices.data());
 
 		if(variant_ == Variant::Dynamic) {
 			// Each object at its own dynamic offset, so spaced out to the offset alignment
@@ -218,25 +115,15 @@ private:
 			std::vector<uint8_t> spaced(object_stride_ * objects.size());
 			for(size_t i = 0; i < objects.size(); ++i)
 				std::memcpy(spaced.data() + i * object_stride_, &objects[i], sizeof(drawcalls::Object));
-			objects_ = upload(spaced.data(), spaced.size(), WGPUBufferUsage_Uniform);
+			objects_ = create_buffer(dev_, spaced.size(), WGPUBufferUsage_Uniform, spaced.data());
 		} else {
-			objects_ = upload(objects.data(), objects.size() * sizeof(drawcalls::Object), WGPUBufferUsage_Storage);
+			objects_ = create_buffer(dev_, objects.size() * sizeof(drawcalls::Object), WGPUBufferUsage_Storage, objects.data());
 		}
 
 		if(variant_ == Variant::Indirect) {
 			auto cmds = drawcalls::make_indirect(cfg_);
-			indirect_ = upload(cmds.data(), cmds.size() * sizeof(drawcalls::DrawIndexedIndirect), WGPUBufferUsage_Indirect);
+			indirect_ = create_buffer(dev_, cmds.size() * sizeof(drawcalls::DrawIndexedIndirect), WGPUBufferUsage_Indirect, cmds.data());
 		}
-	}
-
-	WGPUShaderModule shader(WGPUStringView code) {
-		WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-		wgsl.code = code;
-		WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-		desc.nextInChain = &wgsl.chain;
-		WGPUShaderModule module = wgpuDeviceCreateShaderModule(dev_.device, &desc);
-		if(!module) throw std::runtime_error("wgpuDeviceCreateShaderModule failed");
-		return module;
 	}
 
 	void create_pipeline() {
@@ -271,8 +158,8 @@ private:
 		pipeline_layout_desc.bindGroupLayouts = &bind_group_layout_;
 		pipeline_layout_ = wgpuDeviceCreatePipelineLayout(dev_.device, &pipeline_layout_desc);
 
-		WGPUShaderModule vs = shader(variant_ == Variant::Dynamic ? text(drawcalls_vs_dynamic) : text(drawcalls_vs_instance));
-		WGPUShaderModule fs = shader(text(drawcalls_fs));
+		WGPUShaderModule vs = create_shader(dev_, variant_ == Variant::Dynamic ? text(drawcalls_vs_dynamic) : text(drawcalls_vs_instance));
+		WGPUShaderModule fs = create_shader(dev_, text(drawcalls_fs));
 
 		WGPUVertexAttribute attribute = WGPU_VERTEX_ATTRIBUTE_INIT;
 		attribute.format = WGPUVertexFormat_Float32x2;
@@ -304,19 +191,9 @@ private:
 		if(!pipeline_) throw std::runtime_error("wgpuDeviceCreateRenderPipeline failed");
 	}
 
-	void create_target() {
-		WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-		desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
-		desc.dimension = WGPUTextureDimension_2D;
-		desc.size = {cfg_.width, cfg_.height, 1};
-		desc.format = WGPUTextureFormat_RGBA8Unorm;
-		target_ = wgpuDeviceCreateTexture(dev_.device, &desc);
-		target_view_ = wgpuTextureCreateView(target_, nullptr);
-		if(!target_ || !target_view_) throw std::runtime_error("creating the render target failed");
-	}
-
 	wgpudev::Device& dev_;
 	drawcalls::Config cfg_;
+	Frames frames_;
 	Variant variant_ = Variant::Dynamic;
 	uint64_t object_stride_ = sizeof(drawcalls::Object);
 
@@ -325,9 +202,7 @@ private:
 	WGPUBindGroup bind_group_ = nullptr;
 	WGPUPipelineLayout pipeline_layout_ = nullptr;
 	WGPURenderPipeline pipeline_ = nullptr;
-	WGPUTexture target_ = nullptr;
-	WGPUTextureView target_view_ = nullptr;
-	std::array<FrameSlot, kFramesInFlight> frames_{};
+	Texture target_;
 };
 
 }  // namespace

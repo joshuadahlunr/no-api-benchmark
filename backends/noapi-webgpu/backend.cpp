@@ -18,10 +18,12 @@ Context::Context(const BackendOptions& options) : device(wgpudev::create_device(
 		throw std::runtime_error("gpuCreateQueue failed");
 	}
 	// Unsupported or emulated paths would mean the test isn't measuring what it says it is
-	gpuSetDiagnosticCallbackEXT(queue, +[](GpuQueue*, GPU_DIAGNOSTIC kind, GpuStringView message, void*) {
+	gpuSetDiagnosticCallbackEXT(queue, +[](GpuQueue*, GPU_DIAGNOSTIC kind, GpuStringView message, void* user) {
 		std::fprintf(stderr, "[no-api %s] %.*s\n", kind == GPU_DIAGNOSTIC_UNSUPPORTED ? "unsupported" : "emulated",
 			(int)message.size(), message.data());
-	}, nullptr);
+		if(kind == GPU_DIAGNOSTIC_UNSUPPORTED && user)
+			static_cast<Context*>(user)->record_unsupported({message.data(), message.size()});
+	}, this);
 
 	info = device.info;
 	info.extra["framework"] = "no-api";
@@ -35,6 +37,19 @@ Context::~Context() {
 		gpuFreeQueue(queue);
 	}
 	wgpudev::destroy_device(device);
+}
+
+void Context::record_unsupported(std::string_view message) {
+	std::lock_guard lock(diag_mutex_);
+	unsupported_.emplace_back(message);
+}
+
+void Context::throw_if_unsupported() {
+	std::lock_guard lock(diag_mutex_);
+	if(unsupported_.empty()) return;
+	std::string msg = unsupported_.front();
+	unsupported_.clear();
+	throw std::runtime_error("no-api reported unsupported operation: " + msg);
 }
 
 }  // namespace noapi

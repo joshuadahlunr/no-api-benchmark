@@ -15,7 +15,7 @@ namespace nab::noapi {
 template<size_t N>
 std::string_view embedded(const unsigned char (&text)[N]) { return {reinterpret_cast<const char*>(text), N}; }
 
-inline GpuByteSpan slang_bytes(std::string_view source) { return {reinterpret_cast<const std::byte*>(source.data()), source.size()}; }
+inline GpuByteSpan slang_bytes(std::string_view source) { return string_to_bytes(source); }
 
 // The ablation build of this executable (NAB_NOAPI_ABLATIONS, see backends/noapi/tests.cmake):
 // gpuCreateQueue picks it up, so this runs first. Returns the backend name's suffix, empty when none.
@@ -26,7 +26,12 @@ void record_ablations(GpuQueue* q, nab::DeviceInfo& info);
 // Registers a Slang module the tests' shaders import, from an embedded source
 void add_module(const char* name, std::string_view source);
 
+uint64_t submit_checked(GpuQueue* q, GpuCommandBuffer* cmd);
 void wait(GpuQueue* q, uint64_t submission);
+
+// Allocates a texture descriptor heap padded to ctx.min_heap_bytes() so Vulkan binds it in place
+// instead of falling back to an emulated per-frame snapshot copy.
+GpuTextureDescriptor* alloc_descriptor_heap(Context& ctx, size_t count);
 
 // MEMORY_DEFAULT copy of `data`, synced for the GPU. Returns the device pointer; the host pointer goes
 // into `owned` for gpuFree.
@@ -47,6 +52,36 @@ void free_texture(GpuQueue* q, Texture& t);
 // RGBA8 through gpuCopyToTexture from a staging copy; waits
 void upload_texture(GpuQueue* q, const Texture& t, const void* rgba);
 nab::Image read_texture(Context& ctx, const Texture& t);
+
+// Batches static MEMORY_GPU buffer and texture uploads into ~64 MiB staging chunks (one submit per chunk)
+class UploadBatch {
+public:
+	explicit UploadBatch(GpuQueue* q, size_t chunk_bytes = 64ull << 20) : q_(q), chunk_bytes_(chunk_bytes) {}
+
+	gpu* add_buffer(const void* data, size_t bytes);
+	void add_texture(const Texture& t, uint32_t mip, const void* data, size_t bytes, bool gen_mips = false);
+	void flush();
+
+private:
+	struct BufferCopy {
+		gpu* dst;
+		const void* src;
+		size_t bytes;
+	};
+	struct TextureCopy {
+		Texture tex;
+		uint32_t mip;
+		const void* src;
+		size_t bytes;
+		bool gen_mips;
+	};
+	void flush_chunk(size_t b0, size_t b1, size_t t0, size_t t1, size_t staging_bytes);
+
+	GpuQueue* q_;
+	size_t chunk_bytes_;
+	std::vector<BufferCopy> buffers_;
+	std::vector<TextureCopy> textures_;
+};
 
 // The nearest, clamped sampler the tests that sample use; the shaders ask for the same description
 inline constexpr GpuSamplerDesc kNearest{

@@ -78,8 +78,8 @@ struct PathTraceRoot {
 GPU_ROOT(PathTraceRoot, ptPc);
 
 struct PointerPathTraceIO : IPathTraceIO {
-	PtNode node(uint index) { return ptPc.nodes[index]; }
-	PtTri tri(uint index) { return ptPc.tris[index]; }
+	PtNode node(uint index) { return loadAligned<16>(GPU_ADDRESS(ptPc.nodes[index])); }
+	PtTri tri(uint index) { return loadAligned<16>(GPU_ADDRESS(ptPc.tris[index])); }
 	void store(uint index, uint value) { ptPc.output[index] = value; }
 	uint param(uint k) { return ptPc.p[k]; }
 }
@@ -107,8 +107,8 @@ struct PointerGptIO : IGptIO {
 		default: return gptPc.slot3;
 		}
 	}
-	float4 load4(uint slot, uint index) { return ptr(slot)[index]; }
-	void store4(uint slot, uint index, float4 value) { ptr(slot)[index] = value; }
+	float4 load4(uint slot, uint index) { return loadAligned<16>(GPU_ADDRESS(ptr(slot)[index])); }
+	void store4(uint slot, uint index, float4 value) { storeAligned<16>(GPU_ADDRESS(ptr(slot)[index]), value); }
 	float load(uint slot, uint index) { return ((float*)ptr(slot))[index]; }
 	void store(uint slot, uint index, float value) { ((float*)ptr(slot))[index] = value; }
 	uint param(uint k) { return gptPc.p[k]; }

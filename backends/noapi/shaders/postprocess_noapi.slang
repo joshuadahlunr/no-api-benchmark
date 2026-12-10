@@ -4,7 +4,7 @@
 import noapi;
 __exported import postprocess_common;
 
-// Must match PostRoot in backends/noapi/postprocess.cpp (16 bytes)
+// Must match PostRoot in backends/noapi/graphics.cpp (16 bytes)
 struct PostRoot : IGpuLoadable {
 	uint source;
 	uint width;

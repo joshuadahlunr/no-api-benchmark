@@ -64,7 +64,7 @@ public:
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &object_info, nullptr, &layouts_[0]));
 		VkDescriptorSetLayoutBinding texture_bindings[2]{
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &sampler_},
 		};
 		VkDescriptorSetLayoutCreateInfo texture_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = texture_bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &texture_info, nullptr, &layouts_[1]));
@@ -89,12 +89,9 @@ public:
 		for(auto& texture: textures_) {
 			VkDescriptorSet set = allocate(layouts_[1]);
 			VkDescriptorImageInfo image{.imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-			VkDescriptorImageInfo sampler{.sampler = sampler_};
-			VkWriteDescriptorSet writes[2]{
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image},
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler},
-			};
-			vkUpdateDescriptorSets(ctx_.device, 2, writes, 0, nullptr);
+			VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image};
+			vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
 			texture_sets_.push_back(set);
 		}
 #endif
@@ -186,7 +183,7 @@ private:
 	void create_bindless() {
 		VkDescriptorSetLayoutBinding bindings[2]{
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, cfg_.distinct, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &sampler_},
 		};
 		VkDescriptorSetLayoutCreateInfo set_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &set_info, nullptr, &layouts_[0]));
@@ -201,14 +198,9 @@ private:
 		bindless_set_ = allocate(layouts_[0]);
 		std::vector<VkDescriptorImageInfo> images;
 		for(auto& t: textures_) images.push_back({.imageView = t.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-		VkDescriptorImageInfo sampler{.sampler = sampler_};
-		VkWriteDescriptorSet writes[2]{
-			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bindless_set_, .dstBinding = 0, .descriptorCount = cfg_.distinct,
-				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images.data()},
-			{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bindless_set_, .dstBinding = 1, .descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler},
-		};
-		vkUpdateDescriptorSets(ctx_.device, 2, writes, 0, nullptr);
+		VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = bindless_set_, .dstBinding = 0, .descriptorCount = cfg_.distinct,
+			.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images.data()};
+		vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
 	}
 #endif
 

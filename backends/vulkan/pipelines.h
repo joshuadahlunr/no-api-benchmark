@@ -4,6 +4,8 @@
 
 #include "context.h"
 
+#include <span>
+
 namespace nab::vk {
 
 struct Spirv {
@@ -24,6 +26,32 @@ VkPipeline create_graphics_pipeline(Context& ctx, const GraphicsDesc& desc);
 
 // Begins dynamic rendering into one color attachment, cleared or loaded, and sets viewport and scissor
 void begin_rendering(VkCommandBuffer cmd, VkImageView view, uint32_t width, uint32_t height, bool clear);
+
+inline VkImageMemoryBarrier2 make_image_barrier(VkImage image, VkImageLayout from, VkImageLayout to,
+	VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
+	VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT, uint32_t base_mip = 0, uint32_t mip_count = 1) {
+	return {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+		.srcStageMask = src_stage,
+		.srcAccessMask = src_access,
+		.dstStageMask = dst_stage,
+		.dstAccessMask = dst_access,
+		.oldLayout = from,
+		.newLayout = to,
+		.image = image,
+		.subresourceRange = {aspect, base_mip, mip_count, 0, 1},
+	};
+}
+
+inline void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers) {
+	if(barriers.empty()) return;
+	VkDependencyInfo dep{
+		.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+		.imageMemoryBarrierCount = (uint32_t)barriers.size(),
+		.pImageMemoryBarriers = barriers.data(),
+	};
+	vkCmdPipelineBarrier2(cmd, &dep);
+}
 
 void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to,
 	VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access);

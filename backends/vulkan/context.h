@@ -56,6 +56,7 @@ public:
 	VkQueue queue = VK_NULL_HANDLE;
 	uint32_t queue_family = 0;
 	VmaAllocator allocator = nullptr;
+	VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 
 	VkPhysicalDeviceProperties properties{};
 	VkPhysicalDeviceFeatures features{};  // what was enabled, not everything the device has

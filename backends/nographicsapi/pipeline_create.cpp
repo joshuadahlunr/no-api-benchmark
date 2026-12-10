@@ -1,8 +1,8 @@
 // NoGraphicsAPI pipeline_create: create_compute_pso / create_graphics_pso from precompiled SPIR-V and
 // destroy_pso, per frame. NoGraphicsAPI creates the Vulkan pipeline in the call (no deferred
 // compilation, no pipeline cache of its own), so nothing needs to be bound or submitted. The salt is
-// specialization constant 0, set in a copy of the SPIR-V (specialize.cpp; part of the timed work, as
-// the specialization info is for raw Vulkan).
+// specialization constant 0, prepared in the SPIR-V before the clock starts (as no-api prepares its
+// salted source outside t0..t1); warm (salt 0) passes the embedded SPIR-V directly.
 
 #include "tests.h"
 
@@ -31,8 +31,16 @@ public:
 	FrameResult frame(uint64_t index) override {
 		FrameResult result;
 		const uint32_t salt = pipeline_create::salt(cfg_, index);
+		std::vector<uint32_t> patched;
+		std::span<const unsigned char> code;
+		if(salt == 0) {
+			code = cfg_.graphics ? NAB_SPIRV(pipeline_create_fsSalted) : NAB_SPIRV(pipeline_create_csSalted);
+		} else {
+			patched = specialize(cfg_.graphics ? NAB_SPIRV(pipeline_create_fsSalted) : NAB_SPIRV(pipeline_create_csSalted), salt);
+			code = {reinterpret_cast<const unsigned char*>(patched.data()), patched.size() * 4};
+		}
 		auto t0 = std::chrono::steady_clock::now();
-		gpu::destroy_pso(create(salt));
+		gpu::destroy_pso(create(code));
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
 	}
@@ -40,7 +48,7 @@ public:
 	std::vector<GpuSample> drain() override { return {}; }
 
 	nab::Image readback() override {
-		gpu::PSO* pso = create(0);
+		gpu::PSO* pso = create(cfg_.graphics ? NAB_SPIRV(pipeline_create_fsSalted) : NAB_SPIRV(pipeline_create_csSalted));
 		nab::Image out;
 		if(cfg_.graphics) {
 			TexturePool pool(ctx_.device, 0);
@@ -75,19 +83,16 @@ public:
 	}
 
 private:
-	gpu::PSO* create(uint32_t salt) {
+	gpu::PSO* create(std::span<const unsigned char> code) {
 		if(cfg_.graphics) {
-			auto fs = specialize(NAB_SPIRV(pipeline_create_fsSalted), salt);
 			const gpu::ColorTargetDesc color{.format = gpu::Format::rgba8_unorm};
 			return check(gpu::create_graphics_pso(ctx_.device, {
 				.vertex = stage(NAB_SPIRV(pipeline_create_vsFullscreen), "vsFullscreen"),
-				.fragment = {.code = {reinterpret_cast<const gpu::byte*>(fs.data()), fs.size() * 4}, .entry_point = "fsSalted"},
+				.fragment = stage(code, "fsSalted"),
 				.color_targets = {&color, 1},
 			}), "create_graphics_pso");
 		}
-		auto cs = specialize(NAB_SPIRV(pipeline_create_csSalted), salt);
-		return check(gpu::create_compute_pso(ctx_.device, {.code = {reinterpret_cast<const gpu::byte*>(cs.data()), cs.size() * 4}, .entry_point = "csSalted"}),
-			"create_compute_pso");
+		return check(gpu::create_compute_pso(ctx_.device, stage(code, "csSalted")), "create_compute_pso");
 	}
 
 	Context& ctx_;

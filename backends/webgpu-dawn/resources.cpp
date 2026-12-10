@@ -1,12 +1,16 @@
 // Raw WebGPU (Dawn) create_destroy, transfer and pipeline_create.
 //
 // create_destroy: wgpuDeviceCreateBuffer / wgpuDeviceCreateTexture + wgpuTextureCreateView, then
-// destroy and release.
-// transfer: WebGPU's own paths -- wgpuQueueWriteBuffer for an upload (Dawn stages it internally), a
-// copy into a MapRead buffer and wgpuBufferMapAsync for a readback -- waited on in full.
-// pipeline_create: wgpuDeviceCreateShaderModule from WGSL and wgpuDeviceCreate*Pipeline with the salt
-// as override constant 0, then release. Dawn deduplicates identical shader modules and pipelines,
-// which the warm case hits and the cold case, with a new constant each frame, cannot.
+// destroy and release, followed by an empty submit so Dawn's fenced deleter and buddy allocator
+// reclaim handles and suballocations instead of leaking across frames (with two frames in flight
+// for retirement, as Frames does).
+// transfer: a reusable MapWrite|CopySrc staging buffer (upload) or MapRead|CopyDst readback buffer
+// (readback) with CopyBufferToBuffer, submitted and waited on in full -- avoiding both Dawn's
+// passive-submit WriteBuffer deferral under 16 MiB and per-frame staging allocation above 4 MiB.
+// pipeline_create: wgpuDeviceCreateShaderModule from WGSL and wgpuDeviceCreate*Pipeline with the
+// salt as override constant 0, then release. Native Dawn uses the in-memory blob cache configured
+// in wgpu_device.cpp (and Chrome its built-in cache), which the warm case hits and the cold case,
+// with a new constant each frame, cannot.
 
 #include "context.h"
 
@@ -19,6 +23,7 @@
 #include <pipeline_create_fs.h>
 #include <pipeline_create_vs.h>
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -37,8 +42,15 @@ public:
 		textures_.resize(cfg_.count);
 	}
 
-	FrameResult frame(uint64_t) override {
+	~CreateDestroy() override { drain(); }
+
+	FrameResult frame(uint64_t index) override {
 		FrameResult result;
+		auto& slot = slots_[index % Frames::kInFlight];
+		if(slot.pending) {
+			wgpudev::wait(dev_, slot.done);
+			slot.pending = false;
+		}
 		auto t0 = std::chrono::steady_clock::now();
 		if(cfg_.texture) {
 			for(auto& t: textures_) t = create_texture(dev_, cfg_.edge, cfg_.edge, kTexture);
@@ -53,11 +65,24 @@ public:
 				wgpuBufferRelease(b);
 			}
 		}
+		wgpuQueueSubmit(dev_.queue, 0, nullptr);
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		WGPUQueueWorkDoneCallbackInfo callback = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+		callback.mode = WGPUCallbackMode_WaitAnyOnly;
+		callback.callback = [](WGPUQueueWorkDoneStatus, WGPUStringView, void*, void*) {};
+		slot.done = wgpuQueueOnSubmittedWorkDone(dev_.queue, callback);
+		slot.pending = true;
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override { return {}; }
+	std::vector<GpuSample> drain() override {
+		for(auto& slot: slots_)
+			if(slot.pending) {
+				wgpudev::wait(dev_, slot.done);
+				slot.pending = false;
+			}
+		return {};
+	}
 
 	nab::Image readback() override {
 		auto data = create_destroy::pattern(cfg_);
@@ -75,48 +100,71 @@ public:
 	}
 
 private:
+	struct Slot {
+		WGPUFuture done{};
+		bool pending = false;
+	};
 	wgpudev::Device& dev_;
 	create_destroy::Config cfg_;
 	std::vector<WGPUBuffer> buffers_;
 	std::vector<Texture> textures_;
+	std::array<Slot, Frames::kInFlight> slots_{};
 };
 
 class Transfer final : public Test {
 public:
 	Transfer(wgpudev::Device& device, const Params& params) : dev_(device), cfg_(transfer::parse(params)), host_(transfer::pattern(cfg_)) {
+		WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		desc.size = cfg_.bytes;
 		if(cfg_.upload) {
 			device_ = create_buffer(dev_, cfg_.bytes, kStorage);
+			desc.usage = WGPUBufferUsage_MapWrite | WGPUBufferUsage_CopySrc;
+			staging_ = wgpuDeviceCreateBuffer(dev_.device, &desc);
 		} else {
 			device_ = create_buffer(dev_, cfg_.bytes, kStorage, host_.data());
 			std::fill(host_.begin(), host_.end(), 0u);
-			WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
 			desc.usage = WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst;
-			desc.size = cfg_.bytes;
-			readback_ = wgpuDeviceCreateBuffer(dev_.device, &desc);
+			staging_ = wgpuDeviceCreateBuffer(dev_.device, &desc);
 		}
+		if(!staging_) throw std::runtime_error("wgpuDeviceCreateBuffer failed");
+		wgpuQueueSubmit(dev_.queue, 0, nullptr);
 		wait_idle(dev_);
 	}
 
 	~Transfer() override {
 		wait_idle(dev_);
 		wgpuBufferRelease(device_);
-		if(readback_) wgpuBufferRelease(readback_);
+		if(staging_) wgpuBufferRelease(staging_);
 	}
 
 	FrameResult frame(uint64_t) override {
 		FrameResult result;
 		auto t0 = std::chrono::steady_clock::now();
 		if(cfg_.upload) {
-			wgpuQueueWriteBuffer(dev_.queue, device_, 0, host_.data(), cfg_.bytes);
-			wait_idle(dev_);
-		} else {
+			WGPUMapAsyncStatus status = WGPUMapAsyncStatus_Error;
+			WGPUBufferMapCallbackInfo callback = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+			callback.mode = WGPUCallbackMode_WaitAnyOnly;
+			callback.callback = [](WGPUMapAsyncStatus s, WGPUStringView, void* userdata, void*) { *static_cast<WGPUMapAsyncStatus*>(userdata) = s; };
+			callback.userdata1 = &status;
+			wgpudev::wait(dev_, wgpuBufferMapAsync(staging_, WGPUMapMode_Write, 0, cfg_.bytes, callback));
+			if(status != WGPUMapAsyncStatus_Success) throw std::runtime_error("mapping the upload staging buffer failed");
+			std::memcpy(wgpuBufferGetMappedRange(staging_, 0, cfg_.bytes), host_.data(), cfg_.bytes);
+			wgpuBufferUnmap(staging_);
 			WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(dev_.device, nullptr);
-			wgpuCommandEncoderCopyBufferToBuffer(encoder, device_, 0, readback_, 0, cfg_.bytes);
+			wgpuCommandEncoderCopyBufferToBuffer(encoder, staging_, 0, device_, 0, cfg_.bytes);
 			WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
 			wgpuCommandEncoderRelease(encoder);
 			wgpuQueueSubmit(dev_.queue, 1, &commands);
 			wgpuCommandBufferRelease(commands);
-			map_read(dev_, readback_, host_.data(), cfg_.bytes);
+			wait_idle(dev_);
+		} else {
+			WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(dev_.device, nullptr);
+			wgpuCommandEncoderCopyBufferToBuffer(encoder, device_, 0, staging_, 0, cfg_.bytes);
+			WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+			wgpuCommandEncoderRelease(encoder);
+			wgpuQueueSubmit(dev_.queue, 1, &commands);
+			wgpuCommandBufferRelease(commands);
+			map_read(dev_, staging_, host_.data(), cfg_.bytes);
 		}
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -135,7 +183,7 @@ private:
 	wgpudev::Device& dev_;
 	transfer::Config cfg_;
 	std::vector<uint32_t> host_;
-	WGPUBuffer device_ = nullptr, readback_ = nullptr;
+	WGPUBuffer device_ = nullptr, staging_ = nullptr;
 };
 
 class PipelineCreate final : public Test {

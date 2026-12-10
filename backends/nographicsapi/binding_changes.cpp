@@ -31,25 +31,47 @@ static_assert(sizeof(DrawRoot) == 32);
 class BindingChanges final : public Test {
 public:
 	BindingChanges(Context& ctx, const Params& params)
-		: ctx_(ctx), cfg_(binding_changes::parse(params)), frames_(ctx), gpu_(ctx.device, gpu::MemoryType::gpu_only), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
+		: ctx_(ctx), cfg_(binding_changes::parse(params)), frames_(ctx, true, true), gpu_(ctx.device, gpu::MemoryType::gpu_only), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
 		const auto& g = cfg_.grid;
 		auto vertices = drawcalls::make_vertices(g);
 		auto indices = drawcalls::make_indices();
 		auto objects = drawcalls::make_objects(g);
-		const gpu::GpuRange v = upload(vertices.data(), vertices.size() * sizeof(float));
-		indices_ = upload(indices.data(), indices.size() * sizeof(uint32_t));
-		const gpu::GpuRange o = upload(objects.data(), objects.size() * sizeof(drawcalls::Object));
 
+		const gpu::TextureDesc tex_desc{.extent = {binding_changes::kTextureSize, binding_changes::kTextureSize, 1}, .format = gpu::Format::rgba8_unorm,
+			.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
 		texture_slot_ = ctx_.texture_slots.allocate(cfg_.distinct);
+		std::vector<gpu::Texture*> textures(cfg_.distinct);
 		for(uint32_t t = 0; t < cfg_.distinct; ++t) {
-			const gpu::TextureDesc desc{.extent = {binding_changes::kTextureSize, binding_changes::kTextureSize, 1}, .format = gpu::Format::rgba8_unorm,
-				.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
-			gpu::Texture* texture = textures_.create(desc);
-			auto texels = binding_changes::make_texture(t);
-			std::vector<uint8_t> bytes((uint8_t*)texels.data(), (uint8_t*)(texels.data() + texels.size()));
-			ctx_.upload_texture(texture, desc, {&bytes, 1});
-			gpu::write_texture_descriptor(ctx_.texture_heap, texture_slot_ + t, texture, gpu::TextureDescriptorType::sampled);
+			textures[t] = textures_.create(tex_desc);
+			gpu::write_texture_descriptor(ctx_.texture_heap, texture_slot_ + t, textures[t], gpu::TextureDescriptorType::sampled);
 		}
+		target_ = textures_.create({.extent = {g.width, g.height, 1}, .format = gpu::Format::rgba8_unorm,
+			.usage = gpu::TextureUsage::color_attachment | gpu::TextureUsage::transfer_source});
+		view_ = check(gpu::create_render_view(target_), "create_render_view");
+		ctx_.run([&](gpu::CommandBuffer* c) {
+			for(auto* tex: textures) gpu::initialize_texture(c, tex);
+			gpu::initialize_texture(c, target_);
+		});
+
+		gpu::GpuRange v{}, o{};
+		{
+			Uploader up(ctx_, 4ull << 20);
+			auto add = [&](const void* data, uint64_t bytes) {
+				auto r = gpu_.allocate(bytes);
+				up.buffer({r.gpu, bytes}, data, bytes);
+				return gpu::GpuRange{r.gpu, bytes};
+			};
+			v = add(vertices.data(), vertices.size() * sizeof(float));
+			indices_ = add(indices.data(), indices.size() * sizeof(uint32_t));
+			o = add(objects.data(), objects.size() * sizeof(drawcalls::Object));
+			for(uint32_t t = 0; t < cfg_.distinct; ++t) {
+				auto texels = binding_changes::make_texture(t);
+				std::vector<uint8_t> bytes((uint8_t*)texels.data(), (uint8_t*)(texels.data() + texels.size()));
+				up.texture(textures[t], tex_desc, {&bytes, 1});
+			}
+			up.finish();
+		}
+
 		sampler_slot_ = ctx_.sampler_slots.allocate();
 		gpu::write_sampler_descriptor(ctx_.sampler_heap, sampler_slot_, {.min_filter = gpu::Filter::nearest, .mag_filter = gpu::Filter::nearest,
 			.mip_filter = gpu::Filter::nearest, .address_u = gpu::AddressMode::clamp_to_edge, .address_v = gpu::AddressMode::clamp_to_edge,
@@ -61,11 +83,6 @@ public:
 			r[i] = {static_cast<const float*>(v.gpu), static_cast<const drawcalls::Object*>(o.gpu) + i,
 				texture_slot_ + binding_changes::texture_of(cfg_, i), sampler_slot_, {}};
 		roots_ = reinterpret_cast<const DrawRoot*>(roots.gpu);
-
-		target_ = textures_.create({.extent = {g.width, g.height, 1}, .format = gpu::Format::rgba8_unorm,
-			.usage = gpu::TextureUsage::color_attachment | gpu::TextureUsage::transfer_source});
-		view_ = check(gpu::create_render_view(target_), "create_render_view");
-		ctx_.run([&](gpu::CommandBuffer* c) { gpu::initialize_texture(c, target_); });
 
 		const gpu::ColorTargetDesc color{.format = gpu::Format::rgba8_unorm};
 		for(uint32_t p = 0; p < cfg_.distinct; ++p) {
@@ -117,12 +134,6 @@ public:
 	nab::Image readback() override { return ctx_.read_texture(target_, cfg_.grid.width, cfg_.grid.height); }
 
 private:
-	gpu::GpuRange upload(const void* data, uint64_t bytes) {
-		auto r = gpu_.allocate(bytes);
-		ctx_.upload({r.gpu, bytes}, data, bytes);
-		return {r.gpu, bytes};
-	}
-
 	Context& ctx_;
 	binding_changes::Config cfg_;
 	Frames frames_;

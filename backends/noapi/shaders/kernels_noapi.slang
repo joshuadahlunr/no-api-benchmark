@@ -52,46 +52,42 @@ struct RootIO : IKernelIO {
 
 // The path tracer reads whole nodes and triangles (IPathTraceIO): its first two slots are pointers
 // to those, read through GpuPtr like any struct a no-api shader points at.
-struct PtNodeRef : IGpuLoadable {
-	PtNode v;
-
+extension PtNode : IGpuLoadable {
 	static const uint gpuStride = 32;
-	static PtNodeRef gpuLoad(GpuAddress at) {
+	static PtNode gpuLoad(GpuAddress at) {
 		var from = GpuReader(at);
-		PtNodeRef r;
-		r.v.lo = from.next<float4>();
-		r.v.hi = from.next<float4>();
+		PtNode r;
+		r.lo = from.next<float4>();
+		r.hi = from.next<float4>();
 		return r;
 	}
 }
 
-struct PtTriRef : IGpuLoadable {
-	PtTri v;
-
+extension PtTri : IGpuLoadable {
 	static const uint gpuStride = 48;
-	static PtTriRef gpuLoad(GpuAddress at) {
+	static PtTri gpuLoad(GpuAddress at) {
 		var from = GpuReader(at);
-		PtTriRef r;
-		r.v.v0 = from.next<float4>();
-		r.v.e1 = from.next<float4>();
-		r.v.e2 = from.next<float4>();
+		PtTri r;
+		r.v0 = from.next<float4>();
+		r.e1 = from.next<float4>();
+		r.e2 = from.next<float4>();
 		return r;
 	}
 }
 
 struct RootPathTraceIO : IPathTraceIO {
-	GpuPtr<PtNodeRef> nodes;
-	GpuPtr<PtTriRef> tris;
+	GpuPtr<PtNode> nodes;
+	GpuPtr<PtTri> tris;
 	KernelRoot root;
 
 	__init() {
 		root = *gpuComputeData<KernelRoot>();
-		nodes = root.s0.cast<PtNodeRef>();
-		tris = root.s1.cast<PtTriRef>();
+		nodes = root.s0.cast<PtNode>();
+		tris = root.s1.cast<PtTri>();
 	}
 
-	PtNode node(uint index) { return nodes[int(index)].v; }
-	PtTri tri(uint index) { return tris[int(index)].v; }
+	PtNode node(uint index) { return nodes[int(index)]; }
+	PtTri tri(uint index) { return tris[int(index)]; }
 	void store(uint index, uint value) { root.s2[int(index)] = value; }
 	uint param(uint k) { return root.params[k]; }
 }

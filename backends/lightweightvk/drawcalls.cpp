@@ -54,7 +54,7 @@ public:
 
 		lvk::Result result;
 		target_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_UN8, .dimensions = {cfg_.width, cfg_.height, 1},
-			.usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled}, "nab target", &result);
+			.usage = lvk::TextureUsageBits_Attachment}, "nab target", &result);
 		check(result, "createTexture");
 
 		vs_ = variant_ == Variant::Push ? ctx_.shader(drawcalls_vs_push, sizeof drawcalls_vs_push, lvk::Stage_Vert)
@@ -77,30 +77,29 @@ public:
 		lvk::Framebuffer fb;
 		fb.color[0].texture = target_;
 		cmd.cmdBeginRendering(pass, fb);
-		cmd.cmdBindViewport({0, 0, (float)cfg_.width, (float)cfg_.height, 0, 1});
-		cmd.cmdBindScissorRect({0, 0, cfg_.width, cfg_.height});
 		cmd.cmdBindRenderPipeline(pipeline_);
 		cmd.cmdBindVertexBuffer(0, vertices_);
 		cmd.cmdBindIndexBuffer(indices_, lvk::IndexFormat_UI32);
 
 		const uint32_t n = cfg_.draws;
 		Push push{.objects = objects_address_};
+		cmd.cmdPushConstants(push);
 		switch(variant_) {
 		case Variant::Push:
 			for(uint32_t i = 0; i < n; ++i) {
-				push.object = i;
-				cmd.cmdPushConstants(push);
+				if(i > 0) cmd.cmdPushConstants(i, offsetof(Push, object));
 				cmd.cmdDrawIndexed(drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), 0);
 			}
 			break;
 		case Variant::BaseInstance:
-			cmd.cmdPushConstants(push);
 			for(uint32_t i = 0; i < n; ++i)
 				cmd.cmdDrawIndexed(drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), i);
 			break;
 		case Variant::Indirect:
-			cmd.cmdPushConstants(push);
-			cmd.cmdDrawIndexedIndirect(indirect_, 0, n, sizeof(drawcalls::DrawIndexedIndirect));
+			for(uint32_t offset = 0; offset < n; offset += ctx_.max_draw_indirect_count) {
+				uint32_t chunk = std::min(ctx_.max_draw_indirect_count, n - offset);
+				cmd.cmdDrawIndexedIndirect(indirect_, (size_t)offset * sizeof(drawcalls::DrawIndexedIndirect), chunk, sizeof(drawcalls::DrawIndexedIndirect));
+			}
 			break;
 		}
 		cmd.cmdEndRendering();

@@ -19,20 +19,33 @@
 #include <vk_device.h>
 
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace nab::noapi {
 
 class Context {
 public:
+	static constexpr bool kLazyGraphicsPipeline = false;
+	static constexpr bool kTimerWaitsSubmission = false;
+
 	explicit Context(const BackendOptions& options);
 	~Context();
 	Context(const Context&) = delete;
 	Context& operator=(const Context&) = delete;
 
+	size_t min_heap_bytes() const { return queue ? (size_t)queue->minimum_descriptor_heap_size : 0; }
+	void record_unsupported(std::string_view message);
+	void throw_if_unsupported();
+
 	vkdev::Device device;
 	GpuQueue* queue = nullptr;
 	DeviceInfo info;
 	std::string suffix;  // "-<ablation>" in an ablation build (see apply_ablations), else empty
+
+private:
+	std::mutex diag_mutex_;
+	std::vector<std::string> unsupported_;
 };
 
 // Two GPU timestamps around one frame's work; one per frame in flight
@@ -57,9 +70,9 @@ private:
 // arguments (many structs, non-zero firstInstance) on this device
 void require_indirect(Context& ctx);
 
-// Throws if the API underneath reported an error. The Vulkan validation layer reports through the
-// messenger instead, and only with --validation.
-inline void check_errors(Context&) {}
+// Throws if no-api reported an unsupported diagnostic. Vulkan validation messages report through
+// the messenger instead (when --validation is enabled).
+inline void check_errors(Context& ctx) { ctx.throw_if_unsupported(); }
 
 std::unique_ptr<Test> create_drawcalls(Context& ctx, const Params& params);
 

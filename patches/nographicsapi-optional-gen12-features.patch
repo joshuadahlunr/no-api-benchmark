@@ -1,5 +1,17 @@
+diff --git a/include/NoGraphicsAPI/NoGraphicsAPI.hpp b/include/NoGraphicsAPI/NoGraphicsAPI.hpp
+index c40813a..f2e7e28 100644
+--- a/include/NoGraphicsAPI/NoGraphicsAPI.hpp
++++ b/include/NoGraphicsAPI/NoGraphicsAPI.hpp
+@@ -446,6 +446,7 @@ struct DeviceCaps
+     // Common element size for suballocating TextureHeap storage; every SizeAlign::align divides this value.
+     uint64 texture_heap_alignment = 0;
+     float timestamp_period_ns = 0.0f; // Nanoseconds per timestamp tick; zero when profiling is unavailable.
++    uint32 timestamp_valid_bits = 0; // Valid counter bits on queue 0; zero when profiling is unavailable.
+     uint32 sub_texel_precision_bits = 0; // Fractional filtering precision, for conservative sampled-field bounds.
+     bool texture_compression_bc = false;
+     bool texture_compression_astc = false;
 diff --git a/src/NoGraphicsAPI.cpp b/src/NoGraphicsAPI.cpp
-index a55006a..0347b28 100644
+index a55006a..f39fbd1 100644
 --- a/src/NoGraphicsAPI.cpp
 +++ b/src/NoGraphicsAPI.cpp
 @@ -1466,7 +1466,7 @@ struct QueriedFeatures
@@ -26,7 +38,13 @@ index a55006a..0347b28 100644
      }
  };
  
-@@ -1492,6 +1494,8 @@ struct Candidate
+@@ -1487,11 +1489,14 @@ struct Candidate
+     uint32 queue_families[queue_type_count]{};
+     uint32 queue_counts[queue_type_count]{};
+     bool timestamps[queue_type_count]{};
++    uint32 timestamp_valid_bits[queue_type_count]{};
+     uint32x3 copy_texture_granularity = {.x = 1, .y = 1, .z = 1};
+     VkPhysicalDeviceProperties properties{};
      VkPhysicalDeviceMemoryProperties memory_properties{};
      bool unified_image_layouts = false;
      bool address_commands = false;
@@ -35,7 +53,7 @@ index a55006a..0347b28 100644
      bool image_cube_array = false;
      bool texture_compression_bc = false;
      bool texture_compression_astc = false;
-@@ -1528,13 +1532,14 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1528,13 +1533,14 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
      const bool unified_image_layouts_extension = has_name(
          {extensions, extension_count},
          VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
@@ -52,7 +70,7 @@ index a55006a..0347b28 100644
      {
          if (!has_name({extensions, extension_count}, required_extensions[index]))
              output.missing_extensions[output.missing_extension_count++] = required_extensions[index];
-@@ -1580,7 +1585,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1580,7 +1586,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
      if (!cpu_visible_memory) return Error::unsupported;
  
      const bool address_commands_extension = has_name({extensions, extension_count}, VK_KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME);
@@ -61,7 +79,7 @@ index a55006a..0347b28 100644
      vkGetPhysicalDeviceFeatures2(physical_device, &features.core);
      const bool required_features =
          features.core.features.shaderInt16 == VK_TRUE &&
-@@ -1589,7 +1594,6 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1589,7 +1595,6 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
          features.core.features.independentBlend == VK_TRUE &&
          features.core.features.fragmentStoresAndAtomics == VK_TRUE &&
          features.core.features.vertexPipelineStoresAndAtomics == VK_TRUE &&
@@ -69,7 +87,7 @@ index a55006a..0347b28 100644
          features.core.features.shaderStorageImageWriteWithoutFormat == VK_TRUE &&
          features.core.features.multiDrawIndirect == VK_TRUE &&
          features.core.features.drawIndirectFirstInstance == VK_TRUE &&
-@@ -1606,7 +1610,6 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1606,7 +1611,6 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
          features.vulkan14.maintenance5 == VK_TRUE &&
          features.descriptor_heap.descriptorHeap == VK_TRUE &&
          features.untyped_pointers.shaderUntypedPointers == VK_TRUE &&
@@ -77,7 +95,7 @@ index a55006a..0347b28 100644
          (features.core.features.textureCompressionBC == VK_TRUE ||
           features.core.features.textureCompressionASTC_LDR == VK_TRUE) &&
          (!surface || features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE);
-@@ -1616,6 +1619,8 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1616,6 +1620,8 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
  #if !defined(NOGRAPHICSAPI_TEST_BUFFER_COMMANDS)
      result.address_commands = address_commands_extension && features.address_commands.deviceAddressCommands == VK_TRUE;
  #endif
@@ -86,16 +104,26 @@ index a55006a..0347b28 100644
      result.image_cube_array = features.core.features.imageCubeArray == VK_TRUE;
      result.texture_compression_bc = features.core.features.textureCompressionBC == VK_TRUE;
      result.texture_compression_astc = features.core.features.textureCompressionASTC_LDR == VK_TRUE;
-@@ -1666,7 +1671,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
+@@ -1666,7 +1672,8 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface,
          {
              result.queue_families[type] = index;
              result.queue_counts[type] = queues[index].queueCount;
 -            result.timestamps[type] = desc.timestamp_query_count != 0 && queues[index].timestampValidBits == 64 && features.vulkan12.hostQueryReset;
 +            result.timestamps[type] = desc.timestamp_query_count != 0 && queues[index].timestampValidBits != 0 && features.vulkan12.hostQueryReset;
++            result.timestamp_valid_bits[type] = queues[index].timestampValidBits;
              if (type == 2)
              {
                  result.copy_texture_granularity = {
-@@ -1928,7 +1933,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -1916,7 +1923,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+             state->physical_device, static_cast<Format>(value));
+     }
+ 
+-    QueriedFeatures enabled_features(presentation, selected.unified_image_layouts, selected.address_commands);
++    QueriedFeatures enabled_features(presentation, selected.unified_image_layouts, selected.address_commands, selected.mesh_shader);
+     state->texture_compression_etc2 = selected.texture_compression_etc2;
+     enabled_features.core.features.imageCubeArray = selected.image_cube_array;
+     enabled_features.core.features.samplerAnisotropy = VK_TRUE;
+@@ -1928,7 +1935,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
      enabled_features.core.features.textureCompressionETC2 = selected.texture_compression_etc2;
      enabled_features.core.features.fragmentStoresAndAtomics = VK_TRUE;
      enabled_features.core.features.vertexPipelineStoresAndAtomics = VK_TRUE;
@@ -104,7 +132,7 @@ index a55006a..0347b28 100644
      enabled_features.core.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
      enabled_features.core.features.multiDrawIndirect = VK_TRUE;
      enabled_features.core.features.drawIndirectFirstInstance = VK_TRUE;
-@@ -1949,8 +1954,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -1949,8 +1956,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
      enabled_features.address_commands.deviceAddressCommands = selected.address_commands;
      enabled_features.untyped_pointers.shaderUntypedPointers = VK_TRUE;
      enabled_features.unified_image_layouts.unifiedImageLayouts = selected.unified_image_layouts ? VK_TRUE : VK_FALSE;
@@ -115,7 +143,7 @@ index a55006a..0347b28 100644
      enabled_features.swapchain_maintenance1.swapchainMaintenance1 = VK_TRUE;
  
      const uint32 requested_counts[]{desc.desired_queue_count, desc.desired_compute_queue_count, desc.desired_copy_queue_count};
-@@ -1987,7 +1992,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -1987,7 +1994,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
      {
          enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME;
      }
@@ -124,7 +152,7 @@ index a55006a..0347b28 100644
  #if defined(_WIN32)
      if (presentation)
      {
-@@ -2028,10 +2033,10 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -2028,10 +2035,10 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
      state->fn.cmd_bind_sampler_heap = load_device_proc<PFN_vkCmdBindSamplerHeapEXT>(state->device, "vkCmdBindSamplerHeapEXT");
      state->fn.cmd_bind_texture_heap = load_device_proc<PFN_vkCmdBindResourceHeapEXT>(state->device, "vkCmdBindResourceHeapEXT");
      state->fn.cmd_push_data = load_device_proc<PFN_vkCmdPushDataEXT>(state->device, "vkCmdPushDataEXT");
@@ -137,7 +165,7 @@ index a55006a..0347b28 100644
      {
          return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide the required Vulkan command entry points.");
      }
-@@ -2041,12 +2046,12 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -2041,12 +2048,12 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
          state->fn.cmd_draw_indirect = load_device_proc<PFN_vkCmdDrawIndirect2KHR>(state->device, "vkCmdDrawIndirect2KHR");
          state->fn.cmd_draw_indexed_indirect = load_device_proc<PFN_vkCmdDrawIndexedIndirect2KHR>(state->device, "vkCmdDrawIndexedIndirect2KHR");
          state->fn.cmd_dispatch_indirect = load_device_proc<PFN_vkCmdDispatchIndirect2KHR>(state->device, "vkCmdDispatchIndirect2KHR");
@@ -152,7 +180,7 @@ index a55006a..0347b28 100644
              !state->fn.cmd_copy_memory_to_image || !state->fn.cmd_copy_image_to_memory)
          {
              return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide the enabled Vulkan device address commands.");
-@@ -2054,8 +2059,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -2054,8 +2061,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
      }
      else
      {
@@ -163,7 +191,14 @@ index a55006a..0347b28 100644
              return fail_device_creation(state, Error::driver_error, "The graphics driver did not provide vkCmdDrawMeshTasksIndirectEXT.");
          state->buffer_map = new detail::BufferAddressMap{};
      }
-@@ -2095,7 +2100,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+@@ -2090,12 +2097,13 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
+         .copy_texture_granularity = selected.copy_texture_granularity,
+         .max_push_data_size = state->heap_properties.maxPushDataSize,
+         .texture_heap_alignment = state->texture_heap_alignment,
+-        .timestamp_period_ns = selected.properties.limits.timestampPeriod,
++        .timestamp_period_ns = selected.timestamps[0] ? selected.properties.limits.timestampPeriod : 0.0f,
++        .timestamp_valid_bits = selected.timestamps[0] ? selected.timestamp_valid_bits[0] : 0u,
+         .sub_texel_precision_bits = selected.properties.limits.subTexelPrecisionBits,
          .texture_compression_bc = selected.texture_compression_bc,
          .texture_compression_astc = selected.texture_compression_astc,
          .storage_input_output16 = selected.storage_input_output16,
@@ -172,7 +207,7 @@ index a55006a..0347b28 100644
      };
      if (presentation)
      {
-@@ -3200,6 +3205,11 @@ PSO* create_graphics_pso(Device* device, const GraphicsPSODesc& desc) noexcept
+@@ -3200,6 +3208,11 @@ PSO* create_graphics_pso(Device* device, const GraphicsPSODesc& desc) noexcept
  
  PSO* create_mesh_pso(Device* device, const MeshPSODesc& desc) noexcept
  {

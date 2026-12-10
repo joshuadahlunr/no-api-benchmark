@@ -3,15 +3,25 @@
 namespace nab::vk {
 
 VkPipeline create_graphics_pipeline(Context& ctx, const GraphicsDesc& d) {
-	VkShaderModule vs = ctx.create_shader(d.vs.data, d.vs.size);
-	VkShaderModule fs = ctx.create_shader(d.fs.data, d.fs.size);
 	VkSpecializationMapEntry entry{.constantID = 0, .offset = 0, .size = sizeof(uint32_t)};
 	VkSpecializationInfo spec{.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(uint32_t), .pData = d.fs_specialization};
+#if NAB_VK14
+	VkShaderModuleCreateInfo vs_mod{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = d.vs.size, .pCode = reinterpret_cast<const uint32_t*>(d.vs.data)};
+	VkShaderModuleCreateInfo fs_mod{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = d.fs.size, .pCode = reinterpret_cast<const uint32_t*>(d.fs.data)};
+	VkPipelineShaderStageCreateInfo stages[2]{
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &vs_mod, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"},
+		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &fs_mod, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main",
+			.pSpecializationInfo = d.fs_specialization ? &spec : nullptr},
+	};
+#else
+	VkShaderModule vs = ctx.create_shader(d.vs.data, d.vs.size);
+	VkShaderModule fs = ctx.create_shader(d.fs.data, d.fs.size);
 	VkPipelineShaderStageCreateInfo stages[2]{
 		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
 		{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main",
 			.pSpecializationInfo = d.fs_specialization ? &spec : nullptr},
 	};
+#endif
 	VkVertexInputBindingDescription binding{0, 2 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
 	VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
 	VkPipelineVertexInputStateCreateInfo vertex_input{
@@ -51,9 +61,11 @@ VkPipeline create_graphics_pipeline(Context& ctx, const GraphicsDesc& d) {
 		.layout = d.layout,
 	};
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+	VkResult r = vkCreateGraphicsPipelines(ctx.device, ctx.pipeline_cache, 1, &info, nullptr, &pipeline);
+#if !NAB_VK14
 	vkDestroyShaderModule(ctx.device, vs, nullptr);
 	vkDestroyShaderModule(ctx.device, fs, nullptr);
+#endif
 	if(r != VK_SUCCESS) fail(r, "vkCreateGraphicsPipelines");
 	return pipeline;
 }

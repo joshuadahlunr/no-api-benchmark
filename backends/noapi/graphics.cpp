@@ -59,23 +59,32 @@ class BindingChanges final : public Test {
 public:
 	BindingChanges(Context& ctx, const Params& params) : ctx_(ctx), q_(ctx.queue), cfg_(binding_changes::parse(params)), frames_(ctx) {
 		const auto& g = cfg_.grid;
-		gpu* vertices = upload_default(q_, drawcalls::make_vertices(g).data(), (size_t)g.draws * drawcalls::kVerticesPerDraw * 2 * sizeof(float), owned_);
-		indices_ = upload_default(q_, drawcalls::make_indices().data(), drawcalls::kIndicesPerDraw * sizeof(uint32_t), owned_);
-		gpu* objects = upload_default(q_, drawcalls::make_objects(g).data(), (size_t)g.draws * sizeof(drawcalls::Object), owned_);
+		auto vertices_host = drawcalls::make_vertices(g);
+		auto indices_host = drawcalls::make_indices();
+		auto objects_host = drawcalls::make_objects(g);
+		std::vector<std::vector<uint32_t>> texels(cfg_.distinct);
 		std::vector<BindingRoot> roots(g.draws);
-		for(uint32_t i = 0; i < g.draws; ++i)
-			roots[i] = {vertices + (size_t)i * drawcalls::kVerticesPerDraw * 2 * sizeof(float), objects + (size_t)i * sizeof(drawcalls::Object),
-				binding_changes::texture_of(cfg_, i), 0};
-		roots_ = upload_default(q_, roots.data(), roots.size() * sizeof(BindingRoot), owned_);
 
-		auto* heap = gpuMalloc<GpuTextureDescriptor>(q_, cfg_.distinct, MEMORY_DESCRIPTOR_HEAP);
+		auto* heap = alloc_descriptor_heap(ctx_, cfg_.distinct);
 		owned_.push_back(heap);
+
+		UploadBatch batch(q_);
+		vertices_ = batch.add_buffer(vertices_host.data(), vertices_host.size() * sizeof(float));
+		indices_ = batch.add_buffer(indices_host.data(), indices_host.size() * sizeof(uint32_t));
+		objects_ = batch.add_buffer(objects_host.data(), objects_host.size() * sizeof(drawcalls::Object));
+		for(uint32_t i = 0; i < g.draws; ++i)
+			roots[i] = {vertices_ + (size_t)i * drawcalls::kVerticesPerDraw * 2 * sizeof(float), objects_ + (size_t)i * sizeof(drawcalls::Object),
+				binding_changes::texture_of(cfg_, i), 0};
+		roots_ = batch.add_buffer(roots.data(), roots.size() * sizeof(BindingRoot));
+
 		for(uint32_t t = 0; t < cfg_.distinct; ++t) {
 			auto texture = create_texture(q_, binding_changes::kTextureSize, binding_changes::kTextureSize, (TEXTURE_USAGE_FLAGS)(USAGE_SAMPLED | USAGE_TRANSFER_DST));
-			upload_texture(q_, texture, binding_changes::make_texture(t).data());
+			texels[t] = binding_changes::make_texture(t);
+			batch.add_texture(texture, 0, texels[t].data(), texels[t].size() * sizeof(uint32_t));
 			heap[t] = gpuTextureViewDescriptor(q_, texture.texture, GpuViewDesc{});
 			textures_.push_back(texture);
 		}
+		batch.flush();
 		heap_ = gpuHostToDevicePointer(q_, heap);
 		gpuSyncMemoryEXT(q_, heap_);
 		target_ = create_texture(q_, g.width, g.height, (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC));
@@ -100,6 +109,8 @@ public:
 		for(auto p: pipelines_) gpuFreePipeline(q_, p);
 		for(auto& t: textures_) free_texture(q_, t);
 		free_texture(q_, target_);
+		for(gpu* b: {vertices_, indices_, objects_, roots_})
+			if(b) gpuFree(q_, b);
 		for(void* p: owned_) gpuFree(q_, p);
 	}
 
@@ -141,7 +152,9 @@ private:
 	binding_changes::Config cfg_;
 	Frames frames_;
 	std::vector<void*> owned_;
+	gpu* vertices_ = nullptr;
 	gpu* indices_ = nullptr;
+	gpu* objects_ = nullptr;
 	gpu* roots_ = nullptr;
 	gpu* heap_ = nullptr;
 	std::vector<Texture> textures_;
@@ -180,16 +193,18 @@ public:
 	Postprocess(Context& ctx, const Params& params) : ctx_(ctx), q_(ctx.queue), cfg_(postprocess::parse(params)), frames_(ctx) {
 		for(auto& t: targets_)
 			t = create_texture(q_, cfg_.width, cfg_.height, (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_SAMPLED | USAGE_TRANSFER_SRC));
-		auto* heap = gpuMalloc<GpuTextureDescriptor>(q_, 2, MEMORY_DESCRIPTOR_HEAP);
+		auto* heap = alloc_descriptor_heap(ctx_, 2);
 		owned_.push_back(heap);
 		for(uint32_t i = 0; i < 2; ++i) heap[i] = gpuTextureViewDescriptor(q_, targets_[i].texture, GpuViewDesc{});
 		heap_ = gpuHostToDevicePointer(q_, heap);
 		gpuSyncMemoryEXT(q_, heap_);
 		const uint32_t indices[3] = {0, 1, 2};
-		indices_ = upload_default(q_, indices, sizeof indices, owned_);
 		// Pass p samples target (p + 1) % 2, the one pass p - 1 wrote
 		PostRoot roots[2] = {{1, cfg_.width, cfg_.height, 0}, {0, cfg_.width, cfg_.height, 0}};
-		roots_ = upload_default(q_, roots, sizeof roots, owned_);
+		UploadBatch batch(q_);
+		indices_ = batch.add_buffer(indices, sizeof indices);
+		roots_ = batch.add_buffer(roots, sizeof roots);
+		batch.flush();
 
 		add_module("nab_common", embedded(nab_common_src));
 		add_module("postprocess_common", embedded(postprocess_common_src));
@@ -207,6 +222,8 @@ public:
 		if(pattern_) gpuFreePipeline(q_, pattern_);
 		if(step_) gpuFreePipeline(q_, step_);
 		for(auto& t: targets_) free_texture(q_, t);
+		for(gpu* b: {indices_, roots_})
+			if(b) gpuFree(q_, b);
 		for(void* p: owned_) gpuFree(q_, p);
 	}
 

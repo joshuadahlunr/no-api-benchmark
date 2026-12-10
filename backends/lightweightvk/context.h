@@ -31,7 +31,9 @@ public:
 
 	std::unique_ptr<lvk::IContext> ctx;
 	DeviceInfo info;
-	double timestamp_ns = 1.0;  // nanoseconds per timestamp tick
+	double timestamp_ns = 1.0;          // nanoseconds per timestamp tick
+	uint64_t timestamp_mask = ~0ull;    // valid bit mask for queue timestamps (0 if unsupported)
+	uint32_t max_draw_indirect_count = 1;
 
 	lvk::Holder<lvk::ShaderModuleHandle> shader(const unsigned char* spirv, size_t size, lvk::ShaderStage stage);
 	// Device-local storage buffer, filled through lvk's staging upload when data is non-null

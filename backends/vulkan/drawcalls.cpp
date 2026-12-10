@@ -8,7 +8,8 @@
 // device address, the draw's own object for native / push, the object array for baseinstance and
 // indirect (indexed by the instance index as before).
 
-#include "context.h"
+#include "frames.h"
+#include "pipelines.h"
 #include "tests.h"
 
 #include <nab/tests/drawcalls.h>
@@ -20,19 +21,15 @@
 #include <drawcalls_vs_push.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <format>
 
 namespace nab::vk {
 
 namespace {
 
-constexpr uint32_t kFramesInFlight = 2;
-
 class Drawcalls final : public Test {
 public:
-	Drawcalls(Context& ctx, const Params& params) : ctx_(ctx), cfg_(drawcalls::parse(params)) {
+	Drawcalls(Context& ctx, const Params& params) : ctx_(ctx), cfg_(drawcalls::parse(params)), frames_(ctx) {
 		// Raw Vulkan's idiomatic per-draw data is a push constant
 		if(cfg_.variant == "push" || cfg_.variant == "native") variant_ = Variant::Push;
 		else if(cfg_.variant == "baseinstance") variant_ = Variant::BaseInstance;
@@ -45,17 +42,11 @@ public:
 
 		create_buffers();
 		create_pipeline();
-		create_frames();
 		target_ = ctx_.create_render_target(cfg_.width, cfg_.height, VK_FORMAT_R8G8B8A8_UNORM);
 	}
 
 	~Drawcalls() override {
 		vkDeviceWaitIdle(ctx_.device);
-		for(auto& f: frames_) {
-			vkDestroyQueryPool(ctx_.device, f.queries, nullptr);
-			vkDestroyFence(ctx_.device, f.fence, nullptr);
-			vkDestroyCommandPool(ctx_.device, f.pool, nullptr);
-		}
 		vkDestroyPipeline(ctx_.device, pipeline_, nullptr);
 		vkDestroyPipelineLayout(ctx_.device, layout_, nullptr);
 		vkDestroyDescriptorPool(ctx_.device, descriptor_pool_, nullptr);
@@ -69,55 +60,14 @@ public:
 
 	FrameResult frame(uint64_t index) override {
 		FrameResult result;
-		auto& f = frames_[index % kFramesInFlight];
-		if(f.pending) collect(f, result.gpu);
-
+		frames_.acquire(index, result.gpu);
 		auto t0 = std::chrono::steady_clock::now();
 
-		NAB_VK(vkResetCommandPool(ctx_.device, f.pool, 0));
-		VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-		NAB_VK(vkBeginCommandBuffer(f.cmd, &begin));
-		VkCommandBuffer cmd = f.cmd;
-
-		vkCmdResetQueryPool(cmd, f.queries, 0, 2);
-		// ALL_COMMANDS waits for the previous frame to finish, so the interval is this frame alone
-		vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, 0);
-
-		VkImageMemoryBarrier2 to_attachment{
-			.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-			.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-			.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-			.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-			.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-			.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			.image = target_.image,
-			.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-		};
-		VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_attachment};
-		vkCmdPipelineBarrier2(cmd, &dep);
-
-		VkRenderingAttachmentInfo color{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-			.imageView = target_.view,
-			.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-			.storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-			.clearValue = {.color = {{0, 0, 0, 0}}},  // drawcalls::kClearColor
-		};
-		VkRenderingInfo rendering{
-			.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-			.renderArea = {{0, 0}, {cfg_.width, cfg_.height}},
-			.layerCount = 1,
-			.colorAttachmentCount = 1,
-			.pColorAttachments = &color,
-		};
-		vkCmdBeginRendering(cmd, &rendering);
-
-		VkViewport viewport{0, 0, (float)cfg_.width, (float)cfg_.height, 0, 1};
-		VkRect2D scissor{{0, 0}, {cfg_.width, cfg_.height}};
-		vkCmdSetViewport(cmd, 0, 1, &viewport);
-		vkCmdSetScissor(cmd, 0, 1, &scissor);
+		VkCommandBuffer cmd = frames_.begin();
+		image_barrier(cmd, target_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		begin_rendering(cmd, target_.view, cfg_.width, cfg_.height, true);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
 #if NAB_VK14
 		if(variant_ != Variant::Push)
@@ -159,36 +109,13 @@ public:
 		}
 
 		vkCmdEndRendering(cmd);
-		vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, f.queries, 1);
-		// Drivers cap how much one command buffer can hold (Mesa's anv runs out somewhere
-		// between 750k and 1M push-constant draws). That is a limit of the device, not a bug, so
-		// it is reported as unsupported for this size rather than as an error.
-		if(VkResult end = vkEndCommandBuffer(cmd); end == VK_ERROR_OUT_OF_DEVICE_MEMORY || end == VK_ERROR_OUT_OF_HOST_MEMORY)
-			throw Unsupported(std::format("driver cannot record {} {} draws in one command buffer (VkResult {})", n, cfg_.variant, (int)end));
-		else if(end != VK_SUCCESS)
-			fail(end, "vkEndCommandBuffer");
+		frames_.submit();
 
-		VkCommandBufferSubmitInfo cmd_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cmd};
-		VkSubmitInfo2 submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cmd_info};
-		NAB_VK(vkQueueSubmit2(ctx_.queue, 1, &submit, f.fence));
-
-		auto t1 = std::chrono::steady_clock::now();
-		result.cpu_ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
-		f.pending = true;
-		f.frame = index;
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override {
-		std::vector<GpuSample> out;
-		// Oldest first, so samples come back in frame order
-		std::array<FrameSlot*, kFramesInFlight> order{};
-		for(uint32_t i = 0; i < kFramesInFlight; ++i) order[i] = &frames_[i];
-		std::sort(order.begin(), order.end(), [](auto* a, auto* b) { return a->frame < b->frame; });
-		for(auto* f: order)
-			if(f->pending) collect(*f, out);
-		return out;
-	}
+	std::vector<GpuSample> drain() override { return frames_.drain(); }
 
 	nab::Image readback() override {
 		vkDeviceWaitIdle(ctx_.device);
@@ -197,25 +124,6 @@ public:
 
 private:
 	enum class Variant { Push, BaseInstance, Indirect };
-
-	struct FrameSlot {
-		VkCommandPool pool = VK_NULL_HANDLE;
-		VkCommandBuffer cmd = VK_NULL_HANDLE;
-		VkFence fence = VK_NULL_HANDLE;
-		VkQueryPool queries = VK_NULL_HANDLE;
-		bool pending = false;
-		uint64_t frame = 0;
-	};
-
-	void collect(FrameSlot& f, std::vector<GpuSample>& out) {
-		NAB_VK(vkWaitForFences(ctx_.device, 1, &f.fence, VK_TRUE, UINT64_MAX));
-		NAB_VK(vkResetFences(ctx_.device, 1, &f.fence));
-		uint64_t ts[2];
-		NAB_VK(vkGetQueryPoolResults(ctx_.device, f.queries, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT));
-		uint64_t ticks = ((ts[1] & ctx_.timestamp_mask) - (ts[0] & ctx_.timestamp_mask)) & ctx_.timestamp_mask;
-		out.push_back({f.frame, (double)ticks * ctx_.timestamp_period_ns});
-		f.pending = false;
-	}
 
 	void create_buffers() {
 		auto vertices = drawcalls::make_vertices(cfg_);
@@ -244,9 +152,7 @@ private:
 			.pPushConstantRanges = &push,
 		};
 		NAB_VK(vkCreatePipelineLayout(ctx_.device, &layout_info, nullptr, &layout_));
-		VkShaderModule vs = variant_ == Variant::Push
-			? ctx_.create_shader(drawcalls_vs_pointer, sizeof drawcalls_vs_pointer)
-			: ctx_.create_shader(drawcalls_vs_instance_pointer, sizeof drawcalls_vs_instance_pointer);
+		Spirv vs = variant_ == Variant::Push ? NAB_SPIRV(drawcalls_vs_pointer) : NAB_SPIRV(drawcalls_vs_instance_pointer);
 #else
 		VkDescriptorSetLayoutBinding binding{
 			.binding = 0,
@@ -287,89 +193,14 @@ private:
 			.pPushConstantRanges = &push,
 		};
 		NAB_VK(vkCreatePipelineLayout(ctx_.device, &layout_info, nullptr, &layout_));
-
-		VkShaderModule vs = variant_ == Variant::Push
-			? ctx_.create_shader(drawcalls_vs_push, sizeof drawcalls_vs_push)
-			: ctx_.create_shader(drawcalls_vs_instance, sizeof drawcalls_vs_instance);
+		Spirv vs = variant_ == Variant::Push ? NAB_SPIRV(drawcalls_vs_push) : NAB_SPIRV(drawcalls_vs_instance);
 #endif
-		VkShaderModule fs = ctx_.create_shader(drawcalls_fs, sizeof drawcalls_fs);
-		VkPipelineShaderStageCreateInfo stages[2]{
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"},
-		};
-
-		VkVertexInputBindingDescription vertex_binding{0, 2 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-		VkVertexInputAttributeDescription vertex_attribute{0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
-		VkPipelineVertexInputStateCreateInfo vertex_input{
-			.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-			.vertexBindingDescriptionCount = 1,
-			.pVertexBindingDescriptions = &vertex_binding,
-			.vertexAttributeDescriptionCount = 1,
-			.pVertexAttributeDescriptions = &vertex_attribute,
-		};
-		VkPipelineInputAssemblyStateCreateInfo input_assembly{
-			.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-			.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-		};
-		VkPipelineViewportStateCreateInfo viewport{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
-		VkPipelineRasterizationStateCreateInfo raster{
-			.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-			.polygonMode = VK_POLYGON_MODE_FILL,
-			.cullMode = VK_CULL_MODE_NONE,
-			.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
-			.lineWidth = 1.0f,
-		};
-		VkPipelineMultisampleStateCreateInfo multisample{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
-		VkPipelineColorBlendAttachmentState blend_attachment{.colorWriteMask = 0xf};
-		VkPipelineColorBlendStateCreateInfo blend{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &blend_attachment};
-		VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-		VkPipelineDynamicStateCreateInfo dynamic{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynamic_states};
-		VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
-		VkPipelineRenderingCreateInfo rendering{.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &color_format};
-
-		VkGraphicsPipelineCreateInfo info{
-			.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-			.pNext = &rendering,
-			.stageCount = 2,
-			.pStages = stages,
-			.pVertexInputState = &vertex_input,
-			.pInputAssemblyState = &input_assembly,
-			.pViewportState = &viewport,
-			.pRasterizationState = &raster,
-			.pMultisampleState = &multisample,
-			.pColorBlendState = &blend,
-			.pDynamicState = &dynamic,
-			.layout = layout_,
-		};
-		NAB_VK(vkCreateGraphicsPipelines(ctx_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline_));
-		vkDestroyShaderModule(ctx_.device, vs, nullptr);
-		vkDestroyShaderModule(ctx_.device, fs, nullptr);
-	}
-
-	void create_frames() {
-		for(auto& f: frames_) {
-			VkCommandPoolCreateInfo pool_info{
-				.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-				.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-				.queueFamilyIndex = ctx_.queue_family,
-			};
-			NAB_VK(vkCreateCommandPool(ctx_.device, &pool_info, nullptr, &f.pool));
-			VkCommandBufferAllocateInfo alloc{
-				.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-				.commandPool = f.pool,
-				.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-				.commandBufferCount = 1,
-			};
-			NAB_VK(vkAllocateCommandBuffers(ctx_.device, &alloc, &f.cmd));
-			VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-			NAB_VK(vkCreateFence(ctx_.device, &fence_info, nullptr, &f.fence));
-			VkQueryPoolCreateInfo query_info{.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
-			NAB_VK(vkCreateQueryPool(ctx_.device, &query_info, nullptr, &f.queries));
-		}
+		pipeline_ = create_graphics_pipeline(ctx_, {.layout = layout_, .vs = vs, .fs = NAB_SPIRV(drawcalls_fs), .float2_vertices = true});
 	}
 
 	Context& ctx_;
 	drawcalls::Config cfg_;
+	Frames frames_;
 	Variant variant_ = Variant::Push;
 
 	Buffer vertices_, indices_, objects_, indirect_;
@@ -380,7 +211,6 @@ private:
 	VkDeviceAddress objects_address_ = 0;
 	VkPipelineLayout layout_ = VK_NULL_HANDLE;
 	VkPipeline pipeline_ = VK_NULL_HANDLE;
-	std::array<FrameSlot, kFramesInFlight> frames_{};
 };
 
 }  // namespace

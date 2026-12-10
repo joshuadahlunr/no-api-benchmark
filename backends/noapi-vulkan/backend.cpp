@@ -29,11 +29,12 @@ Context::Context(const BackendOptions& options) {
 	// and the drawcalls test tells its draws apart by firstInstance.
 	req.optional_features.multiDrawIndirect = VK_TRUE;
 	req.optional_features.drawIndirectFirstInstance = VK_TRUE;
-	// The compressed texture families, as gpuSetupDefaultVulkanEXT enables them (bistro needs BC)
+	// The compressed texture families and optional features, as gpuSetupDefaultVulkanEXT enables them
 	req.optional_features.textureCompressionBC = VK_TRUE;
 	req.optional_features.textureCompressionETC2 = VK_TRUE;
 	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
 	req.optional_features.samplerAnisotropy = VK_TRUE;
+	req.optional_features.dualSrcBlend = VK_TRUE;
 	// no-api decides what to use from what the physical device reports, so its optional extensions
 	// are enabled whenever the device has them, as gpuSetupDefaultVulkanEXT does. The swapchain one
 	// is left out: there is no surface here.
@@ -47,10 +48,12 @@ Context::Context(const BackendOptions& options) {
 	queue = gpuCreateQueue(device.instance, device.physical_device, device.device, device.queue, device.queue_family);
 	if(!queue) throw std::runtime_error("gpuCreateQueue failed");
 	// Unsupported or emulated paths would mean the test isn't measuring what it says it is
-	gpuSetDiagnosticCallbackEXT(queue, +[](GpuQueue*, GPU_DIAGNOSTIC kind, GpuStringView message, void*) {
+	gpuSetDiagnosticCallbackEXT(queue, +[](GpuQueue*, GPU_DIAGNOSTIC kind, GpuStringView message, void* user) {
 		std::fprintf(stderr, "[no-api %s] %.*s\n", kind == GPU_DIAGNOSTIC_UNSUPPORTED ? "unsupported" : "emulated",
 			(int)message.size(), message.data());
-	}, nullptr);
+		if(kind == GPU_DIAGNOSTIC_UNSUPPORTED && user)
+			static_cast<Context*>(user)->record_unsupported({message.data(), message.size()});
+	}, this);
 
 	info = device.info;
 	info.extra["framework"] = "no-api";
@@ -67,6 +70,19 @@ Context::~Context() {
 		gpuFreeQueue(queue);
 	}
 	vkdev::destroy_device(device);
+}
+
+void Context::record_unsupported(std::string_view message) {
+	std::lock_guard lock(diag_mutex_);
+	unsupported_.emplace_back(message);
+}
+
+void Context::throw_if_unsupported() {
+	std::lock_guard lock(diag_mutex_);
+	if(unsupported_.empty()) return;
+	std::string msg = unsupported_.front();
+	unsupported_.clear();
+	throw std::runtime_error("no-api reported unsupported operation: " + msg);
 }
 
 FrameTimer::FrameTimer(Context& ctx) : ctx_(ctx) {
@@ -92,7 +108,8 @@ void FrameTimer::end(GpuCommandBuffer* cmd) {
 
 double FrameTimer::read_ns() {
 	uint64_t ts[2];
-	if(VkResult r = vkGetQueryPoolResults(ctx_.device.device, queries_, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT); r != VK_SUCCESS)
+	if(VkResult r = vkGetQueryPoolResults(ctx_.device.device, queries_, 0, 2, sizeof ts, ts, sizeof(uint64_t),
+		VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT); r != VK_SUCCESS)
 		throw std::runtime_error(std::format("vkGetQueryPoolResults failed with VkResult {}", (int)r));
 	const uint64_t mask = ctx_.device.timestamp_mask;
 	uint64_t ticks = ((ts[1] & mask) - (ts[0] & mask)) & mask;

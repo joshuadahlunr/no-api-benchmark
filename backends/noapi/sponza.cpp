@@ -222,12 +222,64 @@ constexpr GpuSamplerDesc kMaterialSampler{
 	.max_anisotropy = sponza::kMaxAnisotropy,
 };
 
-// KTX2 names its formats by VkFormat; no-api's compressed FORMATs follow the same order as Vulkan's
+// KTX2 names its formats by VkFormat; mapped explicitly to no-api FORMATs
 FORMAT noapi_format(uint32_t vk_format) {
-	if(vk_format >= 133 && vk_format <= 146) return FORMAT(FORMAT_BC1_RGBA_UNORM + (vk_format - 133));  // VK_FORMAT_BC1_RGBA_UNORM_BLOCK on
-	if(vk_format >= 147 && vk_format <= 156) return FORMAT(FORMAT_ETC2_RGB8_UNORM + (vk_format - 147));  // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK on
-	if(vk_format >= 157 && vk_format <= 184) return FORMAT(FORMAT_ASTC_4X4_UNORM + (vk_format - 157));  // VK_FORMAT_ASTC_4x4_UNORM_BLOCK on
-	if(vk_format == 97) return FORMAT_RGBA16_FLOAT;  // VK_FORMAT_R16G16B16A16_SFLOAT, the sky
+	switch(vk_format) {
+	case 97: return FORMAT_RGBA16_FLOAT;  // VK_FORMAT_R16G16B16A16_SFLOAT, the sky
+	case 133: return FORMAT_BC1_RGBA_UNORM;
+	case 134: return FORMAT_BC1_RGBA_SRGB;
+	case 135: return FORMAT_BC2_RGBA_UNORM;
+	case 136: return FORMAT_BC2_RGBA_SRGB;
+	case 137: return FORMAT_BC3_RGBA_UNORM;
+	case 138: return FORMAT_BC3_RGBA_SRGB;
+	case 139: return FORMAT_BC4_R_UNORM;
+	case 140: return FORMAT_BC4_R_SNORM;
+	case 141: return FORMAT_BC5_RG_UNORM;
+	case 142: return FORMAT_BC5_RG_SNORM;
+	case 143: return FORMAT_BC6H_RGB_UFLOAT;
+	case 144: return FORMAT_BC6H_RGB_FLOAT;
+	case 145: return FORMAT_BC7_RGBA_UNORM;
+	case 146: return FORMAT_BC7_RGBA_SRGB;
+	case 147: return FORMAT_ETC2_RGB8_UNORM;
+	case 148: return FORMAT_ETC2_RGB8_SRGB;
+	case 149: return FORMAT_ETC2_RGB8A1_UNORM;
+	case 150: return FORMAT_ETC2_RGB8A1_SRGB;
+	case 151: return FORMAT_ETC2_RGBA8_UNORM;
+	case 152: return FORMAT_ETC2_RGBA8_SRGB;
+	case 153: return FORMAT_EAC_R11_UNORM;
+	case 154: return FORMAT_EAC_R11_SNORM;
+	case 155: return FORMAT_EAC_RG11_UNORM;
+	case 156: return FORMAT_EAC_RG11_SNORM;
+	case 157: return FORMAT_ASTC_4X4_UNORM;
+	case 158: return FORMAT_ASTC_4X4_SRGB;
+	case 159: return FORMAT_ASTC_5X4_UNORM;
+	case 160: return FORMAT_ASTC_5X4_SRGB;
+	case 161: return FORMAT_ASTC_5X5_UNORM;
+	case 162: return FORMAT_ASTC_5X5_SRGB;
+	case 163: return FORMAT_ASTC_6X5_UNORM;
+	case 164: return FORMAT_ASTC_6X5_SRGB;
+	case 165: return FORMAT_ASTC_6X6_UNORM;
+	case 166: return FORMAT_ASTC_6X6_SRGB;
+	case 167: return FORMAT_ASTC_8X5_UNORM;
+	case 168: return FORMAT_ASTC_8X5_SRGB;
+	case 169: return FORMAT_ASTC_8X6_UNORM;
+	case 170: return FORMAT_ASTC_8X6_SRGB;
+	case 171: return FORMAT_ASTC_8X8_UNORM;
+	case 172: return FORMAT_ASTC_8X8_SRGB;
+	case 173: return FORMAT_ASTC_10X5_UNORM;
+	case 174: return FORMAT_ASTC_10X5_SRGB;
+	case 175: return FORMAT_ASTC_10X6_UNORM;
+	case 176: return FORMAT_ASTC_10X6_SRGB;
+	case 177: return FORMAT_ASTC_10X8_UNORM;
+	case 178: return FORMAT_ASTC_10X8_SRGB;
+	case 179: return FORMAT_ASTC_10X10_UNORM;
+	case 180: return FORMAT_ASTC_10X10_SRGB;
+	case 181: return FORMAT_ASTC_12X10_UNORM;
+	case 182: return FORMAT_ASTC_12X10_SRGB;
+	case 183: return FORMAT_ASTC_12X12_UNORM;
+	case 184: return FORMAT_ASTC_12X12_SRGB;
+	default: break;
+	}
 	throw std::runtime_error(std::format("no-api has no FORMAT for VkFormat {}", vk_format));
 }
 
@@ -241,15 +293,17 @@ public:
 		draws_ = scene.draws;
 		opaque_ = scene.opaque_draws;
 		frame_constants_ = constants;
-		for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
+		if(!gpu_driven_)
+			for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
 
-		vertices_ = upload_gpu(q_, scene.vertices.data(), scene.vertices.size() * sizeof(scene::Vertex));
-		indices_ = upload_gpu(q_, scene.indices.data(), scene.indices.size() * sizeof(uint32_t));
-		constants_ = upload_gpu(q_, &constants, sizeof constants);
-		materials_ = upload_gpu(q_, scene.materials.data(), scene.materials.size() * sizeof(scene::Material));
+		UploadBatch batch(q_);
+		vertices_ = batch.add_buffer(scene.vertices.data(), scene.vertices.size() * sizeof(scene::Vertex));
+		indices_ = batch.add_buffer(scene.indices.data(), scene.indices.size() * sizeof(uint32_t));
+		constants_ = batch.add_buffer(&constants, sizeof constants);
+		materials_ = batch.add_buffer(scene.materials.data(), scene.materials.size() * sizeof(scene::Material));
 
-		for(auto& t: scene.textures) textures_.push_back(upload_texture(t));
-		sky_ = upload_texture(sky);
+		for(auto& t: scene.textures) textures_.push_back(queue_texture(batch, t));
+		sky_ = queue_texture(batch, sky);
 		shadow_color_ = create(cfg_.shadow_size, cfg_.shadow_size, FORMAT_RGBA8_UNORM, (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_SAMPLED));
 		shadow_depth_ = create(cfg_.shadow_size, cfg_.shadow_size, FORMAT_D32_FLOAT, USAGE_DEPTH_STENCIL_ATTACHMENT);
 		color_ = create_texture(q_, cfg_.width, cfg_.height, (TEXTURE_USAGE_FLAGS)(USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC));
@@ -269,7 +323,7 @@ public:
 		// The heap: the scene's textures at their scene index, then the shadow map, the sky, and what the passes after the main one read
 		const uint32_t shadow_index = (uint32_t)textures_.size(), sky_index = shadow_index + 1;
 		const uint32_t post_count = 3 + kBloomLevels + (kBloomLevels - 1);
-		auto* heap = gpuMalloc<GpuTextureDescriptor>(q_, sky_index + 1 + post_count, MEMORY_DESCRIPTOR_HEAP);
+		auto* heap = alloc_descriptor_heap(ctx_, sky_index + 1 + post_count);
 		owned_.push_back(heap);
 		for(uint32_t i = 0; i < shadow_index; ++i) heap[i] = gpuTextureViewDescriptor(q_, textures_[i].texture, GpuViewDesc{});
 		heap[shadow_index] = gpuTextureViewDescriptor(q_, shadow_color_.texture, GpuViewDesc{});
@@ -288,20 +342,59 @@ public:
 		heap_ = gpuHostToDevicePointer(q_, heap);
 		gpuSyncMemoryEXT(q_, heap_);
 
-		std::vector<SponzaRoot> roots(draws_.size());
-		for(size_t i = 0; i < draws_.size(); ++i)
-			roots[i] = {vertices_ + (size_t)draws_[i].vertex_offset * sizeof(scene::Vertex), constants_,
-				materials_ + (size_t)draws_[i].material * sizeof(scene::Material), shadow_index, sky_index};
-		roots_ = upload_gpu(q_, roots.data(), roots.size() * sizeof(SponzaRoot));
+		std::vector<SponzaRoot> roots;
+		if(!gpu_driven_) {
+			roots.resize(draws_.size());
+			for(size_t i = 0; i < draws_.size(); ++i)
+				roots[i] = {vertices_ + (size_t)draws_[i].vertex_offset * sizeof(scene::Vertex), constants_,
+					materials_ + (size_t)draws_[i].material * sizeof(scene::Material), shadow_index, sky_index};
+			roots_ = batch.add_buffer(roots.data(), roots.size() * sizeof(SponzaRoot));
+		}
 		const SponzaRoot sky_root{nullptr, constants_, nullptr, 0, sky_index};
-		pass_roots_ = upload_gpu(q_, &sky_root, sizeof sky_root);
+		pass_roots_ = batch.add_buffer(&sky_root, sizeof sky_root);
 		const uint32_t fullscreen[3] = {0, 1, 2};
-		fullscreen_indices_ = upload_gpu(q_, fullscreen, sizeof fullscreen);
+		fullscreen_indices_ = batch.add_buffer(fullscreen, sizeof fullscreen);
 
+		std::vector<bistro::CullDraw> cull_draws;
+		std::vector<uint32_t> draw_materials;
+		CullRoot cull_root_host{};
+		BistroRoot draw_root_host{};
+		if(gpu_driven_) {
+			cull_draws = bistro::cull_draws(scene);
+			const uint32_t n = (uint32_t)cull_draws.size(), opaque = scene.opaque_draws, masked = n - opaque;
+			cull_draws_ = batch.add_buffer(cull_draws.data(), cull_draws.size() * sizeof(bistro::CullDraw));
+			auto args = [&](uint32_t count) {
+				if(!count) return (gpu*)nullptr;
+				gpu* p = static_cast<gpu*>(gpuMalloc(q_, count * sizeof(bistro::DrawArgs), 16, MEMORY_GPU));
+				if(!p) throw std::runtime_error("gpuMalloc(DrawArgs) failed");
+				return p;
+			};
+			shadow_args_ = args(n), opaque_args_ = args(opaque), masked_args_ = args(masked);
+			cull_root_host = {constants_, cull_draws_, shadow_args_, opaque_args_, masked_args_ ? masked_args_ : opaque_args_, n, 0};
+			cull_root_ = batch.add_buffer(&cull_root_host, sizeof cull_root_host);
+			draw_materials.reserve(cull_draws.size());
+			for(auto& d: cull_draws) draw_materials.push_back(d.material);
+			draw_materials_ = batch.add_buffer(draw_materials.data(), draw_materials.size() * sizeof(uint32_t));
+			draw_root_host = {vertices_, constants_, materials_, draw_materials_, shadow_index, sky_index, {}};
+			draw_root_ = batch.add_buffer(&draw_root_host, sizeof draw_root_host);
+			cull_groups_ = (n + bistro::kCullGroupSize - 1) / bistro::kCullGroupSize;
+		}
+		batch.flush();
+
+		// Register every Slang module up front before the first gpuCreate*Pipeline call so Slang's
+		// session cache is built once instead of invalidated mid-setup
 		add_module("nab_common", embedded(nab_common_src));
 		add_module("scene_common", embedded(scene_common_src));
 		add_module("scene_noapi", embedded(scene_noapi_src));
 		add_module("sponza_noapi", embedded(sponza_noapi_src));
+		add_module("post_common", embedded(post_common_src));
+		add_module("post_noapi", embedded(post_noapi_src));
+		if(gpu_driven_) {
+			add_module("bistro_common", embedded(bistro_common_src));
+			add_module("bistro_cull_noapi", embedded(bistro_cull_noapi_src));
+			add_module("bistro_noapi", embedded(bistro_noapi_src));
+		}
+
 		GpuColorTarget color{.format = FORMAT_RGBA8_UNORM}, radiance{.format = FORMAT_RGBA16_FLOAT};
 		GpuRasterDesc desc{.topology = TOPOLOGY_TRIANGLE_LIST, .cull = CULL_NONE, .depthFormat = FORMAT_D32_FLOAT, .colorTargets = {&color, 1}};
 		GpuRasterDesc main_desc = desc;
@@ -312,19 +405,27 @@ public:
 		composite_desc.depthFormat = FORMAT_NONE;
 		GpuRasterDesc bloom_desc = composite_desc;
 		bloom_desc.colorTargets = {&radiance, 1};
-		shadow_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kShadowVertex), slang_bytes(kShadowFragment), desc);
-		opaque_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kVertex), slang_bytes(kOpaqueFragment), main_desc);
-		masked_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kVertex), slang_bytes(kMaskedFragment), main_desc);
+		if(!gpu_driven_) {
+			shadow_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kShadowVertex), slang_bytes(kShadowFragment), desc);
+			opaque_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kVertex), slang_bytes(kOpaqueFragment), main_desc);
+			masked_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kVertex), slang_bytes(kMaskedFragment), main_desc);
+			if(!shadow_ || !opaque_pipeline_ || !masked_pipeline_)
+				throw std::runtime_error("gpuCreateGraphicsPipeline failed (see the compiler diagnostics above)");
+		} else {
+			cull_ = gpuCreateComputePipeline(q_, slang_bytes(kCull));
+			gd_shadow_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroShadowVertex), slang_bytes(kShadowFragment), desc);
+			gd_opaque_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroVertex), slang_bytes(kBistroOpaqueFragment), main_desc);
+			gd_masked_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroVertex), slang_bytes(kBistroMaskedFragment), main_desc);
+			if(!cull_ || !gd_shadow_ || !gd_opaque_ || !gd_masked_)
+				throw std::runtime_error(std::format("creating the GPU-driven pipelines failed (cull {}, shadow {}, opaque {}, masked {}; see the compiler diagnostics above)", !!cull_, !!gd_shadow_, !!gd_opaque_, !!gd_masked_));
+		}
 		sky_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kFullscreenVertex), slang_bytes(kSkyFragment), main_desc);
-		add_module("post_common", embedded(post_common_src));
-		add_module("post_noapi", embedded(post_noapi_src));
 		gtao_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kPostVertex), slang_bytes(kGtaoFragment), composite_desc);
 		down_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kPostVertex), slang_bytes(kBloomDownFragment), bloom_desc);
 		up_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kPostVertex), slang_bytes(kBloomUpFragment), bloom_desc);
 		composite_pipeline_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kPostVertex), slang_bytes(kCompositeFragment), composite_desc);
-		if(!shadow_ || !opaque_pipeline_ || !masked_pipeline_ || !sky_pipeline_ || !gtao_pipeline_ || !down_pipeline_ || !up_pipeline_ || !composite_pipeline_)
+		if(!sky_pipeline_ || !gtao_pipeline_ || !down_pipeline_ || !up_pipeline_ || !composite_pipeline_)
 			throw std::runtime_error("gpuCreateGraphicsPipeline failed (see the compiler diagnostics above)");
-		if(gpu_driven_) make_gpu_driven(scene, shadow_index, sky_index, desc, main_desc);
 		make_post_passes();
 		depth_state_ = gpuCreateDepthStencilState(q_, {.depthMode = DEPTH_FLAGS(DEPTH_READ | DEPTH_WRITE), .depthTest = OP_LESS});
 		sky_depth_state_ = gpuCreateDepthStencilState(q_, {.depthMode = DEPTH_READ, .depthTest = OP_LESS_EQUAL});
@@ -393,38 +494,13 @@ public:
 	nab::Image readback() override { return read_texture(ctx_, color_); }
 
 private:
-	void make_gpu_driven(const scene::Scene& scene, uint32_t shadow_index, uint32_t sky_index, const GpuRasterDesc& desc, const GpuRasterDesc& main_desc) {
-		auto draws = bistro::cull_draws(scene);
-		const uint32_t n = (uint32_t)draws.size(), opaque = scene.opaque_draws, masked = n - opaque;
-		cull_draws_ = upload_gpu(q_, draws.data(), draws.size() * sizeof(bistro::CullDraw));
-		// Written only by the culling dispatch, so never by the CPU
-		auto args = [&](uint32_t count) { return count ? static_cast<gpu*>(gpuMalloc(q_, count * sizeof(bistro::DrawArgs), 16, MEMORY_GPU)) : nullptr; };
-		shadow_args_ = args(n), opaque_args_ = args(opaque), masked_args_ = args(masked);
-		CullRoot cull{constants_, cull_draws_, shadow_args_, opaque_args_, masked_args_ ? masked_args_ : opaque_args_, n, 0};
-		cull_root_ = upload_gpu(q_, &cull, sizeof cull);
-		std::vector<uint32_t> draw_materials;
-		for(auto& d: draws) draw_materials.push_back(d.material);
-		draw_materials_ = upload_gpu(q_, draw_materials.data(), draw_materials.size() * sizeof(uint32_t));
-		BistroRoot root{vertices_, constants_, materials_, draw_materials_, shadow_index, sky_index, {}};
-		draw_root_ = upload_gpu(q_, &root, sizeof root);
-		cull_groups_ = (n + bistro::kCullGroupSize - 1) / bistro::kCullGroupSize;
-
-		add_module("bistro_common", embedded(bistro_common_src));
-		add_module("bistro_cull_noapi", embedded(bistro_cull_noapi_src));
-		add_module("bistro_noapi", embedded(bistro_noapi_src));
-		cull_ = gpuCreateComputePipeline(q_, slang_bytes(kCull));
-		gd_shadow_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroShadowVertex), slang_bytes(kShadowFragment), desc);
-		gd_opaque_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroVertex), slang_bytes(kBistroOpaqueFragment), main_desc);
-		gd_masked_ = gpuCreateGraphicsPipeline(q_, slang_bytes(kBistroVertex), slang_bytes(kBistroMaskedFragment), main_desc);
-		if(!cull_ || !gd_shadow_ || !gd_opaque_ || !gd_masked_) throw std::runtime_error(std::format("creating the GPU-driven pipelines failed (cull {}, shadow {}, opaque {}, masked {}; see the compiler diagnostics above)", !!cull_, !!gd_shadow_, !!gd_opaque_, !!gd_masked_));
-	}
-
 	void record_gpu_driven(GpuCommandBuffer* cmd) {
 		// Cull, once last frame's draws have read the arguments this overwrites
 		gpuBarrier(cmd, STAGE_VERTEX_SHADER, STAGE_COMPUTE);
 		gpuSetPipeline(cmd, cull_);
 		gpuDispatch(cmd, cull_root_, {cull_groups_, 1, 1});
-		gpuBarrier(cmd, STAGE_COMPUTE, STAGE_VERTEX_SHADER, HAZARD_DRAW_ARGUMENTS);
+		// STAGE_ALL preserves VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT in no-api/vulkan (STAGE_VERTEX_SHADER strips it)
+		gpuBarrier(cmd, STAGE_COMPUTE, STAGE_ALL, HAZARD_DRAW_ARGUMENTS);
 
 		gpuBarrier(cmd, (STAGE)(STAGE_PIXEL_SHADER | STAGE_RASTER_DEPTH_OUT), (STAGE)(STAGE_RASTER_COLOR_OUT | STAGE_RASTER_DEPTH_OUT));
 		pass(cmd, shadow_color_, shadow_depth_, {1, 1, 1, 1});
@@ -490,15 +566,14 @@ private:
 		gpuEndRenderPass(cmd);
 
 		for(size_t i = 0; i < post_passes_.size(); ++i) {
-			gpuBarrier(cmd, STAGE_RASTER_COLOR_OUT, STAGE_PIXEL_SHADER);
-			GpuColorAttachment c{.texture = post_passes_[i].target->texture, .mipLevel = post_passes_[i].mip, .loadOp = LOAD_OP_CLEAR, .storeOp = STORE_OP_STORE, .clearValue = {0, 0, 0, 1}};
+			gpuBarrier(cmd, (STAGE)(STAGE_RASTER_COLOR_OUT | STAGE_PIXEL_SHADER), (STAGE)(STAGE_PIXEL_SHADER | STAGE_RASTER_COLOR_OUT));
+			GpuColorAttachment c{.texture = post_passes_[i].target->texture, .mipLevel = post_passes_[i].mip, .loadOp = LOAD_OP_DONT_CARE, .storeOp = STORE_OP_STORE};
 			gpuBeginRenderPass(cmd, GpuRenderPassDesc{.colorAttachments = {&c, 1}});
 			gpuSetPipeline(cmd, post_passes_[i].pipeline);
 			gpu* root = post_roots_ + i * sizeof(PostRoot);
 			gpuDrawIndexedInstanced(cmd, root, root, fullscreen_indices_, 3, 1);
 			gpuEndRenderPass(cmd);
 		}
-		gpuSetDepthStencilState(cmd, depth_state_);
 	}
 
 	void draw(GpuCommandBuffer* cmd, uint32_t i) {
@@ -526,41 +601,21 @@ private:
 		return t;
 	}
 
-	// Mip 0 with gpuCopyToTexture, then the rest with gpuGenerateMipmapsEXT; a compressed texture
-	// has every level copied in from its own staging
-	Texture upload_texture(const scene::Texture& tex) {
+	// Creates a scene texture and queues its mip data onto the batched staging uploader
+	Texture queue_texture(UploadBatch& batch, const scene::Texture& tex) {
 		if(tex.compressed()) {
 			const uint32_t mips = (uint32_t)tex.levels.size();
-			GpuTextureDesc probe{.type = TEXTURE_2D, .dimensions = {tex.width, tex.height, 1}, .mipCount = mips, .format = noapi_format(tex.vk_format), .usage = USAGE_SAMPLED};
+			const FORMAT format = noapi_format(tex.vk_format);
+			GpuTextureDesc probe{.type = TEXTURE_2D, .dimensions = {tex.width, tex.height, 1}, .mipCount = mips, .format = format, .usage = USAGE_SAMPLED};
 			if(gpuTextureSizeAlign(q_, probe).size == 0) throw Unsupported(std::format("device can't sample VkFormat {} textures", tex.vk_format));
-			Texture t = create(tex.width, tex.height, noapi_format(tex.vk_format), (TEXTURE_USAGE_FLAGS)(USAGE_SAMPLED | USAGE_TRANSFER_DST), mips);
-			std::vector<void*> staging;
-			GpuCommandBuffer* cmd = gpuStartCommandRecording(q_);
-			for(uint32_t m = 0; m < mips; ++m) {
-				staging.push_back(gpuMalloc(q_, tex.levels[m].size(), 256, MEMORY_DEFAULT));
-				std::memcpy(staging.back(), tex.levels[m].data(), tex.levels[m].size());
-				gpu* staging_gpu = gpuHostToDevicePointer(q_, staging.back());
-				gpuSyncMemoryEXT(cmd, staging_gpu);
-				gpuCopyToTexture(cmd, t.memory, staging_gpu, t.texture, m);
-			}
-			gpuBarrier(cmd, STAGE_TRANSFER, STAGE_ALL);
-			wait(q_, gpuSubmit(q_, {&cmd, 1}));
-			for(void* p: staging) gpuFree(q_, p);
+			Texture t = create(tex.width, tex.height, format, (TEXTURE_USAGE_FLAGS)(USAGE_SAMPLED | USAGE_TRANSFER_DST), mips);
+			for(uint32_t m = 0; m < mips; ++m)
+				batch.add_texture(t, m, tex.levels[m].data(), tex.levels[m].size());
 			return t;
 		}
 		const uint32_t mips = scene::mip_count(tex.width, tex.height);
 		Texture t = create(tex.width, tex.height, FORMAT_RGBA8_UNORM, (TEXTURE_USAGE_FLAGS)(USAGE_SAMPLED | USAGE_TRANSFER_DST), mips);
-		void* staging = gpuMalloc(q_, tex.rgba.size(), 256, MEMORY_DEFAULT);
-		std::memcpy(staging, tex.rgba.data(), tex.rgba.size());
-		gpu* staging_gpu = gpuHostToDevicePointer(q_, staging);
-		GpuCommandBuffer* cmd = gpuStartCommandRecording(q_);
-		gpuSyncMemoryEXT(cmd, staging_gpu);
-		gpuCopyToTexture(cmd, t.memory, staging_gpu, t.texture);
-		gpuBarrier(cmd, STAGE_TRANSFER, STAGE_ALL);
-		gpuGenerateMipmapsEXT(cmd, t.texture);
-		gpuBarrier(cmd, STAGE_ALL, STAGE_ALL);
-		wait(q_, gpuSubmit(q_, {&cmd, 1}));
-		gpuFree(q_, staging);
+		batch.add_texture(t, 0, tex.rgba.data(), tex.rgba.size(), mips > 1);
 		return t;
 	}
 

@@ -1,8 +1,8 @@
 // Raw WebGPU (Dawn) binding_changes and postprocess.
 //
-// binding_changes: drawcalls' native path (the object as a uniform at a dynamic offset, group 0) with
-// a bind group per texture in group 1 and a pipeline per index (override constant 0), switched only
-// when a draw uses something other than what is bound.
+// binding_changes: the object array in a read-only storage buffer bound once in group 0 (indexed
+// by firstInstance) with a bind group per texture in group 1 and a pipeline per index (override
+// constant 0), switched only when a draw uses something other than what is bound.
 // postprocess: a render pass per pass; the source target is bound through its own bind group. WebGPU
 // tracks texture usage itself, so there are no transitions to write.
 
@@ -102,19 +102,14 @@ public:
 		auto objects = drawcalls::make_objects(g);
 		vertices_ = create_buffer(dev_, vertices.size() * sizeof(float), WGPUBufferUsage_Vertex, vertices.data());
 		indices_ = create_buffer(dev_, indices.size() * sizeof(uint32_t), WGPUBufferUsage_Index, indices.data());
-		stride_ = align_up(sizeof(drawcalls::Object), dev_.limits.minUniformBufferOffsetAlignment);
-		std::vector<uint8_t> spaced(stride_ * objects.size());
-		for(size_t i = 0; i < objects.size(); ++i) std::memcpy(spaced.data() + i * stride_, &objects[i], sizeof(drawcalls::Object));
-		objects_ = create_buffer(dev_, spaced.size(), WGPUBufferUsage_Uniform, spaced.data());
+		objects_ = create_buffer(dev_, objects.size() * sizeof(drawcalls::Object), WGPUBufferUsage_Storage, objects.data());
 		sampler_ = create_nearest_sampler(dev_);
 		target_ = create_texture(dev_, g.width, g.height, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc);
 
 		WGPUBindGroupLayoutEntry object_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-		object_entry.binding = 1;
+		object_entry.binding = 0;
 		object_entry.visibility = WGPUShaderStage_Vertex;
-		object_entry.buffer.type = WGPUBufferBindingType_Uniform;
-		object_entry.buffer.hasDynamicOffset = true;
-		object_entry.buffer.minBindingSize = sizeof(drawcalls::Object);
+		object_entry.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
 		WGPUBindGroupLayoutDescriptor object_layout = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		object_layout.entryCount = 1;
 		object_layout.entries = &object_entry;
@@ -126,9 +121,9 @@ public:
 		layout_ = wgpuDeviceCreatePipelineLayout(dev_.device, &layout_desc);
 
 		WGPUBindGroupEntry object_binding = WGPU_BIND_GROUP_ENTRY_INIT;
-		object_binding.binding = 1;
+		object_binding.binding = 0;
 		object_binding.buffer = objects_;
-		object_binding.size = sizeof(drawcalls::Object);
+		object_binding.size = WGPU_WHOLE_SIZE;
 		WGPUBindGroupDescriptor object_group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
 		object_group.layout = layouts_[0];
 		object_group.entryCount = 1;
@@ -172,6 +167,7 @@ public:
 
 		WGPUCommandEncoder encoder = frames_.begin();
 		WGPURenderPassEncoder pass = begin_pass(encoder, target_.view);
+		wgpuRenderPassEncoderSetBindGroup(pass, 0, object_group_, 0, nullptr);
 		wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, WGPU_WHOLE_SIZE);
 		wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
 		uint32_t bound_pipeline = UINT32_MAX, bound_texture = UINT32_MAX;
@@ -185,9 +181,7 @@ public:
 				wgpuRenderPassEncoderSetBindGroup(pass, 1, texture_groups_[t], 0, nullptr);
 				bound_texture = t;
 			}
-			uint32_t offset = (uint32_t)(i * stride_);
-			wgpuRenderPassEncoderSetBindGroup(pass, 0, object_group_, 1, &offset);
-			wgpuRenderPassEncoderDrawIndexed(pass, drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), 0);
+			wgpuRenderPassEncoderDrawIndexed(pass, drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), i);
 		}
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
@@ -206,7 +200,6 @@ private:
 	binding_changes::Config cfg_;
 	Frames frames_;
 	WGPUBuffer vertices_ = nullptr, indices_ = nullptr, objects_ = nullptr;
-	uint64_t stride_ = 256;
 	WGPUSampler sampler_ = nullptr;
 	Texture target_;
 	std::vector<Texture> textures_;

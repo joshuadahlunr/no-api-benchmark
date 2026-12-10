@@ -26,7 +26,7 @@ struct PassRoot {
 
 class Postprocess final : public Test {
 public:
-	Postprocess(Context& ctx, const Params& params) : ctx_(ctx), cfg_(postprocess::parse(params)), frames_(ctx), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
+	Postprocess(Context& ctx, const Params& params) : ctx_(ctx), cfg_(postprocess::parse(params)), frames_(ctx, true, true), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
 		slot_ = ctx_.texture_slots.allocate(2);
 		for(uint32_t i = 0; i < 2; ++i) {
 			targets_[i] = textures_.create({.extent = {cfg_.width, cfg_.height, 1}, .format = gpu::Format::rgba8_unorm,

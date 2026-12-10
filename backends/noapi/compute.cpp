@@ -33,7 +33,8 @@ static_assert(sizeof(KernelRoot) == 48);
 class Compute final : public Test {
 public:
 	Compute(Context& ctx, const std::string& test, const Params& params) : ctx_(ctx), q_(ctx.queue), plan_(compute::plan(test, params)), frames_(ctx) {
-		for(auto& b: plan_.buffers) buffers_.push_back(upload_gpu(q_, b.init.empty() ? nullptr : b.init.data(), b.bytes));
+		UploadBatch batch(q_);
+		for(auto& b: plan_.buffers) buffers_.push_back(batch.add_buffer(b.init.empty() ? nullptr : b.init.data(), b.bytes));
 
 		std::vector<KernelRoot> roots(plan_.steps.size());
 		for(size_t i = 0; i < plan_.steps.size(); ++i) {
@@ -41,7 +42,8 @@ public:
 			for(uint32_t k = 0; k < compute::kSlots; ++k) roots[i].slots[k] = s.slots[k] >= 0 ? buffers_[s.slots[k]] : nullptr;
 			for(uint32_t k = 0; k < 4; ++k) roots[i].params[k] = s.params[k];
 		}
-		roots_ = upload_default(q_, roots.data(), roots.size() * sizeof(KernelRoot), owned_);
+		roots_ = batch.add_buffer(roots.data(), roots.size() * sizeof(KernelRoot));
+		batch.flush();
 
 		add_module("nab_common", embedded(nab_common_src));
 		add_module("kernels_common", embedded(kernels_common_src));
@@ -64,7 +66,7 @@ public:
 		for(auto p: pipelines_)
 			if(p) gpuFreePipeline(q_, p);
 		for(gpu* b: buffers_) gpuFree(q_, b);
-		for(void* p: owned_) gpuFree(q_, p);
+		if(roots_) gpuFree(q_, roots_);
 	}
 
 	FrameResult frame(uint64_t index) override {
@@ -105,7 +107,6 @@ private:
 	compute::Plan plan_;
 	Frames frames_;
 	std::vector<gpu*> buffers_;
-	std::vector<void*> owned_;
 	gpu* roots_ = nullptr;
 	std::array<GpuPipeline*, compute::kKernelCount> pipelines_{};
 };

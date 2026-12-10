@@ -6,9 +6,11 @@
 //
 // Bistro's gpu variant (nab/tests/bistro.h, shaders/bistro.slang) is how a core WebGPU renderer goes
 // GPU driven. A compute pass writes the arguments. Core WebGPU has no multi-draw-indirect, so each
-// draw is its own drawIndexedIndirect (indirect-first-instance carries its index), and no bindless
-// textures, so the usual stand-in: the textures copied into one texture_2d_array per shape and
-// format, a material's texture named by array and layer, and every binding in one group.
+// draw is its own drawIndexedIndirect (indirect-first-instance carries its index); because the
+// indirect draw list is invariant across camera motion (culling happens on the GPU), it is
+// pre-recorded once into a WGPURenderBundle per pass and replayed with ExecuteBundles. Core WebGPU
+// also has no bindless textures, so the usual stand-in: the textures copied into one texture_2d_array
+// per shape and format, a material's texture named by array and layer, and every binding in one group.
 
 #include "context.h"
 
@@ -242,6 +244,8 @@ public:
 
 	~Sponza() override {
 		wait_idle(dev_);
+		for(auto b: {shadow_bundle_, main_bundle_})
+			if(b) wgpuRenderBundleRelease(b);
 		for(auto p: {shadow_pipeline_, opaque_pipeline_, masked_pipeline_, mipgen_pipeline_, gd_opaque_, gd_masked_})
 			if(p) wgpuRenderPipelineRelease(p);
 		if(cull_pipeline_) wgpuComputePipelineRelease(cull_pipeline_);
@@ -298,7 +302,6 @@ public:
 
 		if(cpu_culled_) bistro::cull_cpu(frame_constants_, draws_, shadow_list_, main_list_);
 		WGPUCommandEncoder encoder = frames_.begin();
-		const uint64_t vertex_bytes = wgpuBufferGetSize(vertices_), index_bytes = wgpuBufferGetSize(indices_);
 		if(gpu_driven_) {
 			WGPUComputePassEncoder cull = wgpuCommandEncoderBeginComputePass(encoder, nullptr);
 			wgpuComputePassEncoderSetPipeline(cull, cull_pipeline_);
@@ -309,42 +312,43 @@ public:
 		}
 
 		WGPURenderPassEncoder pass = begin(encoder, shadow_color_.view, shadow_depth_.view, {1, 1, 1, 1});
-		wgpuRenderPassEncoderSetPipeline(pass, shadow_pipeline_);
-		wgpuRenderPassEncoderSetBindGroup(pass, 0, shadow_group_, 0, nullptr);
-		wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, vertex_bytes);
-		wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, index_bytes);
-		if(gpu_driven_) draw_indirect(pass, shadow_args_, (uint32_t)draws_.size());
-		else
+		if(gpu_driven_) {
+			wgpuRenderPassEncoderExecuteBundles(pass, 1, &shadow_bundle_);
+		} else {
+			wgpuRenderPassEncoderSetPipeline(pass, shadow_pipeline_);
+			wgpuRenderPassEncoderSetBindGroup(pass, 0, shadow_group_, 0, nullptr);
+			wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, WGPU_WHOLE_SIZE);
+			wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
 			for(uint32_t i: shadow_list_) wgpuRenderPassEncoderDrawIndexed(pass, draws_[i].index_count, 1, draws_[i].first_index, draws_[i].vertex_offset, 0);
+		}
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
 
 		pass = cfg_.samples > 1 ? begin(encoder, hdr_msaa_.view, depth_.view, {0, 0, 0, 1}, hdr_.view, ambient_msaa_.view, ambient_.view)
 			: begin(encoder, hdr_.view, depth_.view, {0, 0, 0, 1}, nullptr, ambient_.view, nullptr);
-		wgpuRenderPassEncoderSetPipeline(pass, gpu_driven_ ? gd_opaque_ : opaque_pipeline_);
-		wgpuRenderPassEncoderSetBindGroup(pass, 0, gpu_driven_ ? gd_group_ : frame_group_, 0, nullptr);
-		wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, vertex_bytes);
-		wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, index_bytes);
 		if(gpu_driven_) {
-			draw_indirect(pass, opaque_args_, opaque_);
-			wgpuRenderPassEncoderSetPipeline(pass, gd_masked_);
-			draw_indirect(pass, masked_args_, (uint32_t)draws_.size() - opaque_);
-		}
-		uint32_t bound = UINT32_MAX;
-		bool masked = false;
-		for(uint32_t i: gpu_driven_ ? std::span<const uint32_t>() : std::span<const uint32_t>(main_list_)) {
-			const auto& d = draws_[i];
-			if(!masked && i >= opaque_) wgpuRenderPassEncoderSetPipeline(pass, masked_pipeline_), masked = true;
-			if(d.material != bound) {
-				wgpuRenderPassEncoderSetBindGroup(pass, 1, material_groups_[d.material], 0, nullptr);
-				bound = d.material;
+			wgpuRenderPassEncoderExecuteBundles(pass, 1, &main_bundle_);
+		} else {
+			wgpuRenderPassEncoderSetPipeline(pass, opaque_pipeline_);
+			wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_group_, 0, nullptr);
+			wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices_, 0, WGPU_WHOLE_SIZE);
+			wgpuRenderPassEncoderSetIndexBuffer(pass, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+			uint32_t bound = UINT32_MAX;
+			bool masked = false;
+			for(uint32_t i: main_list_) {
+				const auto& d = draws_[i];
+				if(!masked && i >= opaque_) wgpuRenderPassEncoderSetPipeline(pass, masked_pipeline_), masked = true;
+				if(d.material != bound) {
+					wgpuRenderPassEncoderSetBindGroup(pass, 1, material_groups_[d.material], 0, nullptr);
+					bound = d.material;
+				}
+				wgpuRenderPassEncoderDrawIndexed(pass, d.index_count, 1, d.first_index, d.vertex_offset, 0);
 			}
-			wgpuRenderPassEncoderDrawIndexed(pass, d.index_count, 1, d.first_index, d.vertex_offset, 0);
+			// The sky behind everything
+			wgpuRenderPassEncoderSetPipeline(pass, sky_pipeline_);
+			wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_group_, 0, nullptr);
+			wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
 		}
-		// The sky behind everything
-		wgpuRenderPassEncoderSetPipeline(pass, sky_pipeline_);
-		wgpuRenderPassEncoderSetBindGroup(pass, 0, frame_group_, 0, nullptr);
-		wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
 
@@ -375,8 +379,8 @@ private:
 	// The gpu variant copies every texture into its array
 	WGPUTextureUsage array_source_usage() const { return gpu_driven_ ? WGPUTextureUsage_CopySrc : WGPUTextureUsage_None; }
 
-	static void draw_indirect(WGPURenderPassEncoder pass, WGPUBuffer args, uint32_t count) {
-		for(uint32_t i = 0; i < count; ++i) wgpuRenderPassEncoderDrawIndexedIndirect(pass, args, (uint64_t)i * sizeof(bistro::DrawArgs));
+	static void draw_indirect(WGPURenderBundleEncoder bundle, WGPUBuffer args, uint32_t count) {
+		for(uint32_t i = 0; i < count; ++i) wgpuRenderBundleEncoderDrawIndexedIndirect(bundle, args, (uint64_t)i * sizeof(bistro::DrawArgs));
 	}
 
 	void make_gpu_driven(const scene::Scene& scene, uint64_t constants_size) {
@@ -523,6 +527,47 @@ private:
 		gd_masked_ = pipeline(gd_layout_, vs, fs_masked, Vertices::full, kHdr, DepthMode::write, cfg_.samples, 2);
 		for(auto m: {cs, vs, fs_opaque, fs_masked}) wgpuShaderModuleRelease(m);
 		if(!cull_pipeline_ || !gd_opaque_ || !gd_masked_) throw std::runtime_error("creating the GPU-driven pipelines failed");
+
+		// Pre-record the invariant indirect draw loops into render bundles: the GPU culling pass
+		// fills the argument buffers each frame, so the CPU draw sequence never changes
+		{
+			WGPUTextureFormat shadow_fmt = kColor;
+			WGPURenderBundleEncoderDescriptor desc = WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT;
+			desc.colorFormatCount = 1;
+			desc.colorFormats = &shadow_fmt;
+			desc.depthStencilFormat = kDepth;
+			desc.sampleCount = 1;
+			WGPURenderBundleEncoder bundle = wgpuDeviceCreateRenderBundleEncoder(dev_.device, &desc);
+			wgpuRenderBundleEncoderSetPipeline(bundle, shadow_pipeline_);
+			wgpuRenderBundleEncoderSetBindGroup(bundle, 0, shadow_group_, 0, nullptr);
+			wgpuRenderBundleEncoderSetVertexBuffer(bundle, 0, vertices_, 0, WGPU_WHOLE_SIZE);
+			wgpuRenderBundleEncoderSetIndexBuffer(bundle, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+			draw_indirect(bundle, shadow_args_, n);
+			shadow_bundle_ = wgpuRenderBundleEncoderFinish(bundle, nullptr);
+			wgpuRenderBundleEncoderRelease(bundle);
+		}
+		{
+			WGPUTextureFormat main_fmts[2] = {kHdr, kHdr};
+			WGPURenderBundleEncoderDescriptor desc = WGPU_RENDER_BUNDLE_ENCODER_DESCRIPTOR_INIT;
+			desc.colorFormatCount = 2;
+			desc.colorFormats = main_fmts;
+			desc.depthStencilFormat = kDepth;
+			desc.sampleCount = cfg_.samples;
+			WGPURenderBundleEncoder bundle = wgpuDeviceCreateRenderBundleEncoder(dev_.device, &desc);
+			wgpuRenderBundleEncoderSetPipeline(bundle, gd_opaque_);
+			wgpuRenderBundleEncoderSetBindGroup(bundle, 0, gd_group_, 0, nullptr);
+			wgpuRenderBundleEncoderSetVertexBuffer(bundle, 0, vertices_, 0, WGPU_WHOLE_SIZE);
+			wgpuRenderBundleEncoderSetIndexBuffer(bundle, indices_, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
+			draw_indirect(bundle, opaque_args_, opaque_);
+			wgpuRenderBundleEncoderSetPipeline(bundle, gd_masked_);
+			draw_indirect(bundle, masked_args_, n - opaque_);
+			wgpuRenderBundleEncoderSetPipeline(bundle, sky_pipeline_);
+			wgpuRenderBundleEncoderSetBindGroup(bundle, 0, frame_group_, 0, nullptr);
+			wgpuRenderBundleEncoderDraw(bundle, 3, 1, 0, 0);
+			main_bundle_ = wgpuRenderBundleEncoderFinish(bundle, nullptr);
+			wgpuRenderBundleEncoderRelease(bundle);
+		}
+		if(!shadow_bundle_ || !main_bundle_) throw std::runtime_error("creating the GPU-driven render bundles failed");
 	}
 
 	Target create_target(uint32_t width, uint32_t height, WGPUTextureFormat format, WGPUTextureUsage usage, uint32_t mips = 1, uint32_t samples = 1) {
@@ -787,7 +832,6 @@ private:
 			cs[k].storeOp = resolves[k] ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
 			cs[k].clearValue = clear;
 		}
-		auto& c = cs[0];
 		WGPURenderPassDepthStencilAttachment d = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
 		d.view = depth;
 		d.depthLoadOp = WGPULoadOp_Clear;
@@ -840,6 +884,7 @@ private:
 	WGPUBindGroup gd_group_ = nullptr, cull_group_ = nullptr;
 	WGPUComputePipeline cull_pipeline_ = nullptr;
 	WGPURenderPipeline gd_opaque_ = nullptr, gd_masked_ = nullptr;
+	WGPURenderBundle shadow_bundle_ = nullptr, main_bundle_ = nullptr;
 	WGPUBindGroupLayout group_layouts_[2]{}, shadow_group_layout_ = nullptr, mipgen_layout_ = nullptr;
 	WGPUPipelineLayout layout_ = nullptr, shadow_layout_ = nullptr;
 	WGPUBindGroup frame_group_ = nullptr, shadow_group_ = nullptr;

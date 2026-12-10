@@ -2,14 +2,12 @@
 # Vulkan paths differ only in what sits between the application and the driver.
 #
 # Built twice from the same sources:
-#   nab-vulkan-1.4  the baseline every figure is relative to (NAB_VK14): a Vulkan 1.4 device, and
-#                   where binding is per draw (drawcalls, binding_changes, sponza, bistro) bindless:
-#                   every texture in one descriptor array bound once, per-draw data as buffer device
-#                   addresses and indices in push constants. Tests that bind once per pass or
-#                   dispatch (compute, postprocess, ...) already use prebuilt sets and run the same
-#                   code as nab-vulkan.
-#   nab-vulkan      idiomatic Vulkan 1.3: a 1.3 device and a descriptor set per texture / material,
-#                   rebound per draw
+#   nab-vulkan-1.4  the baseline every figure is relative to (NAB_VK14): a Vulkan 1.4 device with
+#                   maintenance5 inline shader modules, bindless texture arrays bound once, and
+#                   buffer device addresses in push constants for both graphics (drawcalls,
+#                   binding_changes, sponza, bistro) and compute (zero descriptor sets).
+#   nab-vulkan      idiomatic Vulkan 1.3: a 1.3 device with descriptor sets per texture / material
+#                   and per-kernel storage descriptor sets (read-only inputs marked NonWritable).
 set(nab_vulkan_sources
 	backend.cpp
 	binding_changes.cpp
@@ -68,6 +66,7 @@ nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY fsMasked STAGE frag
 nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY csCull   STAGE compute  SYMBOL bistro_cs_cull)
 foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
+	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel}Bda STAGE compute SYMBOL kernel_${kernel}Bda)
 endforeach()
 # NAB_VK14 entry points
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsPointer         STAGE vertex   SYMBOL drawcalls_vs_pointer)

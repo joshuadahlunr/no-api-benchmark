@@ -1,18 +1,18 @@
-// Raw WebGPU bindings for binding_changes: the object as a uniform at a dynamic offset per draw
-// (drawcalls' native path, @group(0) @binding(1)), a bind group per texture in group 1, and the
-// pipeline's index as override constant 0.
+// Raw WebGPU bindings for binding_changes: the object buffer in group 0 (bound once, indexed by
+// firstInstance via instance_index -- core WebGPU's zero-rebind per-draw object lookup), a bind
+// group per texture in group 1, and the pipeline's index as override constant 0.
 
 import drawcalls_common;
 import nab_common;
 
-[[vk::binding(1, 0)]] ConstantBuffer<Object> object;
+[[vk::binding(0, 0)]] StructuredBuffer<Object> objects;
 [[vk::binding(0, 1)]] Texture2D<float4> tex;
 [[vk::binding(1, 1)]] SamplerState samp;
 [vk::constant_id(0)] const uint kPipeline = 0;
 
 [shader("vertex")]
-DrawcallsVaryings vsMain(float2 corner : POSITION) {
-	return drawcallsVertex(object, corner);
+DrawcallsVaryings vsMain(float2 corner : POSITION, uint instance : SV_VulkanInstanceID) {
+	return drawcallsVertex(objects[instance], corner);
 }
 
 [shader("fragment")]

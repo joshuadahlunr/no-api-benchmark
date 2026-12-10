@@ -66,10 +66,9 @@ static_assert(sizeof(PostPush) == 64);
 
 constexpr uint32_t kBloomLevels = 6;
 
-// How a pipeline takes its vertices, and its depth: tested and written (less), tested only (less or
-// equal, the sky at depth 1), or no depth buffer
+// How a pipeline takes its vertices, and whether it attaches a depth buffer
 enum class Vertices { full, position, none };
-enum class DepthMode { write, sky, none };
+enum class DepthMode { write, none };
 
 // KTX2 names its formats by VkFormat; lvk's BC formats are the ones mapped
 lvk::Format lvk_format(uint32_t vk_format) {
@@ -113,6 +112,8 @@ public:
 	Sponza(Context& ctx, const Params& params, sponza::RasterScene which) : ctx_(ctx), cfg_(sponza::parse(params, which)), frames_(ctx) {
 		gpu_driven_ = which == sponza::RasterScene::bistro && bistro::parse_variant(params) == bistro::Variant::gpu;
 		cpu_culled_ = which == sponza::RasterScene::bistro && !gpu_driven_;
+		if(cfg_.samples > 1 && !(ctx_.ctx->getFramebufferMSAABitMask() & cfg_.samples))
+			throw Unsupported(std::format("device does not support {}x MSAA", cfg_.samples));
 		auto [scene, constants, sky] = sponza::load(which, cfg_);
 		draws_ = scene.draws;
 		opaque_ = scene.opaque_draws;
@@ -120,6 +121,7 @@ public:
 		for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
 
 		lvk::Result result;
+		std::vector<lvk::TextureHandle> need_mips;
 		for(auto& t: scene.textures) {
 			if(t.compressed()) {
 				const lvk::Format format = lvk_format(t.vk_format);
@@ -132,10 +134,17 @@ public:
 				check(result, "createTexture");
 				continue;
 			}
+			const uint32_t mips = scene::mip_count(t.width, t.height);
 			textures_.push_back(ctx_.ctx->createTexture({.format = lvk::Format_RGBA_UN8, .dimensions = {t.width, t.height, 1},
-				.usage = lvk::TextureUsageBits_Sampled, .numMipLevels = scene::mip_count(t.width, t.height), .data = t.rgba.data(),
-				.generateMipmaps = true}, "nab sponza texture", &result));
+				.usage = lvk::TextureUsageBits_Sampled, .numMipLevels = mips, .data = t.rgba.data(),
+				.generateMipmaps = false}, "nab sponza texture", &result));
 			check(result, "createTexture");
+			if(mips > 1) need_mips.push_back(textures_.back());
+		}
+		if(!need_mips.empty()) {
+			auto& cmd = ctx_.ctx->acquireCommandBuffer();
+			for(lvk::TextureHandle t: need_mips) cmd.cmdGenerateMipmap(t);
+			ctx_.ctx->wait(ctx_.ctx->submit(cmd));
 		}
 		// The shaders name textures by lvk's bindless index
 		for(auto& m: scene.materials) {
@@ -156,7 +165,7 @@ public:
 			.usage = lvk::TextureUsageBits_Attachment}, "nab shadow depth", &result);
 		check(result, "createTexture");
 		color_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_UN8, .dimensions = {cfg_.width, cfg_.height, 1},
-			.usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled}, "nab target", &result);
+			.usage = lvk::TextureUsageBits_Attachment}, "nab target", &result);
 		check(result, "createTexture");
 		depth_ = ctx_.ctx->createTexture({.format = lvk::Format_Z_F32, .dimensions = {cfg_.width, cfg_.height, 1},
 			.numSamples = cfg_.samples, .usage = lvk::TextureUsageBits_Attachment}, "nab depth", &result);
@@ -202,11 +211,8 @@ public:
 			.wrapU = lvk::SamplerWrap_Clamp, .wrapV = lvk::SamplerWrap_Clamp, .wrapW = lvk::SamplerWrap_Clamp}, &result);
 		check(result, "createSampler");
 
-		vs_ = ctx_.shader(sponza_vsMain, sizeof sponza_vsMain, lvk::Stage_Vert);
 		vs_shadow_ = ctx_.shader(sponza_vsShadow, sizeof sponza_vsShadow, lvk::Stage_Vert);
 		fs_shadow_ = ctx_.shader(sponza_fsShadow, sizeof sponza_fsShadow, lvk::Stage_Frag);
-		fs_opaque_ = ctx_.shader(sponza_fsOpaque, sizeof sponza_fsOpaque, lvk::Stage_Frag);
-		fs_masked_ = ctx_.shader(sponza_fsMasked, sizeof sponza_fsMasked, lvk::Stage_Frag);
 		vs_fullscreen_ = ctx_.shader(sponza_vsFullscreen, sizeof sponza_vsFullscreen, lvk::Stage_Vert);
 		fs_sky_ = ctx_.shader(sponza_fsSky, sizeof sponza_fsSky, lvk::Stage_Frag);
 		post_vs_ = ctx_.shader(post_vsFullscreen, sizeof post_vsFullscreen, lvk::Stage_Vert);
@@ -215,8 +221,13 @@ public:
 		post_fs_down_ = ctx_.shader(post_fsBloomDown, sizeof post_fsBloomDown, lvk::Stage_Frag);
 		post_fs_up_ = ctx_.shader(post_fsBloomUp, sizeof post_fsBloomUp, lvk::Stage_Frag);
 		shadow_pipeline_ = pipeline(vs_shadow_, fs_shadow_, Vertices::position, lvk::Format_RGBA_UN8);
-		opaque_pipeline_ = pipeline(vs_, fs_opaque_, Vertices::full, lvk::Format_RGBA_F16, DepthMode::write, cfg_.samples, 2);
-		masked_pipeline_ = pipeline(vs_, fs_masked_, Vertices::full, lvk::Format_RGBA_F16, DepthMode::write, cfg_.samples, 2);
+		if(!gpu_driven_) {
+			vs_ = ctx_.shader(sponza_vsMain, sizeof sponza_vsMain, lvk::Stage_Vert);
+			fs_opaque_ = ctx_.shader(sponza_fsOpaque, sizeof sponza_fsOpaque, lvk::Stage_Frag);
+			fs_masked_ = ctx_.shader(sponza_fsMasked, sizeof sponza_fsMasked, lvk::Stage_Frag);
+			opaque_pipeline_ = pipeline(vs_, fs_opaque_, Vertices::full, lvk::Format_RGBA_F16, DepthMode::write, cfg_.samples, 2);
+			masked_pipeline_ = pipeline(vs_, fs_masked_, Vertices::full, lvk::Format_RGBA_F16, DepthMode::write, cfg_.samples, 2);
+		}
 		sky_pipeline_ = pipeline(vs_fullscreen_, fs_sky_, Vertices::none, lvk::Format_RGBA_F16, DepthMode::write, cfg_.samples, 2);
 		gtao_pipeline_ = pipeline(post_vs_, post_fs_gtao_, Vertices::none, lvk::Format_RGBA_UN8, DepthMode::none);
 		down_pipeline_ = pipeline(post_vs_, post_fs_down_, Vertices::none, lvk::Format_RGBA_F16, DepthMode::none);
@@ -236,61 +247,80 @@ public:
 		if(cpu_culled_) bistro::cull_cpu(frame_constants_, draws_, shadow_list_, main_list_);
 		auto& cmd = frames_.begin();
 		Push push = push_;
+		auto draw_indirect = [&](lvk::BufferHandle buf, uint32_t count) {
+			for(uint32_t offset = 0; offset < count; offset += ctx_.max_draw_indirect_count) {
+				uint32_t chunk = std::min(ctx_.max_draw_indirect_count, count - offset);
+				cmd.cmdDrawIndexedIndirect(buf, (size_t)offset * sizeof(bistro::DrawArgs), chunk, sizeof(bistro::DrawArgs));
+			}
+		};
 
-		lvk::BufferHandle args[3] = {shadow_args_, opaque_args_, masked_args_};
 		if(gpu_driven_) {
-			// Waits for last frame's draws to have read the arguments: lvk's barrier covers the vertex stage, and the indirect read before it
+			// WAR against last frame's indirect reads, then RAW into this frame's indirect reads
+			cmd.cmdBarrier({
+				.srcStages = lvk::PipelineStageBits_DrawIndirect,
+				.srcAccess = 0,
+				.dstStages = lvk::PipelineStageBits_Compute,
+				.dstAccess = 0,
+			});
 			cmd.cmdBindComputePipeline(cull_pipeline_);
 			cmd.cmdPushConstants(cull_push_);
-			cmd.cmdDispatch({cull_groups_, 1, 1}, {.buffers = {args, 3}});
+			cmd.cmdDispatch({cull_groups_, 1, 1});
+			cmd.cmdBarrier({
+				.srcStages = lvk::PipelineStageBits_Compute,
+				.srcAccess = lvk::AccessBits_ShaderWrite,
+				.dstStages = lvk::PipelineStageBits_DrawIndirect,
+				.dstAccess = lvk::AccessBits_IndirectRead,
+			});
 		}
-		begin(cmd, shadow_color_, shadow_depth_, cfg_.shadow_size, cfg_.shadow_size, {1, 1, 1, 1},
-			gpu_driven_ ? lvk::Dependencies{.buffers = {args, 3}} : lvk::Dependencies{});
+		begin(cmd, shadow_color_, shadow_depth_, {1, 1, 1, 1}, {});
 		cmd.cmdBindRenderPipeline(shadow_pipeline_);
 		cmd.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
 		cmd.cmdBindVertexBuffer(0, vertices_);
 		cmd.cmdBindIndexBuffer(indices_, lvk::IndexFormat_UI32);
 		cmd.cmdPushConstants(push);
-		if(gpu_driven_) cmd.cmdDrawIndexedIndirect(shadow_args_, 0, (uint32_t)draws_.size(), sizeof(bistro::DrawArgs));
+		if(gpu_driven_) draw_indirect(shadow_args_, (uint32_t)draws_.size());
 		else
 			for(uint32_t i: shadow_list_) cmd.cmdDrawIndexed(draws_[i].index_count, 1, draws_[i].first_index, draws_[i].vertex_offset, 0);
 		cmd.cmdEndRendering();
 
 		lvk::TextureHandle shadow = shadow_color_;
-		if(cfg_.samples > 1) begin(cmd, hdr_msaa_, depth_, cfg_.width, cfg_.height, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, hdr_, ambient_msaa_, ambient_);
-		else begin(cmd, hdr_, depth_, cfg_.width, cfg_.height, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, {}, ambient_, {});
+		if(cfg_.samples > 1) begin(cmd, hdr_msaa_, depth_, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, hdr_, ambient_msaa_, ambient_);
+		else begin(cmd, hdr_, depth_, {0, 0, 0, 1}, {.sampledImages = {&shadow, 1}}, {}, ambient_, {});
 		cmd.cmdBindRenderPipeline(gpu_driven_ ? gd_opaque_ : opaque_pipeline_);
 		cmd.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
-		cmd.cmdBindVertexBuffer(0, vertices_);
-		cmd.cmdBindIndexBuffer(indices_, lvk::IndexFormat_UI32);
 		if(gpu_driven_) {
 			cmd.cmdPushConstants(gd_push_);
-			cmd.cmdDrawIndexedIndirect(opaque_args_, 0, opaque_, sizeof(bistro::DrawArgs));
+			draw_indirect(opaque_args_, opaque_);
 			cmd.cmdBindRenderPipeline(gd_masked_);
-			cmd.cmdDrawIndexedIndirect(masked_args_, 0, (uint32_t)draws_.size() - opaque_, sizeof(bistro::DrawArgs));
-		}
-		uint32_t bound = UINT32_MAX;
-		bool masked = false;
-		for(uint32_t i: gpu_driven_ ? std::span<const uint32_t>() : std::span<const uint32_t>(main_list_)) {
-			const auto& d = draws_[i];
-			if(!masked && i >= opaque_) cmd.cmdBindRenderPipeline(masked_pipeline_), masked = true;
-			if(d.material != bound) {
-				push.material = d.material;
-				cmd.cmdPushConstants(push);
-				bound = d.material;
+			draw_indirect(masked_args_, (uint32_t)draws_.size() - opaque_);
+		} else {
+			uint32_t bound = UINT32_MAX;
+			bool masked = false;
+			for(uint32_t i: main_list_) {
+				const auto& d = draws_[i];
+				if(!masked && i >= opaque_) cmd.cmdBindRenderPipeline(masked_pipeline_), masked = true;
+				if(d.material != bound) {
+					if(bound == UINT32_MAX) {
+						push.material = d.material;
+						cmd.cmdPushConstants(push);
+					} else {
+						cmd.cmdPushConstants(d.material, offsetof(Push, material));
+					}
+					bound = d.material;
+				}
+				cmd.cmdDrawIndexed(d.index_count, 1, d.first_index, d.vertex_offset, 0);
 			}
-			cmd.cmdDrawIndexed(d.index_count, 1, d.first_index, d.vertex_offset, 0);
 		}
 		// The sky behind everything
 		cmd.cmdBindRenderPipeline(sky_pipeline_);
 		cmd.cmdBindDepthState({.compareOp = lvk::CompareOp_LessEqual, .isDepthWriteEnabled = false});
-		cmd.cmdPushConstants(push_);
+		if(gpu_driven_) cmd.cmdPushConstants(push_);
 		cmd.cmdDraw(3);
 		cmd.cmdEndRendering();
 
-		// GTAO, the bloom chains, the composite: a fullscreen triangle each, its inputs its dependencies
+		// GTAO, the bloom chains, the composite: a fullscreen triangle each, transitioning only newly written inputs
 		for(auto& p: post_passes_) {
-			begin(cmd, p.target, {}, p.width, p.height, {0, 0, 0, 1}, {.sampledImages = {p.inputs.data(), p.input_count}});
+			begin(cmd, p.target, {}, {0, 0, 0, 1}, {.sampledImages = {p.inputs.data(), p.input_count}}, {}, {}, {}, false);
 			cmd.cmdBindRenderPipeline(p.pipeline);
 			cmd.cmdPushConstants(p.push);
 			cmd.cmdDraw(3);
@@ -308,31 +338,35 @@ public:
 
 private:
 	// The passes after the main one, in order: GTAO, the bloom down chain, back up, the composite. An
-	// input a pass doesn't read names the sky, which no pass renders to.
+	// input a pass doesn't read names the sky, which no pass renders to. Only inputs that have not
+	// already been transitioned to SHADER_READ_ONLY_OPTIMAL this frame are listed in `deps`, avoiding
+	// redundant same-layout barriers in lvk's transitionLayout().
 	void make_post_passes() {
-		auto pass = [&](lvk::RenderPipelineHandle pipeline, std::vector<lvk::TextureHandle> inputs, lvk::TextureHandle target, uint32_t width,
-			uint32_t height, float tx = 0, float ty = 0) {
-			PostPass p{pipeline, target, width, height, {}, (uint32_t)inputs.size(),
+		auto pass = [&](lvk::RenderPipelineHandle pipeline, std::vector<lvk::TextureHandle> inputs, std::vector<lvk::TextureHandle> deps,
+			lvk::TextureHandle target, uint32_t width, uint32_t height, float tx = 0, float ty = 0) {
+			PostPass p{pipeline, target, width, height, {}, (uint32_t)deps.size(),
 				{.frame = ctx_.ctx->gpuAddress(constants_), .linear_sampler = post_sampler_.index(), .params = {tx, ty, float(width), float(height)}}};
 			for(uint32_t k = 0; k < 4; ++k) {
 				lvk::TextureHandle input = k < inputs.size() ? inputs[k] : lvk::TextureHandle(sky_);
 				p.push.inputs[k] = input.index();
-				if(k < inputs.size()) p.inputs[k] = input;
+				if(k < deps.size()) p.inputs[k] = deps[k];
 			}
 			post_passes_.push_back(p);
 		};
-		pass(gtao_pipeline_, {ambient_}, ao_, cfg_.width, cfg_.height);
+		pass(gtao_pipeline_, {ambient_}, {ambient_}, ao_, cfg_.width, cfg_.height);
 		for(uint32_t i = 0; i < kBloomLevels; ++i) {
 			const uint32_t sw = i ? bloom_size_[i - 1][0] : cfg_.width, sh = i ? bloom_size_[i - 1][1] : cfg_.height;
-			pass(down_pipeline_, {i ? lvk::TextureHandle(bloom_down_[i - 1]) : lvk::TextureHandle(hdr_)}, bloom_down_[i], bloom_size_[i][0], bloom_size_[i][1],
-				1.0f / sw, 1.0f / sh);
+			lvk::TextureHandle src = i ? lvk::TextureHandle(bloom_down_[i - 1]) : lvk::TextureHandle(hdr_);
+			pass(down_pipeline_, {src}, {src}, bloom_down_[i], bloom_size_[i][0], bloom_size_[i][1], 1.0f / sw, 1.0f / sh);
 		}
 		for(uint32_t i = kBloomLevels - 1; i-- > 0;) {
+			// bloom_down_[i] was already transitioned when downsampled into bloom_down_[i + 1]; only `below` is newly written
 			lvk::TextureHandle below = i + 2 < kBloomLevels ? lvk::TextureHandle(bloom_up_[i + 1]) : lvk::TextureHandle(bloom_down_[i + 1]);
-			pass(up_pipeline_, {bloom_down_[i], below}, bloom_up_[i], bloom_size_[i][0], bloom_size_[i][1],
+			pass(up_pipeline_, {bloom_down_[i], below}, {below}, bloom_up_[i], bloom_size_[i][0], bloom_size_[i][1],
 				1.0f / bloom_size_[i + 1][0], 1.0f / bloom_size_[i + 1][1]);
 		}
-		pass(composite_pipeline_, {hdr_, ambient_, ao_, bloom_up_[0]}, color_, cfg_.width, cfg_.height);
+		// hdr_ and ambient_ were already transitioned by bloom_down_[0] and gtao; only ao_ and bloom_up_[0] are newly written
+		pass(composite_pipeline_, {hdr_, ambient_, ao_, bloom_up_[0]}, {ao_, bloom_up_[0]}, color_, cfg_.width, cfg_.height);
 	}
 
 	void make_gpu_driven(const scene::Scene& scene) {
@@ -363,12 +397,13 @@ private:
 	}
 
 	// With `resolve`, the color is multisampled and averaged into it at the end; color1 is a second target, resolved into resolve1
-	static void begin(lvk::ICommandBuffer& cmd, lvk::TextureHandle color, lvk::TextureHandle depth, uint32_t width, uint32_t height,
+	static void begin(lvk::ICommandBuffer& cmd, lvk::TextureHandle color, lvk::TextureHandle depth,
 		std::array<float, 4> clear, const lvk::Dependencies& deps, lvk::TextureHandle resolve = {}, lvk::TextureHandle color1 = {},
-		lvk::TextureHandle resolve1 = {}) {
+		lvk::TextureHandle resolve1 = {}, bool clear_color = true) {
 		lvk::RenderPass pass;
 		for(int k = 0; k < (color1.valid() ? 2 : 1); ++k)
-			pass.color[k] = {.loadOp = lvk::LoadOp_Clear, .storeOp = resolve.valid() ? lvk::StoreOp_DontCare : lvk::StoreOp_Store,
+			pass.color[k] = {.loadOp = clear_color ? lvk::LoadOp_Clear : lvk::LoadOp_DontCare,
+				.storeOp = resolve.valid() ? lvk::StoreOp_DontCare : lvk::StoreOp_Store,
 				.clearColor = {.float32 = {clear[0], clear[1], clear[2], clear[3]}}};
 		pass.depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearDepth = 1.0f};
 		lvk::Framebuffer fb;
@@ -378,8 +413,6 @@ private:
 		fb.color[1].resolveTexture = resolve1;
 		fb.depthStencil.texture = depth;
 		cmd.cmdBeginRendering(pass, fb, deps);
-		cmd.cmdBindViewport({0, 0, (float)width, (float)height, 0, 1});
-		cmd.cmdBindScissorRect({0, 0, width, height});
 	}
 
 	lvk::Holder<lvk::RenderPipelineHandle> pipeline(lvk::ShaderModuleHandle vs, lvk::ShaderModuleHandle fs, Vertices vertices = Vertices::full,

@@ -17,7 +17,7 @@ struct PostRoot : IGpuLoadable {
 		var from = GpuReader(at);
 		PostRoot r;
 		r.frame = from.next<GpuPtr<SceneFrame> >();
-		from.next<uint2>();  // padding, so the vectors below sit 16 bytes apart as in C++
+		from.skip(8);  // padding, so the vectors below sit 16 bytes apart as in C++
 		r.inputs = from.next<uint4>();
 		r.params = from.next<float4>();
 		return r;
@@ -30,7 +30,7 @@ GpuSamplerDesc linearClampSampler() {
 
 struct HeapPostInputs : IPostInputs {
 	PostRoot root;
-	float4 sample(uint which, float2 uv) { return gpuSample(root.inputs[which], gpuGetSamplerIndex(linearClampSampler()), float3(uv, 0.0), 0u, 0.0); }
+	float4 sample(uint which, float2 uv) { return gpuSample2D(root.inputs[which], gpuGetSamplerIndex(linearClampSampler()), uv); }
 	float4 params() { return root.params; }
 }
 
@@ -40,7 +40,7 @@ HeapPostInputs postInputs() {
 	return p;
 }
 
-float4 postGtaoPass(float2 ndc) { let p = postInputs(); return postGtao(p, *p.root.frame, sceneTextureUv(ndc)); }
+float4 postGtaoPass(float2 ndc) { let p = postInputs(); return postGtao(p, loadPostFrame(p.root.frame), sceneTextureUv(ndc)); }
 float4 postBloomDownPass(float2 ndc) { let p = postInputs(); return postBloomDown(p, sceneTextureUv(ndc)); }
 float4 postBloomUpPass(float2 ndc) { let p = postInputs(); return postBloomUp(p, sceneTextureUv(ndc)); }
-float4 postCompositePass(float2 ndc) { let p = postInputs(); return postComposite(p, *p.root.frame, sceneTextureUv(ndc)); }
+float4 postCompositePass(float2 ndc) { let p = postInputs(); return postComposite(p, loadPostFrame(p.root.frame), sceneTextureUv(ndc)); }

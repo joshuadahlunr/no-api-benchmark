@@ -38,25 +38,11 @@ T* check(T* object, const char* what) {
 // Throws on errors NoGraphicsAPI reported through its error callback since the last call
 void check_errors(const char* where);
 
-struct Buffer {
-	gpu::GpuRange range{};
-	template<typename T = void>
-	T* gpu() const { return static_cast<T*>(range.gpu); }
-};
-
-template<typename T>
-struct Mapped {
-	gpu::GpuCpuRange<T> range{};
-	T* cpu() const { return range.cpu; }
-	T* gpu() const { return range.gpu; }
-	gpu::GpuRange gpu_range() const { return gpu::gpu_range(range); }
-};
-
 // Suballocates GPU heaps of one memory type in chunks, the way NoGraphicsAPI leaves allocation to the
-// application. Allocations are 16-byte aligned (256 for anything indirect or index data might use).
-// Freed only all at once, with the pool. cpu_visible memory is device-local and host-visible, which
-// without resizable BAR (NVIDIA's default on Linux) is a 256 MiB heap for the whole process, so its
-// chunks are small; chunk 0 picks the default for the memory type, 1 sizes each heap to its allocation.
+// application. Allocations are aligned against the heap's GPU address (256 by default for indirect or
+// index data). Freed only all at once, with the pool. cpu_visible memory is device-local and
+// host-visible, which without resizable BAR is a 256 MiB heap for the whole process, so its chunks
+// stay small; chunk 0 picks the default for the memory type, 1 sizes each heap to its allocation.
 class HeapPool {
 public:
 	HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk = 0);
@@ -114,8 +100,11 @@ public:
 	Context& operator=(const Context&) = delete;
 
 	gpu::Device* device = nullptr;
-	DeviceInfo info;
-	double timestamp_ns = 1.0;
+	double timestamp_ns = 0.0;
+	uint64_t timestamp_mask = 0;
+
+	// Populated lazily so querying physical device driver info does not inflate startup.backend_ns
+	DeviceInfo device_info() const;
 
 	gpu::TextureDescriptorHeap* texture_heap = nullptr;
 	gpu::SamplerDescriptorHeap* sampler_heap = nullptr;
@@ -141,13 +130,36 @@ public:
 	// RGBA8 contents of mip 0 of a texture created with transfer_source; waits
 	nab::Image read_texture(gpu::Texture* texture, uint32_t width, uint32_t height);
 
-	// The command buffer state every recording starts with: both descriptor heaps bound
+	// The command buffer state textured tests start with: both descriptor heaps bound
 	void bind_heaps(gpu::CommandBuffer* commands);
 
 	gpu::PSO* compute_pso(std::span<const unsigned char> spirv, const char* entry);
 
 private:
 	gpu::CommandPool* pool_ = nullptr;
+	std::string device_name_;
+	bool mesh_shaders_ = false;
+	mutable bool described_ = false;
+	mutable DeviceInfo info_;
+};
+
+// Batches setup uploads onto one UploadQueue so tests do not create/wait/destroy an UploadQueue per resource
+class Uploader {
+public:
+	explicit Uploader(Context& ctx, uint64_t capacity = 32ull << 20);
+	~Uploader();
+	Uploader(const Uploader&) = delete;
+	Uploader& operator=(const Uploader&) = delete;
+
+	void buffer(gpu::GpuRange destination, const void* data, uint64_t bytes);
+	// Texture must already have been initialized via gpu::initialize_texture before enqueueing
+	void texture(gpu::Texture* texture, const gpu::TextureDesc& desc, std::span<const std::vector<uint8_t>> levels);
+	void finish();
+
+private:
+	struct Impl;
+	Context& ctx_;
+	Impl* impl_ = nullptr;
 };
 
 // Embedded SPIR-V (shaders/*.h from nab_slang_spirv_nga)
@@ -162,12 +174,12 @@ class Frames {
 public:
 	static constexpr uint32_t kInFlight = 2;
 
-	explicit Frames(Context& ctx, bool timestamps = true);
+	explicit Frames(Context& ctx, bool timestamps = true, bool bind_heaps = false);
 	~Frames();
 
-	// Outside the timed region: waits for the slot frame `index` uses, collecting its GPU time, and resets its pool
+	// Outside the timed region: waits for the slot frame `index` uses, collecting its GPU time
 	void acquire(uint64_t index, std::vector<GpuSample>& out);
-	// Inside it: begins a command buffer with the heaps bound and writes the first timestamp
+	// Inside it: resets the slot's command pool, begins recording (binding heaps if requested) and writes the first timestamp
 	gpu::CommandBuffer* begin();
 	void submit();
 	std::vector<GpuSample> drain();
@@ -185,6 +197,7 @@ private:
 
 	Context& ctx_;
 	bool timestamps_;
+	bool bind_heaps_;
 	std::array<Slot, kInFlight> slots_{};
 	uint32_t current_ = 0;
 	gpu::CommandBuffer* commands_ = nullptr;

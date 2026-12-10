@@ -5,8 +5,9 @@
 // a texture is placed by a TextureAllocator in one TextureHeap (create_texture) with its sampled
 // descriptor written to a heap slot (what sampling it takes), then freed (destroy_texture). The heaps
 // are made once at setup. Nothing is submitted.
-// transfer: the utility UploadQueue for uploads (copy into its staging ring, copy_memory, wait), made
-// once; readback is copy_memory into a readback heap made once, a wait, and a memcpy.
+// transfer: symmetric reusable staging heap (cpu_visible for upload, readback for readback) +
+// copy_memory + single barrier + wait, avoiding UploadQueue's extra pre-copy all_commands barrier and
+// semaphore queries (falling back to UploadQueue only when bytes exceeds 64 MiB).
 
 #include "tests.h"
 
@@ -31,12 +32,15 @@ public:
 	CreateDestroy(Context& ctx, const Params& params) : ctx_(ctx), cfg_(create_destroy::parse(params)) {
 		allocations_.resize(cfg_.count);
 		textures_.resize(cfg_.count);
-		desc_ = {.extent = {cfg_.edge, cfg_.edge, 1}, .format = gpu::Format::rgba8_unorm, .usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
+		desc_ = {.extent = {cfg_.edge, cfg_.edge, 1}, .format = gpu::Format::rgba8_unorm,
+			.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_source | gpu::TextureUsage::transfer_destination};
 		// One heap each, room for every resource of a frame twice over, suballocated by the utility allocators
 		if(cfg_.texture) {
 			slot_ = ctx_.texture_slots.allocate(cfg_.count);
 			const uint64_t align = gpu::get_device_caps(ctx_.device).texture_heap_alignment;
-			const uint64_t size = (gpu::get_texture_size_align(ctx_.device, desc_).size + align - 1) / align * align;
+			const gpu::SizeAlign sa = gpu::get_texture_size_align(ctx_.device, desc_);
+			if(!sa.size) fail("get_texture_size_align");
+			const uint64_t size = (sa.size + align - 1) / align * align;
 			texture_heap_ = gpu::create_texture_heap(ctx_.device, 2 * cfg_.count * size);
 			if(!texture_heap_.owner) fail("create_texture_heap");
 			texture_allocator_ = std::make_unique<gpu::TextureAllocator>(ctx_.device, texture_heap_, cfg_.count);
@@ -45,9 +49,16 @@ public:
 			if(!heap_.owner) fail("create_gpu_heap");
 			allocator_ = std::make_unique<gpu::HeapAllocator>(heap_.range, cfg_.count);
 		}
+		check_errors("create_destroy setup");
 	}
 
 	~CreateDestroy() override {
+		if(texture_allocator_)
+			for(auto& t: textures_)
+				if(t.texture) {
+					texture_allocator_->free(t);
+					t = {};
+				}
 		texture_allocator_.reset();
 		allocator_.reset();
 		if(texture_heap_.owner) gpu::destroy_texture_heap(texture_heap_);
@@ -64,7 +75,10 @@ public:
 				if(!textures_[i].texture) fail("TextureAllocator::allocate");
 				gpu::write_texture_descriptor(ctx_.texture_heap, slot_ + i, textures_[i].texture, gpu::TextureDescriptorType::sampled);
 			}
-			for(auto& t: textures_) texture_allocator_->free(t);
+			for(auto& t: textures_) {
+				texture_allocator_->free(t);
+				t = {};
+			}
 		} else {
 			for(auto& a: allocations_) {
 				a = allocator_->allocate(cfg_.bytes);
@@ -82,11 +96,9 @@ public:
 		auto data = create_destroy::pattern(cfg_);
 		std::vector<uint8_t> bytes((uint8_t*)data.data(), (uint8_t*)(data.data() + data.size()));
 		if(cfg_.texture) {
-			auto desc = desc_;
-			desc.usage = desc.usage | gpu::TextureUsage::transfer_source;
 			TexturePool pool(ctx_.device, 1);
-			gpu::Texture* t = pool.create(desc);
-			ctx_.upload_texture(t, desc, {&bytes, 1});
+			gpu::Texture* t = pool.create(desc_);
+			ctx_.upload_texture(t, desc_, {&bytes, 1});
 			auto out = ctx_.read_texture(t, cfg_.edge, cfg_.edge);
 			return words_image(out.rgba.data(), out.rgba.size());
 		}
@@ -112,16 +124,22 @@ private:
 
 class Transfer final : public Test {
 public:
+	static constexpr uint64_t kDirectUploadMax = 64ull << 20;
+
 	Transfer(Context& ctx, const Params& params) : ctx_(ctx), cfg_(transfer::parse(params)), host_(transfer::pattern(cfg_)), gpu_(ctx.device, gpu::MemoryType::gpu_only, 1) {
 		auto r = gpu_.allocate(cfg_.bytes);
 		device_ = {r.gpu, cfg_.bytes};
-		if(cfg_.upload) {
-			uploads_ = std::make_unique<gpu::UploadQueue>(ctx_.device, std::min<uint64_t>(cfg_.bytes, 64ull << 20));
+		if(cfg_.upload && cfg_.bytes > kDirectUploadMax) {
+			uploads_ = std::make_unique<gpu::UploadQueue>(ctx_.device, kDirectUploadMax);
 			if(!uploads_->valid()) fail("UploadQueue");
+		} else if(cfg_.upload) {
+			staging_ = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::cpu_visible);
+			if(!staging_.owner) fail("create_gpu_heap (staging)");
+			pool_ = check(gpu::create_command_pool(ctx_.device), "create_command_pool");
 		} else {
 			ctx_.upload(device_, host_.data(), cfg_.bytes);
-			readback_ = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::readback);
-			if(!readback_.owner) fail("create_gpu_heap (readback)");
+			staging_ = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::readback);
+			if(!staging_.owner) fail("create_gpu_heap (readback)");
 			pool_ = check(gpu::create_command_pool(ctx_.device), "create_command_pool");
 			std::fill(host_.begin(), host_.end(), 0u);
 		}
@@ -132,23 +150,32 @@ public:
 		ctx_.finish();
 		if(uploads_) uploads_->destroy();
 		if(pool_) gpu::destroy_command_pool(pool_);
-		if(readback_.owner) gpu::destroy_gpu_heap(readback_);
+		if(staging_.owner) gpu::destroy_gpu_heap(staging_);
 	}
 
 	FrameResult frame(uint64_t) override {
 		FrameResult result;
 		auto t0 = std::chrono::steady_clock::now();
-		if(cfg_.upload) {
+		if(uploads_) {
 			uploads_->upload_buffer(device_, {host_.data(), cfg_.bytes});
 			uploads_->wait();
+		} else if(cfg_.upload) {
+			std::memcpy(staging_.range.cpu, host_.data(), cfg_.bytes);
+			gpu::reset_command_pool(pool_);
+			gpu::CommandBuffer* c = check(gpu::begin_commands(pool_), "begin_commands");
+			gpu::copy_memory(c, {staging_.range.gpu, cfg_.bytes}, device_);
+			gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::all_commands,
+				gpu::Access::transfer_read | gpu::Access::shader_read);
+			gpu::end_commands(c);
+			ctx_.wait(ctx_.submit(c));
 		} else {
 			gpu::reset_command_pool(pool_);
-			gpu::CommandBuffer* c = gpu::begin_commands(pool_);
-			gpu::copy_memory(c, device_, gpu::gpu_range(readback_));
+			gpu::CommandBuffer* c = check(gpu::begin_commands(pool_), "begin_commands");
+			gpu::copy_memory(c, device_, {staging_.range.gpu, cfg_.bytes});
 			gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
 			gpu::end_commands(c);
 			ctx_.wait(ctx_.submit(c));
-			std::memcpy(host_.data(), readback_.range.cpu, cfg_.bytes);
+			std::memcpy(host_.data(), staging_.range.cpu, cfg_.bytes);
 		}
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -169,7 +196,7 @@ private:
 	HeapPool gpu_;
 	gpu::GpuRange device_{};
 	std::unique_ptr<gpu::UploadQueue> uploads_;
-	gpu::GpuHeap readback_{};
+	gpu::GpuHeap staging_{};
 	gpu::CommandPool* pool_ = nullptr;
 };
 

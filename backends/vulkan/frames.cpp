@@ -1,6 +1,7 @@
 #include "frames.h"
 
 #include <algorithm>
+#include <format>
 
 namespace nab::vk {
 
@@ -40,7 +41,7 @@ void Frames::collect(Slot& s, std::vector<GpuSample>& out) {
 	NAB_VK(vkResetFences(ctx_.device, 1, &s.fence));
 	if(timestamps_) {
 		uint64_t ts[2];
-		NAB_VK(vkGetQueryPoolResults(ctx_.device, s.queries, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT));
+		NAB_VK(vkGetQueryPoolResults(ctx_.device, s.queries, 0, 2, sizeof ts, ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
 		uint64_t ticks = ((ts[1] & ctx_.timestamp_mask) - (ts[0] & ctx_.timestamp_mask)) & ctx_.timestamp_mask;
 		out.push_back({s.frame, (double)ticks * ctx_.timestamp_period_ns});
 	}
@@ -68,7 +69,12 @@ VkCommandBuffer Frames::begin() {
 void Frames::submit() {
 	auto& s = *current_;
 	if(timestamps_) vkCmdWriteTimestamp2(s.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.queries, 1);
-	NAB_VK(vkEndCommandBuffer(s.cmd));
+	// Drivers cap how much one command buffer can hold (e.g. Mesa anv on 1M push-constant draws).
+	// That is a device limit rather than a bug, so report it as unsupported.
+	if(VkResult end = vkEndCommandBuffer(s.cmd); end == VK_ERROR_OUT_OF_DEVICE_MEMORY || end == VK_ERROR_OUT_OF_HOST_MEMORY)
+		throw Unsupported(std::format("driver cannot record frame in one command buffer (VkResult {})", (int)end));
+	else if(end != VK_SUCCESS)
+		fail(end, "vkEndCommandBuffer");
 	VkCommandBufferSubmitInfo cmd_info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = s.cmd};
 	VkSubmitInfo2 submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 1, .pCommandBufferInfos = &cmd_info};
 	NAB_VK(vkQueueSubmit2(ctx_.queue, 1, &submit, s.fence));

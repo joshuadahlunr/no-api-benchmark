@@ -2,10 +2,12 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
@@ -19,6 +21,23 @@
 namespace nab::wgpudev {
 
 namespace {
+
+#ifndef __EMSCRIPTEN__
+size_t cache_load(size_t key_size, const uint8_t* key, size_t value_size, uint8_t* value, void* userdata, void*) {
+	auto* cache = static_cast<BlobCache*>(userdata);
+	std::lock_guard lock(cache->mutex);
+	auto it = cache->entries.find(std::string(reinterpret_cast<const char*>(key), key_size));
+	if(it == cache->entries.end()) return 0;
+	if(value && value_size >= it->second.size()) std::memcpy(value, it->second.data(), it->second.size());
+	return it->second.size();
+}
+
+void cache_store(size_t key_size, const uint8_t* key, size_t value_size, const uint8_t* value, void* userdata, void*) {
+	auto* cache = static_cast<BlobCache*>(userdata);
+	std::lock_guard lock(cache->mutex);
+	cache->entries[std::string(reinterpret_cast<const char*>(key), key_size)].assign(value, value + value_size);
+}
+#endif
 
 std::string_view view(WGPUStringView s) {
 	if(!s.data) return {};
@@ -86,6 +105,7 @@ const char* adapter_type(WGPUAdapterType t) {
 Device create_device(const BackendOptions& options) {
 	Device out;
 	out.errors = std::make_unique<ErrorLog>();
+	out.cache = std::make_unique<BlobCache>();
 
 #ifdef __EMSCRIPTEN__
 	// The browser has no toggles: web/run.py starts Chrome with allow_unsafe_apis and timestamp_quantization off
@@ -119,7 +139,9 @@ Device create_device(const BackendOptions& options) {
 	WGPURequestAdapterOptions adapter_options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
 	adapter_options.featureLevel = WGPUFeatureLevel_Core;
 	adapter_options.powerPreference = WGPUPowerPreference_HighPerformance;
-#ifndef __EMSCRIPTEN__
+#if defined(__APPLE__)
+	adapter_options.backendType = WGPUBackendType_Metal;
+#elif !defined(__EMSCRIPTEN__)
 	adapter_options.backendType = WGPUBackendType_Vulkan;
 #endif
 	struct AdapterResult { WGPUAdapter adapter = nullptr; std::string message; } adapter_result;
@@ -160,7 +182,9 @@ Device create_device(const BackendOptions& options) {
 	info.vendor_id = adapter_info.vendorID;
 	info.device_id = adapter_info.deviceID;
 #ifndef __EMSCRIPTEN__
-	info.extra["dawn_backend"] = adapter_info.backendType == WGPUBackendType_Vulkan ? "vulkan" : "other";
+	info.extra["dawn_backend"] = adapter_info.backendType == WGPUBackendType_Vulkan ? "vulkan"
+		: adapter_info.backendType == WGPUBackendType_Metal ? "metal"
+		: adapter_info.backendType == WGPUBackendType_D3D12 ? "d3d12" : "other";
 #endif
 	info.extra["adapter_type"] = adapter_type(adapter_info.adapterType);
 	info.extra["adapter_vendor"] = std::string(view(adapter_info.vendor));
@@ -196,6 +220,12 @@ Device create_device(const BackendOptions& options) {
 	WGPUDawnTogglesDescriptor device_toggles = WGPU_DAWN_TOGGLES_DESCRIPTOR_INIT;
 	device_toggles.disabledToggleCount = std::size(device_disabled);
 	device_toggles.disabledToggles = device_disabled;
+	WGPUDawnCacheDeviceDescriptor cache_desc = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
+	cache_desc.dawnLoadCacheDataCallbackInfo.callback = cache_load;
+	cache_desc.dawnLoadCacheDataCallbackInfo.userdata1 = out.cache.get();
+	cache_desc.dawnStoreCacheDataCallbackInfo.callback = cache_store;
+	cache_desc.dawnStoreCacheDataCallbackInfo.userdata1 = out.cache.get();
+	device_toggles.chain.next = &cache_desc.chain;
 	device_desc.nextInChain = &device_toggles.chain;
 #endif
 	device_desc.requiredFeatureCount = features.size();
@@ -251,6 +281,7 @@ void destroy_device(Device& d) {
 	d.device = nullptr;
 	d.adapter = nullptr;
 	d.instance = nullptr;
+	d.cache.reset();
 }
 
 void check_errors(const Device& d) {

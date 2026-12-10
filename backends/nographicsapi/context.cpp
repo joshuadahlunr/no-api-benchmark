@@ -35,8 +35,14 @@ std::string take_errors() {
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
+std::string format_driver_version(uint32_t vendor, uint32_t raw) {
+	if(vendor == 0x10de)
+		return std::format("{}.{}.{}.{}", (raw >> 22) & 0x3ff, (raw >> 14) & 0xff, (raw >> 6) & 0xff, raw & 0x3f);
+	return std::format("{}.{}.{}", VK_API_VERSION_MAJOR(raw), VK_API_VERSION_MINOR(raw), VK_API_VERSION_PATCH(raw));
+}
+
 // NoGraphicsAPI reports its device's name only; the driver details come from Vulkan itself, read
-// from the physical device of that name through a separate instance
+// from the physical device of that name through a separate instance (lazily, outside startup timing)
 void describe(DeviceInfo& info, const char* name) {
 	info.api = "vulkan";
 	info.device_name = name;
@@ -57,7 +63,7 @@ void describe(DeviceInfo& info, const char* name) {
 		info.api_version = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion));
 		info.vendor_id = p.vendorID;
 		info.device_id = p.deviceID;
-		info.driver_version = std::to_string(p.driverVersion);
+		info.driver_version = format_driver_version(p.vendorID, p.driverVersion);
 		info.driver_name = driver.driverName;
 		info.driver_info = driver.driverInfo;
 		break;
@@ -80,7 +86,7 @@ void check_errors(const char* where) {
 // --- HeapPool -----------------------------------------------------------------------------------
 
 HeapPool::HeapPool(gpu::Device* device, gpu::MemoryType memory, uint64_t chunk)
-	: device_(device), memory_(memory), chunk_(chunk ? chunk : memory == gpu::MemoryType::cpu_visible ? 16ull << 20 : 256ull << 20) {}
+	: device_(device), memory_(memory), chunk_(chunk ? chunk : memory == gpu::MemoryType::cpu_visible ? 1ull << 20 : 16ull << 20) {}
 
 HeapPool::~HeapPool() {
 	for(auto& h: heaps_) gpu::destroy_gpu_heap(h);
@@ -88,14 +94,23 @@ HeapPool::~HeapPool() {
 
 gpu::GpuCpuRange<gpu::byte> HeapPool::allocate(uint64_t bytes, uint64_t alignment) {
 	bytes = std::max<uint64_t>(bytes, 16);
-	uint64_t offset = align_up(used_, alignment);
-	if(heaps_.empty() || offset + bytes > heaps_.back().range.size) {
-		heaps_.push_back(gpu::create_gpu_heap(device_, align_up(std::max(bytes, chunk_), 256), memory_));
+	alignment = std::max<uint64_t>(alignment, 16);
+	uint64_t offset = 0;
+	bool need_new = heaps_.empty();
+	if(!need_new) {
+		const uintptr_t base = reinterpret_cast<uintptr_t>(heaps_.back().range.gpu);
+		offset = align_up(base + used_, alignment) - base;
+		need_new = offset + bytes > heaps_.back().range.size;
+	}
+	if(need_new) {
+		const uint64_t heap_size = align_up(std::max(bytes + alignment, chunk_), 256);
+		heaps_.push_back(gpu::create_gpu_heap(device_, heap_size, memory_));
 		if(!heaps_.back().owner) {
 			heaps_.pop_back();
 			fail("create_gpu_heap");
 		}
-		offset = 0;
+		const uintptr_t base = reinterpret_cast<uintptr_t>(heaps_.back().range.gpu);
+		offset = align_up(base, alignment) - base;
 	}
 	auto& h = heaps_.back();
 	used_ = offset + bytes;
@@ -152,29 +167,45 @@ void SlotAllocator::release(uint32_t first, uint32_t count) {
 
 Context::Context(const BackendOptions& options) {
 	gpu::set_error_callback(on_error);
+	const char* prev_layers = std::getenv("VK_INSTANCE_LAYERS");
+	std::string saved_layers = prev_layers ? prev_layers : "";
 	if(options.validation) setenv("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation", 1);
-	gpu::DeviceInit init = gpu::create_device({.timestamp_query_count = 16});
-	if(init.error != gpu::Error::none || !init.device) fail("create_device");
+	gpu::DeviceInit init = gpu::create_device({.timestamp_query_count = 2});
+	if(options.validation) {
+		if(prev_layers) setenv("VK_INSTANCE_LAYERS", saved_layers.c_str(), 1);
+		else unsetenv("VK_INSTANCE_LAYERS");
+	}
+	if(init.error != gpu::Error::none || !init.device) {
+		gpu::set_error_callback(nullptr);
+		fail("create_device");
+	}
 	device = init.device;
-	const gpu::DeviceCaps& caps = gpu::get_device_caps(device);
-	if(!options.device.empty() && std::string(caps.device_name).find(options.device) == std::string::npos) {
-		const std::string name = caps.device_name;
+	try {
+		const gpu::DeviceCaps& caps = gpu::get_device_caps(device);
+		if(!options.device.empty() && std::string(caps.device_name).find(options.device) == std::string::npos) {
+			throw std::runtime_error(std::format("NoGraphicsAPI chose '{}', which does not match --device {}; it has no device selection", caps.device_name, options.device));
+		}
+		timestamp_ns = caps.timestamp_period_ns;
+		timestamp_mask = caps.timestamp_valid_bits == 0 ? 0ull
+			: (caps.timestamp_valid_bits >= 64 ? ~0ull : ((1ull << caps.timestamp_valid_bits) - 1));
+		device_name_ = caps.device_name;
+		mesh_shaders_ = caps.indirect_mesh_draw;
+
+		texture_heap = check(gpu::create_texture_descriptor_heap(device, kTextureSlots), "create_texture_descriptor_heap");
+		sampler_heap = check(gpu::create_sampler_descriptor_heap(device, kSamplerSlots), "create_sampler_descriptor_heap");
+		timeline = check(gpu::create_timeline_semaphore(device), "create_timeline_semaphore");
+		pool_ = check(gpu::create_command_pool(device), "create_command_pool");
+		check_errors("device setup");
+	} catch(...) {
+		if(pool_) gpu::destroy_command_pool(pool_);
+		if(timeline) gpu::destroy_timeline_semaphore(timeline);
+		if(sampler_heap) gpu::destroy_sampler_descriptor_heap(sampler_heap);
+		if(texture_heap) gpu::destroy_texture_descriptor_heap(texture_heap);
 		gpu::destroy_device(device);
 		device = nullptr;
-		throw std::runtime_error(std::format("NoGraphicsAPI chose '{}', which does not match --device {}; it has no device selection", name, options.device));
+		gpu::set_error_callback(nullptr);
+		throw;
 	}
-	timestamp_ns = caps.timestamp_period_ns;
-	describe(info, caps.device_name);
-	info.extra["framework"] = "nographicsapi";
-	info.extra["nga_version"] = NAB_NGA_VERSION;
-	info.extra["nga_patches"] = NAB_NGA_PATCHES;  // local patches, see cmake/nographicsapi.cmake
-	info.extra["mesh_shaders"] = caps.indirect_mesh_draw ? "yes" : "no";
-
-	texture_heap = check(gpu::create_texture_descriptor_heap(device, kTextureSlots), "create_texture_descriptor_heap");
-	sampler_heap = check(gpu::create_sampler_descriptor_heap(device, kSamplerSlots), "create_sampler_descriptor_heap");
-	timeline = check(gpu::create_timeline_semaphore(device), "create_timeline_semaphore");
-	pool_ = check(gpu::create_command_pool(device), "create_command_pool");
-	check_errors("device setup");
 }
 
 Context::~Context() {
@@ -185,6 +216,19 @@ Context::~Context() {
 	gpu::destroy_sampler_descriptor_heap(sampler_heap);
 	gpu::destroy_texture_descriptor_heap(texture_heap);
 	gpu::destroy_device(device);
+	gpu::set_error_callback(nullptr);
+}
+
+DeviceInfo Context::device_info() const {
+	if(!described_) {
+		describe(info_, device_name_.c_str());
+		info_.extra["framework"] = "nographicsapi";
+		info_.extra["nga_version"] = NAB_NGA_VERSION;
+		info_.extra["nga_patches"] = NAB_NGA_PATCHES;  // local patches, see cmake/nographicsapi.cmake
+		info_.extra["mesh_shaders"] = mesh_shaders_ ? "yes" : "no";
+		described_ = true;
+	}
+	return info_;
 }
 
 uint64_t Context::submit(gpu::CommandBuffer* commands) {
@@ -241,7 +285,10 @@ void Context::upload_texture(gpu::Texture* texture, const gpu::TextureDesc& desc
 std::vector<uint8_t> Context::read(gpu::GpuRange source) {
 	gpu::GpuHeap host = gpu::create_gpu_heap(device, align_up(source.size, 256), gpu::MemoryType::readback);
 	if(!host.owner) fail("create_gpu_heap (readback)");
-	run([&](gpu::CommandBuffer* c) { gpu::copy_memory(c, source, {host.range.gpu, source.size}); });
+	run([&](gpu::CommandBuffer* c) {
+		gpu::copy_memory(c, source, {host.range.gpu, source.size});
+		gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
+	});
 	std::vector<uint8_t> out(host.range.cpu, host.range.cpu + source.size);
 	gpu::destroy_gpu_heap(host);
 	return out;
@@ -251,7 +298,10 @@ nab::Image Context::read_texture(gpu::Texture* texture, uint32_t width, uint32_t
 	const uint64_t size = (uint64_t)width * height * 4;
 	gpu::GpuHeap host = gpu::create_gpu_heap(device, align_up(size, 256), gpu::MemoryType::readback);
 	if(!host.owner) fail("create_gpu_heap (readback)");
-	run([&](gpu::CommandBuffer* c) { gpu::copy_texture_to_memory(c, texture, {host.range.gpu, size}); });
+	run([&](gpu::CommandBuffer* c) {
+		gpu::copy_texture_to_memory(c, texture, {host.range.gpu, size});
+		gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
+	});
 	nab::Image out;
 	out.width = width;
 	out.height = height;
@@ -264,9 +314,48 @@ gpu::PSO* Context::compute_pso(std::span<const unsigned char> spirv, const char*
 	return check(gpu::create_compute_pso(device, stage(spirv, entry)), "create_compute_pso");
 }
 
+// --- Uploader -----------------------------------------------------------------------------------
+
+struct Uploader::Impl {
+	gpu::UploadQueue queue;
+	explicit Impl(gpu::Device* device, uint64_t capacity) : queue(device, capacity) {}
+};
+
+Uploader::Uploader(Context& ctx, uint64_t capacity) : ctx_(ctx) {
+	ctx_.finish();
+	impl_ = new Impl(ctx_.device, std::max<uint64_t>(align_up(capacity, 16), 1ull << 20));
+	if(!impl_->queue.valid()) {
+		delete impl_;
+		impl_ = nullptr;
+		fail("UploadQueue");
+	}
+}
+
+Uploader::~Uploader() {
+	if(impl_) {
+		impl_->queue.destroy();
+		delete impl_;
+	}
+}
+
+void Uploader::buffer(gpu::GpuRange destination, const void* data, uint64_t bytes) {
+	impl_->queue.upload_buffer({destination.gpu, bytes}, {data, bytes});
+}
+
+void Uploader::texture(gpu::Texture* texture, const gpu::TextureDesc& desc, std::span<const std::vector<uint8_t>> levels) {
+	for(uint32_t m = 0; m < levels.size(); ++m)
+		gpu::upload_texture(impl_->queue, texture, desc, {levels[m].data(), levels[m].size()}, {.mip_level = m});
+}
+
+void Uploader::finish() {
+	if(impl_) impl_->queue.wait();
+	check_errors("upload batch");
+}
+
 // --- Frames -------------------------------------------------------------------------------------
 
-Frames::Frames(Context& ctx, bool timestamps) : ctx_(ctx), timestamps_(timestamps && ctx.timestamp_ns > 0) {
+Frames::Frames(Context& ctx, bool timestamps, bool bind_heaps)
+	: ctx_(ctx), timestamps_(timestamps && ctx.timestamp_ns > 0.0 && ctx.timestamp_mask != 0), bind_heaps_(bind_heaps) {
 	for(auto& s: slots_) s.pool = check(gpu::create_command_pool(ctx_.device), "create_command_pool");
 }
 
@@ -278,7 +367,11 @@ Frames::~Frames() {
 void Frames::collect(Slot& s, std::vector<GpuSample>& out) {
 	ctx_.wait(s.value);
 	gpu::read_timestamps(s.pool);
-	if(timestamps_) out.push_back({s.frame, (double)(s.ts[1] - s.ts[0]) * ctx_.timestamp_ns});
+	if(timestamps_) {
+		const uint64_t mask = ctx_.timestamp_mask;
+		const uint64_t ticks = ((s.ts[1] & mask) - (s.ts[0] & mask)) & mask;
+		out.push_back({s.frame, (double)ticks * ctx_.timestamp_ns});
+	}
 	s.pending = false;
 }
 
@@ -286,15 +379,14 @@ void Frames::acquire(uint64_t index, std::vector<GpuSample>& out) {
 	current_ = (uint32_t)(index % kInFlight);
 	auto& s = slots_[current_];
 	if(s.pending) collect(s, out);
-	ctx_.wait(s.value);
-	gpu::reset_command_pool(s.pool);
 	s.frame = index;
 }
 
 gpu::CommandBuffer* Frames::begin() {
 	auto& s = slots_[current_];
-	commands_ = gpu::begin_commands(s.pool);
-	ctx_.bind_heaps(commands_);
+	gpu::reset_command_pool(s.pool);
+	commands_ = check(gpu::begin_commands(s.pool), "begin_commands");
+	if(bind_heaps_) ctx_.bind_heaps(commands_);
 	if(timestamps_) gpu::write_timestamp(commands_, &s.ts[0]);
 	return commands_;
 }

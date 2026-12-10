@@ -3,33 +3,90 @@
 #include <lvk/vulkan/VulkanClasses.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <stdexcept>
 
 namespace nab::lvkb {
 
+namespace {
+
+int device_rank(lvk::HWDeviceType type) {
+	switch(type) {
+	case lvk::HWDeviceType_Discrete: return 0;
+	case lvk::HWDeviceType_Integrated: return 1;
+	case lvk::HWDeviceType_External: return 2;
+	case lvk::HWDeviceType_Software: return 3;
+	}
+	return 4;
+}
+
+std::string format_driver_version(uint32_t vendor, uint32_t raw) {
+	if(vendor == 0x10de)
+		return std::format("{}.{}.{}.{}", (raw >> 22) & 0x3ff, (raw >> 14) & 0xff, (raw >> 6) & 0xff, raw & 0x3f);
+	return std::format("{}.{}.{}", VK_API_VERSION_MAJOR(raw), VK_API_VERSION_MINOR(raw), VK_API_VERSION_PATCH(raw));
+}
+
+void configure_minilog() {
+#if defined(LVK_WITH_MINILOG)
+	static const bool done = [] {
+		minilog::LogConfig cfg{};
+		cfg.logLevel = minilog::Warning;
+		cfg.logLevelPrintToConsole = (minilog::eLogLevel)(minilog::FatalError + 1);  // keep stdout clean for JSON
+		cfg.writeIntro = false;
+		cfg.writeOutro = false;
+		cfg.coloredConsole = false;
+		cfg.threadNames = false;
+		minilog::initialize(nullptr, cfg);
+		minilog::LogCallback cb{};
+		auto to_stderr = [](void*, const char* msg) {
+			if(msg && *msg) std::fprintf(stderr, "[lvk] %s%s", msg, msg[std::strlen(msg) - 1] == '\n' ? "" : "\n");
+		};
+		cb.funcs[minilog::Warning] = to_stderr;
+		cb.funcs[minilog::FatalError] = to_stderr;
+		minilog::callbackAdd(cb);
+		return true;
+	}();
+	(void)done;
+#endif
+}
+
+}  // namespace
+
 void check(const lvk::Result& result, const char* what) {
 	if(!result.isOk()) throw std::runtime_error(std::format("{} failed: {}", what, result.message ? result.message : "(no message)"));
 }
 
 Context::Context(const BackendOptions& options) {
+	configure_minilog();
 	lvk::ContextConfig config{
 		.enableValidation = options.validation,
 		.enableValidationGpuAV = false,
 		.enableValidationSync = false,
 		.generateSPIRVDebugInfo = false,
+		.maxStagingBufferSize = 256u * 1024u * 1024u,
 	};
 	auto vk = std::make_unique<lvk::VulkanContext>(config, nullptr);
 
 	lvk::HWDeviceDesc devices[16];
 	uint32_t count = vk->queryDevices(devices, 16);
 	int chosen = -1;
+	int best_rank = 100;
 	for(uint32_t i = 0; i < count; ++i) {
 		std::string name = devices[i].name;
-		if(!options.device.empty() ? name.find(options.device) != std::string::npos : devices[i].type != lvk::HWDeviceType_Software) {
+		if(!options.device.empty()) {
+			if(name.find(options.device) != std::string::npos) {
+				chosen = (int)i;
+				break;
+			}
+			continue;
+		}
+		if(devices[i].type == lvk::HWDeviceType_Software) continue;
+		int rank = device_rank(devices[i].type);
+		if(rank < best_rank) {
+			best_rank = rank;
 			chosen = (int)i;
-			break;
 		}
 	}
 	if(chosen < 0) throw std::runtime_error("lightweightvk: no matching device");
@@ -41,17 +98,25 @@ Context::Context(const BackendOptions& options) {
 
 	const auto& props = vk->getVkPhysicalDeviceProperties();
 	timestamp_ns = vk->getTimestampPeriodToMs() * 1e6;
+	max_draw_indirect_count = std::max(1u, props.limits.maxDrawIndirectCount);
+	{
+		uint32_t family_count = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(vk->getVkPhysicalDevice(), &family_count, nullptr);
+		std::vector<VkQueueFamilyProperties> families(family_count);
+		vkGetPhysicalDeviceQueueFamilyProperties(vk->getVkPhysicalDevice(), &family_count, families.data());
+		uint32_t bits = 0;
+		if(vk->deviceQueues_.graphicsQueueFamilyIndex < family_count)
+			bits = families[vk->deviceQueues_.graphicsQueueFamilyIndex].timestampValidBits;
+		timestamp_mask = bits == 0 ? 0ull : (bits >= 64 ? ~0ull : ((1ull << bits) - 1));
+	}
 	info.api = "vulkan";
 	info.api_version = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion));
 	info.device_name = props.deviceName;
 	info.vendor_id = props.vendorID;
 	info.device_id = props.deviceID;
-	info.driver_version = std::to_string(props.driverVersion);
-	VkPhysicalDeviceDriverProperties driver{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-	VkPhysicalDeviceProperties2 props2{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
-	vkGetPhysicalDeviceProperties2(vk->getVkPhysicalDevice(), &props2);
-	info.driver_name = driver.driverName;
-	info.driver_info = driver.driverInfo;
+	info.driver_version = format_driver_version(props.vendorID, props.driverVersion);
+	info.driver_name = vk->vkPhysicalDeviceDriverProperties_.driverName;
+	info.driver_info = vk->vkPhysicalDeviceDriverProperties_.driverInfo;
 	info.extra["framework"] = "lightweightvk";
 	info.extra["lvk_version"] = NAB_LVK_VERSION;
 	info.extra["lvk_patches"] = NAB_LVK_PATCHES;  // local patches, see cmake/lightweightvk.cmake
@@ -64,7 +129,7 @@ Context::~Context() {
 
 lvk::Holder<lvk::ShaderModuleHandle> Context::shader(const unsigned char* spirv, size_t size, lvk::ShaderStage stage) {
 	lvk::Result result;
-	auto module = ctx->createShaderModule(lvk::ShaderModuleDesc(spirv, size, stage, "nab"), &result);
+	auto module = ctx->createShaderModule(lvk::ShaderModuleDesc(spirv, size, stage, nullptr), &result);
 	check(result, "createShaderModule");
 	return module;
 }
@@ -94,7 +159,7 @@ std::vector<uint8_t> Context::read_buffer(lvk::BufferHandle buffer, size_t size)
 }
 
 nab::Image Context::read_texture(lvk::TextureHandle texture, uint32_t width, uint32_t height) {
-	finish();
+	ctx->wait({});
 	nab::Image out;
 	out.width = width;
 	out.height = height;
@@ -103,7 +168,7 @@ nab::Image Context::read_texture(lvk::TextureHandle texture, uint32_t width, uin
 	return out;
 }
 
-Frames::Frames(Context& ctx, bool timestamps) : ctx_(ctx), timestamps_(timestamps) {
+Frames::Frames(Context& ctx, bool timestamps) : ctx_(ctx), timestamps_(timestamps && ctx.timestamp_mask != 0 && ctx.timestamp_ns > 0.0) {
 	if(timestamps_)
 		for(auto& s: slots_) {
 			lvk::Result result;
@@ -119,7 +184,9 @@ void Frames::collect(Slot& s, std::vector<GpuSample>& out) {
 	if(timestamps_) {
 		uint64_t ts[2];
 		ctx_.ctx->getQueryPoolResults(s.queries, 0, 2, sizeof ts, ts, sizeof(uint64_t));
-		out.push_back({s.frame, (double)(ts[1] - ts[0]) * ctx_.timestamp_ns});
+		const uint64_t mask = ctx_.timestamp_mask;
+		const uint64_t ticks = ((ts[1] & mask) - (ts[0] & mask)) & mask;
+		out.push_back({s.frame, (double)ticks * ctx_.timestamp_ns});
 	}
 	s.pending = false;
 }

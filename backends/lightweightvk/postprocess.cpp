@@ -61,14 +61,15 @@ public:
 			lvk::Dependencies deps;
 			if(p > 0) deps.sampledImages = {&source, 1};
 			cmd.cmdBeginRendering(pass, fb, deps);
-			cmd.cmdBindViewport({0, 0, (float)cfg_.width, (float)cfg_.height, 0, 1});
-			cmd.cmdBindScissorRect({0, 0, cfg_.width, cfg_.height});
 			if(p == 0) {
 				cmd.cmdBindRenderPipeline(pattern_);
-			} else {
+			} else if(p == 1) {
 				cmd.cmdBindRenderPipeline(step_);
 				Push push{.texture = source.index(), .sampler = sampler_.index()};
 				cmd.cmdPushConstants(push);
+			} else {
+				uint32_t tex = source.index();
+				cmd.cmdPushConstants(tex, offsetof(Push, texture));
 			}
 			cmd.cmdDraw(3);
 			cmd.cmdEndRendering();

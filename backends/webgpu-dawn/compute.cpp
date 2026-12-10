@@ -1,12 +1,11 @@
 // Raw WebGPU (Dawn) compute tests: dispatch_chain and the kernels, from the shared dispatch list in
 // nab/tests/compute_plan.h.
 //
-// Written the way a WebGPU compute pipeline usually is: an explicit layout of four storage buffers
-// (group 0) and a uniform at a dynamic offset for the parameters (group 1), a bind group per distinct
-// binding configuration built at setup, and one compute pass per frame. WebGPU has no barriers: Dawn
-// synchronizes between every pair of dispatches that touch the same writable buffer on its own, so
-// a step's barrier_before has nothing to map to, and the independent dispatch_chain gets the same
-// barriers the dependent one does.
+// Written the way a WebGPU compute pipeline usually is: per-kernel explicit bind group layouts with
+// only the storage buffers the kernel reads (ReadOnlyStorage) or writes (Storage) in group 0 -- no
+// dummy bindings or spurious read-write hazards -- a dynamic-offset uniform buffer for parameters in
+// group 1, a bind group per distinct (layout, buffer assignment) built at setup, and one compute
+// pass per frame.
 
 #include "context.h"
 
@@ -36,10 +35,40 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
+#include <utility>
 
 namespace nab::dawn {
 
 namespace {
+
+enum class Access : uint8_t { None, Read, ReadWrite };
+using SlotLayout = std::array<Access, compute::kSlots>;
+
+SlotLayout kernel_slots(compute::Kernel k) {
+	using K = compute::Kernel;
+	using A = Access;
+	switch(k) {
+	case K::ChainDependent:
+	case K::ChainIndependent: return {A::ReadWrite, A::None, A::None, A::None};
+	case K::ReducePartial:
+	case K::SortHistogram: return {A::Read, A::ReadWrite, A::None, A::None};
+	case K::ReduceFinal: return {A::None, A::Read, A::ReadWrite, A::None};
+	case K::ScanBlock: return {A::Read, A::ReadWrite, A::ReadWrite, A::None};
+	case K::ScanBlockInPlace: return {A::None, A::ReadWrite, A::ReadWrite, A::None};
+	case K::ScanSums: return {A::None, A::None, A::ReadWrite, A::None};
+	case K::ScanAdd: return {A::None, A::ReadWrite, A::Read, A::None};
+	case K::SortScatter: return {A::Read, A::Read, A::None, A::ReadWrite};
+	case K::Sgemm:
+	case K::PathTrace:
+	case K::GptLogits: return {A::Read, A::Read, A::ReadWrite, A::None};
+	case K::GptEmbed:
+	case K::GptLayerNorm:
+	case K::GptMatmul:
+	case K::GptMatvec: return {A::Read, A::Read, A::Read, A::ReadWrite};
+	case K::GptAttention: return {A::Read, A::ReadWrite, A::None, A::None};
+	}
+	throw std::logic_error("unknown kernel");
+}
 
 WGPUStringView kernel_wgsl(compute::Kernel k) {
 	using K = compute::Kernel;
@@ -73,19 +102,6 @@ public:
 	Compute(wgpudev::Device& device, const std::string& test, const Params& params)
 		: dev_(device), plan_(compute::plan(test, params)), frames_(device) {
 		for(auto& b: plan_.buffers) buffers_.push_back(create_buffer(dev_, b.bytes, kStorage, b.init.empty() ? nullptr : b.init.data()));
-		for(auto& d: dummies_) d = create_buffer(dev_, 256, kStorage);
-
-		WGPUBindGroupLayoutEntry storage[compute::kSlots];
-		for(uint32_t i = 0; i < compute::kSlots; ++i) {
-			storage[i] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-			storage[i].binding = i;
-			storage[i].visibility = WGPUShaderStage_Compute;
-			storage[i].buffer.type = WGPUBufferBindingType_Storage;
-		}
-		WGPUBindGroupLayoutDescriptor storage_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		storage_desc.entryCount = compute::kSlots;
-		storage_desc.entries = storage;
-		layouts_[0] = wgpuDeviceCreateBindGroupLayout(dev_.device, &storage_desc);
 
 		WGPUBindGroupLayoutEntry uniform = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 		uniform.binding = 0;
@@ -96,17 +112,41 @@ public:
 		WGPUBindGroupLayoutDescriptor uniform_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
 		uniform_desc.entryCount = 1;
 		uniform_desc.entries = &uniform;
-		layouts_[1] = wgpuDeviceCreateBindGroupLayout(dev_.device, &uniform_desc);
+		params_layout_ = wgpuDeviceCreateBindGroupLayout(dev_.device, &uniform_desc);
 
-		WGPUPipelineLayoutDescriptor layout_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-		layout_desc.bindGroupLayoutCount = 2;
-		layout_desc.bindGroupLayouts = layouts_;
-		layout_ = wgpuDeviceCreatePipelineLayout(dev_.device, &layout_desc);
+		std::map<SlotLayout, std::pair<WGPUBindGroupLayout, WGPUPipelineLayout>> layouts;
+		auto layout_for = [&](const SlotLayout& slots) {
+			auto& pair = layouts[slots];
+			if(pair.first) return pair;
+			WGPUBindGroupLayoutEntry entries[compute::kSlots];
+			uint32_t count = 0;
+			for(uint32_t i = 0; i < compute::kSlots; ++i) {
+				if(slots[i] == Access::None) continue;
+				entries[count] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+				entries[count].binding = i;
+				entries[count].visibility = WGPUShaderStage_Compute;
+				entries[count].buffer.type = slots[i] == Access::Read ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
+				++count;
+			}
+			WGPUBindGroupLayoutDescriptor storage_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+			storage_desc.entryCount = count;
+			storage_desc.entries = entries;
+			pair.first = wgpuDeviceCreateBindGroupLayout(dev_.device, &storage_desc);
+			WGPUBindGroupLayout bgls[2] = {pair.first, params_layout_};
+			WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+			pl_desc.bindGroupLayoutCount = 2;
+			pl_desc.bindGroupLayouts = bgls;
+			pair.second = wgpuDeviceCreatePipelineLayout(dev_.device, &pl_desc);
+			owned_bgls_.push_back(pair.first);
+			owned_layouts_.push_back(pair.second);
+			return pair;
+		};
 
 		for(auto k: plan_.kernels) {
+			auto [bgl, pl] = layout_for(kernel_slots(k));
 			WGPUShaderModule module = create_shader(dev_, kernel_wgsl(k));
 			WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-			desc.layout = layout_;
+			desc.layout = pl;
 			desc.compute.module = module;
 			pipelines_[(int)k] = wgpuDeviceCreateComputePipeline(dev_.device, &desc);
 			wgpuShaderModuleRelease(module);
@@ -123,24 +163,28 @@ public:
 		params_entry.buffer = params_;
 		params_entry.size = 16;
 		WGPUBindGroupDescriptor params_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-		params_desc.layout = layouts_[1];
+		params_desc.layout = params_layout_;
 		params_desc.entryCount = 1;
 		params_desc.entries = &params_entry;
 		params_group_ = wgpuDeviceCreateBindGroup(dev_.device, &params_desc);
 
-		std::map<std::array<int, compute::kSlots>, WGPUBindGroup> groups;
+		std::map<std::pair<SlotLayout, std::array<int, compute::kSlots>>, WGPUBindGroup> groups;
 		for(auto& s: plan_.steps) {
-			auto& group = groups[s.slots];
+			const SlotLayout access = kernel_slots(s.kernel);
+			auto& group = groups[{access, s.slots}];
 			if(!group) {
 				WGPUBindGroupEntry entries[compute::kSlots];
+				uint32_t count = 0;
 				for(uint32_t i = 0; i < compute::kSlots; ++i) {
-					entries[i] = WGPU_BIND_GROUP_ENTRY_INIT;
-					entries[i].binding = i;
-					entries[i].buffer = s.slots[i] >= 0 ? buffers_[s.slots[i]] : dummies_[i];
+					if(access[i] == Access::None) continue;
+					entries[count] = WGPU_BIND_GROUP_ENTRY_INIT;
+					entries[count].binding = i;
+					entries[count].buffer = buffers_[s.slots[i]];
+					++count;
 				}
 				WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-				desc.layout = layouts_[0];
-				desc.entryCount = compute::kSlots;
+				desc.layout = layouts.at(access).first;
+				desc.entryCount = count;
 				desc.entries = entries;
 				group = wgpuDeviceCreateBindGroup(dev_.device, &desc);
 				owned_groups_.push_back(group);
@@ -156,11 +200,11 @@ public:
 		if(params_group_) wgpuBindGroupRelease(params_group_);
 		for(auto p: pipelines_)
 			if(p) wgpuComputePipelineRelease(p);
-		wgpuPipelineLayoutRelease(layout_);
-		for(auto l: layouts_) wgpuBindGroupLayoutRelease(l);
+		for(auto l: owned_layouts_) wgpuPipelineLayoutRelease(l);
+		for(auto l: owned_bgls_) wgpuBindGroupLayoutRelease(l);
+		wgpuBindGroupLayoutRelease(params_layout_);
 		wgpuBufferRelease(params_);
 		for(auto b: buffers_) wgpuBufferRelease(b);
-		for(auto b: dummies_) wgpuBufferRelease(b);
 	}
 
 	FrameResult frame(uint64_t index) override {
@@ -208,9 +252,9 @@ private:
 	compute::Plan plan_;
 	Frames frames_;
 	std::vector<WGPUBuffer> buffers_;
-	std::array<WGPUBuffer, compute::kSlots> dummies_{};
-	WGPUBindGroupLayout layouts_[2]{};
-	WGPUPipelineLayout layout_ = nullptr;
+	WGPUBindGroupLayout params_layout_ = nullptr;
+	std::vector<WGPUBindGroupLayout> owned_bgls_;
+	std::vector<WGPUPipelineLayout> owned_layouts_;
 	std::array<WGPUComputePipeline, compute::kKernelCount> pipelines_{};
 	WGPUBuffer params_ = nullptr;
 	uint64_t stride_ = 256;

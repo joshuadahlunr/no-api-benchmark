@@ -107,7 +107,7 @@ enum class DepthMode { write, sky, none };
 class Sponza final : public Test {
 public:
 	Sponza(Context& ctx, const Params& params, sponza::RasterScene which)
-		: ctx_(ctx), cfg_(sponza::parse(params, which)), frames_(ctx), gpu_(ctx.device, gpu::MemoryType::gpu_only), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
+		: ctx_(ctx), cfg_(sponza::parse(params, which)), frames_(ctx, true, true), gpu_(ctx.device, gpu::MemoryType::gpu_only), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
 		if(cfg_.samples != 1) throw Unsupported("NoGraphicsAPI has no multisampling: its textures and PSOs have no sample count (run samples=1)");
 		gpu_driven_ = which == sponza::RasterScene::bistro && bistro::parse_variant(params) == bistro::Variant::gpu;
 		cpu_culled_ = which == sponza::RasterScene::bistro && !gpu_driven_;
@@ -115,7 +115,8 @@ public:
 		draws_ = scene.draws;
 		opaque_ = scene.opaque_draws;
 		frame_constants_ = constants;
-		for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
+		if(!gpu_driven_)
+			for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
 
 		samplers_ = ctx_.sampler_slots.allocate(3);
 		material_sampler_ = samplers_, shadow_sampler_ = samplers_ + 1, linear_sampler_ = samplers_ + 2;
@@ -127,14 +128,44 @@ public:
 			.address_v = gpu::AddressMode::clamp_to_edge, .address_w = gpu::AddressMode::clamp_to_edge});
 
 		vs_fullscreen_post_ = stage(NAB_SPIRV(post_vsFullscreen), "vsFullscreen");
-		downsample_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsDownsample), "fsDownsample"), gpu::Format::rgba8_unorm, DepthMode::none);
 
-		// Every scene texture, then the sky, each with a slot
+		// Create all scene textures, the sky, and render targets first so all initialize_texture calls
+		// and all uploads batch into one command buffer + one UploadQueue
 		texture_slots_ = (uint32_t)scene.textures.size() + 1;
 		first_slot_ = ctx_.texture_slots.allocate(texture_slots_ + kPostSlots);
-		for(uint32_t i = 0; i < scene.textures.size(); ++i) add_texture(scene.textures[i], first_slot_ + i);
 		sky_slot_ = first_slot_ + (uint32_t)scene.textures.size();
-		add_texture(sky, sky_slot_);
+
+		struct PendingTex {
+			gpu::Texture* texture;
+			gpu::TextureDesc desc;
+			const scene::Texture* src;
+			uint32_t slot;
+			uint32_t mips;
+		};
+		std::vector<PendingTex> pending;
+		pending.reserve(scene.textures.size() + 1);
+		auto queue_tex = [&](const scene::Texture& t, uint32_t slot) {
+			if(t.compressed()) {
+				const gpu::Format format = nga_format(t.vk_format);
+				if(!gpu::supports_texture_format(ctx_.device, format, gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination))
+					throw Unsupported(std::format("device can't sample VkFormat {} textures", t.vk_format));
+				const gpu::TextureDesc desc{.extent = {t.width, t.height, 1}, .mip_levels = (uint32_t)t.levels.size(), .format = format,
+					.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
+				gpu::Texture* tex = textures_.create(desc);
+				gpu::write_texture_descriptor(ctx_.texture_heap, slot, tex, gpu::TextureDescriptorType::sampled);
+				pending.push_back({tex, desc, &t, slot, 0});
+				return;
+			}
+			const uint32_t mips = scene::mip_count(t.width, t.height);
+			const gpu::TextureDesc desc{.extent = {t.width, t.height, 1}, .mip_levels = mips, .format = gpu::Format::rgba8_unorm,
+				.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination
+					| (mips > 1 ? gpu::TextureUsage::color_attachment : gpu::TextureUsage::none)};
+			gpu::Texture* tex = textures_.create(desc);
+			gpu::write_texture_descriptor(ctx_.texture_heap, slot, tex, gpu::TextureDescriptorType::sampled);
+			pending.push_back({tex, desc, &t, slot, mips});
+		};
+		for(uint32_t i = 0; i < scene.textures.size(); ++i) queue_tex(scene.textures[i], first_slot_ + i);
+		queue_tex(sky, sky_slot_);
 		for(auto& m: scene.materials) {
 			m.base_color_texture += first_slot_;
 			m.normal_texture += first_slot_;
@@ -142,34 +173,121 @@ public:
 			m.emissive_texture += first_slot_;
 		}
 
-		vertices_ = upload(scene.vertices.data(), scene.vertices.size() * sizeof(scene::Vertex));
-		indices_ = upload(scene.indices.data(), scene.indices.size() * sizeof(uint32_t));
-		constants_ = upload(&constants, sizeof constants);
-		materials_ = upload(scene.materials.data(), scene.materials.size() * sizeof(scene::Material));
-
 		create_targets();
+		ctx_.run([&](gpu::CommandBuffer* c) {
+			for(auto& pt: pending) gpu::initialize_texture(c, pt.texture);
+			for(auto* t: targets_) gpu::initialize_texture(c, t);
+		});
 
-		// A root per material, and one with none for the shadow pass and the sky
-		auto roots = cpu_.allocate((scene.materials.size() + 1) * sizeof(SceneRoot), 16);
-		auto* r = reinterpret_cast<SceneRoot*>(roots.cpu);
+		std::vector<bistro::CullDraw> cull_draws_host;
+		std::vector<uint32_t> draw_materials_host;
+		gpu::GpuRange cull_draws_gpu{}, dm_gpu{};
+		if(gpu_driven_) {
+			cull_draws_host = bistro::cull_draws(scene);
+			draw_materials_host.reserve(cull_draws_host.size());
+			for(auto& d: cull_draws_host) draw_materials_host.push_back(d.material);
+		}
+		{
+			Uploader up(ctx_, 64ull << 20);
+			auto add = [&](const void* data, uint64_t bytes) {
+				auto r = gpu_.allocate(bytes);
+				up.buffer({r.gpu, bytes}, data, bytes);
+				return gpu::GpuRange{r.gpu, bytes};
+			};
+			vertices_ = add(scene.vertices.data(), scene.vertices.size() * sizeof(scene::Vertex));
+			indices_ = add(scene.indices.data(), scene.indices.size() * sizeof(uint32_t));
+			constants_ = add(&constants, sizeof constants);
+			materials_ = add(scene.materials.data(), scene.materials.size() * sizeof(scene::Material));
+			if(gpu_driven_) {
+				cull_draws_gpu = add(cull_draws_host.data(), cull_draws_host.size() * sizeof(bistro::CullDraw));
+				dm_gpu = add(draw_materials_host.data(), draw_materials_host.size() * sizeof(uint32_t));
+			}
+			for(auto& pt: pending) {
+				if(pt.src->compressed()) up.texture(pt.texture, pt.desc, pt.src->levels);
+				else up.texture(pt.texture, pt.desc, {&pt.src->rgba, 1});
+			}
+			up.finish();
+		}
+
+		// Batch all RGBA8 mip chains into one command buffer (skipped for pre-mipped Bistro)
+		uint32_t total_mips = 0;
+		for(auto& pt: pending)
+			if(pt.mips > 1) total_mips += pt.mips - 1;
+		if(total_mips > 0) {
+			downsample_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsDownsample), "fsDownsample"), gpu::Format::rgba8_unorm, DepthMode::none);
+			const uint32_t scratch = ctx_.texture_slots.allocate(total_mips);
+			HeapPool mip_cpu(ctx_.device, gpu::MemoryType::cpu_visible, 1);
+			auto roots = mip_cpu.allocate(total_mips * sizeof(PostRoot), 16);
+			auto* r = reinterpret_cast<PostRoot*>(roots.cpu);
+			std::vector<gpu::RenderView*> views;
+			views.reserve(total_mips);
+			uint32_t cursor = 0;
+			struct MipStep {
+				uint32_t level;
+				gpu::RenderView* view;
+				const PostRoot* root;
+			};
+			std::vector<MipStep> steps;
+			steps.reserve(total_mips);
+			for(auto& pt: pending) {
+				for(uint32_t m = 1; m < pt.mips; ++m) {
+					gpu::write_texture_descriptor(ctx_.texture_heap, scratch + cursor, pt.texture, gpu::TextureDescriptorType::sampled, {.base_mip = m - 1, .mip_count = 1});
+					r[cursor] = {.inputs = {scratch + cursor}, .linear_sampler = linear_sampler_};
+					views.push_back(check(gpu::create_render_view(pt.texture, {.mip_level = m}), "create_render_view"));
+					steps.push_back({m, views.back(), reinterpret_cast<const PostRoot*>(roots.gpu) + cursor});
+					++cursor;
+				}
+			}
+			// Group by mip level so only one barrier is needed per level across all textures
+			uint32_t max_level = 0;
+			for(auto& s: steps) max_level = std::max(max_level, s.level);
+			ctx_.run([&](gpu::CommandBuffer* c) {
+				for(uint32_t level = 1; level <= max_level; ++level) {
+					gpu::barrier(c, gpu::Stage::transfer | gpu::Stage::color_output, gpu::Access::transfer_write | gpu::Access::color_write,
+						gpu::Stage::fragment, gpu::Access::shader_read);
+					for(auto& s: steps) {
+						if(s.level != level) continue;
+						const gpu::ColorAttachment color{.render_view = s.view, .load = gpu::LoadOp::discard};
+						gpu::begin_render_pass(c, {.colors = {&color, 1}});
+						gpu::bind_pso(c, downsample_);
+						gpu::draw(c, s.root, 3);
+						gpu::end_render_pass(c);
+					}
+				}
+			});
+			for(auto* v: views) gpu::destroy_render_view(v);
+			ctx_.texture_slots.release(scratch, total_mips);
+		}
+
+		// A root per material for CPU-driven draws, or just one frame root for GPU-driven shadow+sky
 		const auto* v = static_cast<const scene::Vertex*>(vertices_.gpu);
 		const auto* f = static_cast<const sponza::FrameConstants*>(constants_.gpu);
 		const auto* m = static_cast<const scene::Material*>(materials_.gpu);
-		for(uint32_t i = 0; i <= scene.materials.size(); ++i)
-			r[i] = {v, f, i < scene.materials.size() ? m + i : nullptr, shadow_slot_, material_sampler_, shadow_sampler_, sky_slot_, {}};
-		material_roots_ = reinterpret_cast<const SceneRoot*>(roots.gpu);
-		frame_root_ = material_roots_ + scene.materials.size();
+		if(gpu_driven_) {
+			auto root = cpu_.allocate(sizeof(SceneRoot), 16);
+			*reinterpret_cast<SceneRoot*>(root.cpu) = {v, f, nullptr, shadow_slot_, material_sampler_, shadow_sampler_, sky_slot_, {}};
+			frame_root_ = reinterpret_cast<const SceneRoot*>(root.gpu);
+		} else {
+			auto roots = cpu_.allocate((scene.materials.size() + 1) * sizeof(SceneRoot), 16);
+			auto* r = reinterpret_cast<SceneRoot*>(roots.cpu);
+			for(uint32_t i = 0; i <= scene.materials.size(); ++i)
+				r[i] = {v, f, i < scene.materials.size() ? m + i : nullptr, shadow_slot_, material_sampler_, shadow_sampler_, sky_slot_, {}};
+			material_roots_ = reinterpret_cast<const SceneRoot*>(roots.gpu);
+			frame_root_ = material_roots_ + scene.materials.size();
+		}
 
 		shadow_pso_ = pso(stage(NAB_SPIRV(sponza_vsShadow), "vsShadow"), stage(NAB_SPIRV(sponza_fsShadow), "fsShadow"), gpu::Format::rgba8_unorm);
-		opaque_pso_ = pso(stage(NAB_SPIRV(sponza_vsMain), "vsMain"), stage(NAB_SPIRV(sponza_fsOpaque), "fsOpaque"), kHdr, DepthMode::write, 2);
-		masked_pso_ = pso(stage(NAB_SPIRV(sponza_vsMain), "vsMain"), stage(NAB_SPIRV(sponza_fsMasked), "fsMasked"), kHdr, DepthMode::write, 2);
+		if(!gpu_driven_) {
+			opaque_pso_ = pso(stage(NAB_SPIRV(sponza_vsMain), "vsMain"), stage(NAB_SPIRV(sponza_fsOpaque), "fsOpaque"), kHdr, DepthMode::write, 2);
+			masked_pso_ = pso(stage(NAB_SPIRV(sponza_vsMain), "vsMain"), stage(NAB_SPIRV(sponza_fsMasked), "fsMasked"), kHdr, DepthMode::write, 2);
+		}
 		sky_pso_ = pso(stage(NAB_SPIRV(sponza_vsFullscreen), "vsFullscreen"), stage(NAB_SPIRV(sponza_fsSky), "fsSky"), kHdr, DepthMode::sky, 2);
 		gtao_pso_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsGtao), "fsGtao"), gpu::Format::rgba8_unorm, DepthMode::none);
 		down_pso_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsBloomDown), "fsBloomDown"), kHdr, DepthMode::none);
 		up_pso_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsBloomUp), "fsBloomUp"), kHdr, DepthMode::none);
 		composite_pso_ = pso(vs_fullscreen_post_, stage(NAB_SPIRV(post_fsComposite), "fsComposite"), gpu::Format::rgba8_unorm, DepthMode::none);
 		make_post_passes();
-		if(gpu_driven_) make_gpu_driven(scene);
+		if(gpu_driven_) make_gpu_driven((uint32_t)cull_draws_host.size(), cull_draws_gpu, dm_gpu);
 		check_errors("sponza setup");
 	}
 
@@ -188,15 +306,20 @@ public:
 
 		if(cpu_culled_) bistro::cull_cpu(frame_constants_, draws_, shadow_list_, main_list_);
 		gpu::CommandBuffer* c = frames_.begin();
-		// Last frame's use of every target (and of the arguments) before this frame writes them
-		barrier_all(c);
 
 		if(gpu_driven_) {
+			// WAR against last frame's indirect draw argument reads
+			gpu::barrier(c, gpu::Stage::indirect, gpu::Access::none, gpu::Stage::compute, gpu::Access::none);
 			gpu::bind_pso(c, cull_pso_);
 			gpu::dispatch(c, cull_root_, {cull_groups_, 1, 1});
 			gpu::barrier(c, gpu::Stage::compute, gpu::Access::shader_write, gpu::Stage::indirect, gpu::Access::indirect_read);
 		}
 
+		// Last frame's shadow-map fragment reads and shadow depth/color writes before this shadow pass
+		gpu::barrier(c, gpu::Stage::fragment | gpu::Stage::color_output | gpu::Stage::depth_stencil_tests,
+			gpu::Access::color_write | gpu::Access::depth_stencil_write,
+			gpu::Stage::color_output | gpu::Stage::depth_stencil_tests,
+			gpu::Access::color_write | gpu::Access::depth_stencil_write);
 		begin(c, {shadow_view_}, shadow_depth_view_, {1, 1, 1, 1});
 		gpu::set_depth_stencil(c, {.depth_test = true, .depth_write = true, .depth_compare = gpu::CompareOp::less});
 		gpu::bind_pso(c, shadow_pso_);
@@ -204,8 +327,12 @@ public:
 		else
 			for(uint32_t i: shadow_list_) gpu::draw_indexed(c, frame_root_, indices_, gpu::IndexType::uint32, draws_[i].index_count, 1, draws_[i].first_index, draws_[i].vertex_offset);
 		gpu::end_render_pass(c);
-		barrier_color_to_sampled(c);
 
+		// Shadow-map RAW + last frame's hdr/ambient fragment reads and main-pass writes
+		gpu::barrier(c, gpu::Stage::color_output | gpu::Stage::fragment | gpu::Stage::depth_stencil_tests,
+			gpu::Access::color_write | gpu::Access::depth_stencil_write,
+			gpu::Stage::fragment | gpu::Stage::color_output | gpu::Stage::depth_stencil_tests,
+			gpu::Access::shader_read | gpu::Access::color_write | gpu::Access::depth_stencil_write);
 		begin(c, {hdr_view_, ambient_view_}, depth_view_, {0, 0, 0, 1});
 		gpu::set_depth_stencil(c, {.depth_test = true, .depth_write = true, .depth_compare = gpu::CompareOp::less});
 		if(gpu_driven_) {
@@ -229,10 +356,11 @@ public:
 		gpu::draw(c, frame_root_, 3);
 		gpu::end_render_pass(c);
 
-		// GTAO, the bloom chains, the composite: a fullscreen triangle each, after the writes of the pass before
+		// GTAO, the bloom chains, the composite: a fullscreen triangle each, discarding prior target contents
 		for(auto& p: post_passes_) {
-			barrier_color_to_sampled(c);
-			begin(c, {p.view}, nullptr, {0, 0, 0, 1});
+			gpu::barrier(c, gpu::Stage::color_output | gpu::Stage::fragment, gpu::Access::color_write,
+				gpu::Stage::fragment | gpu::Stage::color_output, gpu::Access::shader_read | gpu::Access::color_write);
+			begin(c, {p.view}, nullptr, {0, 0, 0, 1}, false);
 			gpu::bind_pso(c, p.pso);
 			gpu::draw(c, p.root, 3);
 			gpu::end_render_pass(c);
@@ -251,60 +379,9 @@ private:
 	// Slots after the scene's textures: the shadow map, radiance, ambient, AO, and the bloom levels
 	static constexpr uint32_t kPostSlots = 4 + 2 * kBloomLevels;
 
-	gpu::GpuRange upload(const void* data, uint64_t bytes) {
-		auto r = gpu_.allocate(bytes);
-		ctx_.upload({r.gpu, bytes}, data, bytes);
-		return {r.gpu, bytes};
-	}
-
 	gpu::RenderView* view(gpu::Texture* t, uint32_t mip = 0) {
 		views_.push_back(check(gpu::create_render_view(t, {.mip_level = mip}), "create_render_view"));
 		return views_.back();
-	}
-
-	// A scene texture: compressed ones with the levels they ship with, RGBA8 ones with a mip chain
-	// made by downsampling passes
-	void add_texture(const scene::Texture& t, uint32_t slot) {
-		if(t.compressed()) {
-			const gpu::Format format = nga_format(t.vk_format);
-			if(!gpu::supports_texture_format(ctx_.device, format, gpu::TextureUsage::sampled))
-				throw Unsupported(std::format("device can't sample VkFormat {} textures", t.vk_format));
-			const gpu::TextureDesc desc{.extent = {t.width, t.height, 1}, .mip_levels = (uint32_t)t.levels.size(), .format = format,
-				.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination};
-			gpu::Texture* texture = textures_.create(desc);
-			ctx_.upload_texture(texture, desc, t.levels);
-			gpu::write_texture_descriptor(ctx_.texture_heap, slot, texture, gpu::TextureDescriptorType::sampled);
-			return;
-		}
-		const uint32_t mips = scene::mip_count(t.width, t.height);
-		const gpu::TextureDesc desc{.extent = {t.width, t.height, 1}, .mip_levels = mips, .format = gpu::Format::rgba8_unorm,
-			.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination | gpu::TextureUsage::color_attachment};
-		gpu::Texture* texture = textures_.create(desc);
-		ctx_.upload_texture(texture, desc, {&t.rgba, 1});
-		// Each level from the one above, its own descriptor of that level alone in a scratch slot
-		const uint32_t scratch = ctx_.texture_slots.allocate(mips);
-		auto roots = cpu_.allocate(mips * sizeof(PostRoot), 16);
-		auto* r = reinterpret_cast<PostRoot*>(roots.cpu);
-		std::vector<gpu::RenderView*> views;
-		for(uint32_t m = 1; m < mips; ++m) {
-			gpu::write_texture_descriptor(ctx_.texture_heap, scratch + m, texture, gpu::TextureDescriptorType::sampled, {.base_mip = m - 1, .mip_count = 1});
-			r[m] = {.inputs = {scratch + m}, .linear_sampler = linear_sampler_};
-			views.push_back(check(gpu::create_render_view(texture, {.mip_level = m}), "create_render_view"));
-		}
-		ctx_.run([&](gpu::CommandBuffer* c) {
-			for(uint32_t m = 1; m < mips; ++m) {
-				gpu::barrier(c, gpu::Stage::transfer | gpu::Stage::color_output, gpu::Access::transfer_write | gpu::Access::color_write, gpu::Stage::fragment,
-					gpu::Access::shader_read);
-				const gpu::ColorAttachment color{.render_view = views[m - 1], .load = gpu::LoadOp::discard};
-				gpu::begin_render_pass(c, {.colors = {&color, 1}});
-				gpu::bind_pso(c, downsample_);
-				gpu::draw(c, reinterpret_cast<const PostRoot*>(roots.gpu) + m, 3);
-				gpu::end_render_pass(c);
-			}
-		});
-		for(auto* v: views) gpu::destroy_render_view(v);
-		ctx_.texture_slots.release(scratch, mips);
-		gpu::write_texture_descriptor(ctx_.texture_heap, slot, texture, gpu::TextureDescriptorType::sampled);
 	}
 
 	gpu::Texture* target(gpu::Format format, uint32_t width, uint32_t height, gpu::TextureUsage extra = gpu::TextureUsage::sampled) {
@@ -341,9 +418,6 @@ private:
 			}
 		}
 		color_ = target(gpu::Format::rgba8_unorm, cfg_.width, cfg_.height, gpu::TextureUsage::transfer_source);
-		ctx_.run([&](gpu::CommandBuffer* c) {
-			for(auto* t: targets_) gpu::initialize_texture(c, t);
-		});
 		shadow_view_ = view(shadow_color_);
 		shadow_depth_view_ = view(shadow_depth_);
 		hdr_view_ = view(hdr_);
@@ -386,13 +460,7 @@ private:
 		}
 	}
 
-	void make_gpu_driven(const scene::Scene& scene) {
-		auto draws = bistro::cull_draws(scene);
-		const uint32_t n = (uint32_t)draws.size();
-		std::vector<uint32_t> draw_materials;
-		for(auto& d: draws) draw_materials.push_back(d.material);
-		const gpu::GpuRange cull_draws = upload(draws.data(), draws.size() * sizeof(bistro::CullDraw));
-		const gpu::GpuRange dm = upload(draw_materials.data(), draw_materials.size() * sizeof(uint32_t));
+	void make_gpu_driven(uint32_t n, gpu::GpuRange cull_draws, gpu::GpuRange dm) {
 		auto args = [&](uint32_t count) {
 			auto r = gpu_.allocate(std::max(count, 1u) * sizeof(bistro::DrawArgs));
 			return gpu::GpuRange{r.gpu, count * sizeof(bistro::DrawArgs)};
@@ -417,10 +485,13 @@ private:
 		gd_masked_ = pso(stage(NAB_SPIRV(sponza_vsBistro), "vsBistro"), stage(NAB_SPIRV(sponza_fsBistroMasked), "fsBistroMasked"), kHdr, DepthMode::write, 2);
 	}
 
-	void begin(gpu::CommandBuffer* c, std::initializer_list<gpu::RenderView*> colors, gpu::RenderView* depth, std::array<float, 4> clear) {
+	void begin(gpu::CommandBuffer* c, std::initializer_list<gpu::RenderView*> colors, gpu::RenderView* depth, std::array<float, 4> clear,
+		bool clear_color = true) {
 		std::array<gpu::ColorAttachment, 2> attachments{};
 		uint32_t k = 0;
-		for(auto* v: colors) attachments[k++] = {.render_view = v, .load = gpu::LoadOp::clear, .clear = {clear[0], clear[1], clear[2], clear[3]}};
+		for(auto* v: colors)
+			attachments[k++] = {.render_view = v, .load = clear_color ? gpu::LoadOp::clear : gpu::LoadOp::discard,
+				.clear = {clear[0], clear[1], clear[2], clear[3]}};
 		gpu::begin_render_pass(c, {.colors = {attachments.data(), k},
 			.depth = {.render_view = depth, .load = gpu::LoadOp::clear, .store = gpu::StoreOp::discard, .clear = 1.0f}});
 	}

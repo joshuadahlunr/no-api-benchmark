@@ -28,7 +28,7 @@ public:
 
 		VkDescriptorSetLayoutBinding bindings[2]{
 			{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+			{1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &sampler_},
 		};
 		VkDescriptorSetLayoutCreateInfo set_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = bindings};
 		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &set_info, nullptr, &set_layout_));
@@ -42,12 +42,9 @@ public:
 			VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool_, .descriptorSetCount = 1, .pSetLayouts = &set_layout_};
 			NAB_VK(vkAllocateDescriptorSets(ctx_.device, &alloc, &sets_[i]));
 			VkDescriptorImageInfo image{.imageView = targets_[i].view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-			VkDescriptorImageInfo sampler{.sampler = sampler_};
-			VkWriteDescriptorSet writes[2]{
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets_[i], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image},
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets_[i], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &sampler},
-			};
-			vkUpdateDescriptorSets(ctx_.device, 2, writes, 0, nullptr);
+			VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets_[i], .dstBinding = 0, .descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &image};
+			vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
 		}
 		pattern_ = create_graphics_pipeline(ctx_, {.layout = layout_, .vs = NAB_SPIRV(postprocess_vs), .fs = NAB_SPIRV(postprocess_fs_pattern)});
 		step_ = create_graphics_pipeline(ctx_, {.layout = layout_, .vs = NAB_SPIRV(postprocess_vs), .fs = NAB_SPIRV(postprocess_fs_step)});
@@ -72,14 +69,21 @@ public:
 		VkCommandBuffer cmd = frames_.begin();
 		for(uint32_t p = 0; p < cfg_.passes; ++p) {
 			const uint32_t dst = p % 2, src = 1 - dst;
-			// Whatever the target held is overwritten: from UNDEFINED, after its last use as either
-			image_barrier(cmd, targets_[dst].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-			if(p > 0)
-				image_barrier(cmd, targets_[src].image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			// For p < 2, targets_[dst] may still carry a previous frame's color write; from p >= 2 on,
+			// its last use was sampling in pass p - 1 so an execution-only WAR barrier suffices.
+			const VkPipelineStageFlags2 dst_src_stage = p < 2
+				? (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+				: VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+			const VkAccessFlags2 dst_src_access = p < 2 ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_NONE;
+			VkImageMemoryBarrier2 barriers[2]{
+				make_image_barrier(targets_[dst].image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+					dst_src_stage, dst_src_access,
+					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
+				make_image_barrier(targets_[src].image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+			};
+			image_barriers(cmd, {barriers, p > 0 ? 2u : 1u});
 			begin_rendering(cmd, targets_[dst].view, cfg_.width, cfg_.height, false);
 			if(p == 0) {
 				vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pattern_);

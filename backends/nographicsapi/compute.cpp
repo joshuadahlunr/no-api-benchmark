@@ -71,10 +71,18 @@ class Compute final : public Test {
 public:
 	Compute(Context& ctx, const std::string& test, const Params& params)
 		: ctx_(ctx), plan_(compute::plan(test, params)), frames_(ctx), gpu_(ctx.device, gpu::MemoryType::gpu_only), cpu_(ctx.device, gpu::MemoryType::cpu_visible) {
+		bool any_init = false;
 		for(auto& b: plan_.buffers) {
 			auto r = gpu_.allocate(b.bytes);
 			buffers_.push_back({r.gpu, b.bytes});
-			if(!b.init.empty()) ctx_.upload(buffers_.back(), b.init.data(), b.init.size() * 4);
+			if(!b.init.empty()) any_init = true;
+		}
+		if(any_init) {
+			Uploader up(ctx_, 32ull << 20);
+			for(size_t i = 0; i < plan_.buffers.size(); ++i)
+				if(!plan_.buffers[i].init.empty())
+					up.buffer(buffers_[i], plan_.buffers[i].init.data(), plan_.buffers[i].init.size() * 4);
+			up.finish();
 		}
 		pipelines_.fill(nullptr);
 		for(auto k: plan_.kernels) pipelines_[(int)k] = ctx_.compute_pso(kernel_spirv(k), compute::entry_name(k));

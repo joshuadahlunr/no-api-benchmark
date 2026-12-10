@@ -1,145 +1,202 @@
-// Raw WebGPU side of the compute kernels (shaders/common/kernels_common.slang): four storage
-// buffers in group 0, a bind group per binding configuration, and the four parameters in a uniform
-// buffer at a dynamic offset per dispatch (group 1): core WebGPU has no push constants.
+// Raw WebGPU side of the compute kernels (shaders/common/kernels_common.slang): each kernel binds
+// only the storage slots it actually touches in group 0 -- StructuredBuffer (read-only) for inputs
+// and RWStructuredBuffer (read-write) for outputs/in-place buffers, with no dummy bindings -- and
+// its four parameters in a uniform buffer at a dynamic offset in group 1 (core WebGPU has no push
+// constants).
 
 import kernels_common;
 
-[[vk::binding(0, 0)]] RWStructuredBuffer<uint> slot0;
-[[vk::binding(1, 0)]] RWStructuredBuffer<uint> slot1;
-[[vk::binding(2, 0)]] RWStructuredBuffer<uint> slot2;
-[[vk::binding(3, 0)]] RWStructuredBuffer<uint> slot3;
+[[vk::binding(0, 0)]] StructuredBuffer<uint> ro0;
+[[vk::binding(1, 0)]] StructuredBuffer<uint> ro1;
+[[vk::binding(2, 0)]] StructuredBuffer<uint> ro2;
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> rw0;
+[[vk::binding(1, 0)]] RWStructuredBuffer<uint> rw1;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> rw2;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint> rw3;
 
 struct KernelParams {
 	uint4 p;
 }
 [[vk::binding(0, 1)]] ConstantBuffer<KernelParams> params;
 
-struct BoundIO : IKernelIO {
-	uint load(uint slot, uint index) {
-		switch(slot) {
-		case 0: return slot0[index];
-		case 1: return slot1[index];
-		case 2: return slot2[index];
-		default: return slot3[index];
-		}
-	}
-	void store(uint slot, uint index, uint value) {
-		switch(slot) {
-		case 0: slot0[index] = value; break;
-		case 1: slot1[index] = value; break;
-		case 2: slot2[index] = value; break;
-		default: slot3[index] = value; break;
-		}
-	}
-	uint param(uint k) { return params.p[k]; }
+// Slot 0 RW (chainDependent, chainIndependent)
+struct IO_RW0 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return rw0[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw0[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO, 1 RW (reducePartial, sortHistogram)
+struct IO_R0_W1 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return ro0[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw1[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 1 RO, 2 RW (reduceFinal)
+struct IO_R1_W2 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return ro1[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO, 1 RW, 2 RW (scanBlock)
+struct IO_R0_W12 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return ro0[index]; }
+	[ForceInline] void store(uint slot, uint index, uint value) { if(slot == 1) rw1[index] = value; else rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 1 RW, 2 RW (scanBlockInPlace)
+struct IO_W12 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return rw1[index]; }
+	[ForceInline] void store(uint slot, uint index, uint value) { if(slot == 1) rw1[index] = value; else rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 2 RW (scanSums)
+struct IO_W2 : IKernelIO {
+	[ForceInline] uint load(uint, uint index) { return rw2[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 1 RW, 2 RO (scanAdd)
+struct IO_W1_R2 : IKernelIO {
+	[ForceInline] uint load(uint slot, uint index) { return slot == 1 ? rw1[index] : ro2[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw1[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO, 1 RO, 3 RW (sortScatter)
+struct IO_R01_W3 : IKernelIO {
+	[ForceInline] uint load(uint slot, uint index) { return slot == 0 ? ro0[index] : ro1[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw3[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO, 1 RO, 2 RW (sgemm)
+struct IO_R01_W2 : IKernelIO {
+	[ForceInline] uint load(uint slot, uint index) { return slot == 0 ? ro0[index] : ro1[index]; }
+	[ForceInline] void store(uint, uint index, uint value) { rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void chainDependent(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; chainDependentKernel(io, t, g); }
+void chainDependent(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_RW0 io; chainDependentKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void chainIndependent(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; chainIndependentKernel(io, t, g); }
+void chainIndependent(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_RW0 io; chainIndependentKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void reducePartial(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; reducePartialKernel(io, t, g); }
+void reducePartial(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R0_W1 io; reducePartialKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void reduceFinal(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; reduceFinalKernel(io, t, g); }
+void reduceFinal(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R1_W2 io; reduceFinalKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void scanBlock(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; scanBlockKernel(io, t, g); }
+void scanBlock(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R0_W12 io; scanBlockKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void scanBlockInPlace(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; scanBlockInPlaceKernel(io, t, g); }
+void scanBlockInPlace(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_W12 io; scanBlockInPlaceKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void scanSums(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; scanSumsKernel(io, t, g); }
+void scanSums(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_W2 io; scanSumsKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void scanAdd(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; scanAddKernel(io, t, g); }
+void scanAdd(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_W1_R2 io; scanAddKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void sortHistogram(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; sortHistogramKernel(io, t, g); }
+void sortHistogram(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R0_W1 io; sortHistogramKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void sortScatter(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; sortScatterKernel(io, t, g); }
+void sortScatter(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R01_W3 io; sortScatterKernel(io, t, g); }
 
 [shader("compute")] [numthreads(16, 16, 1)]
-void sgemm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundIO io; sgemmKernel(io, t, g); }
+void sgemm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { IO_R01_W2 io; sgemmKernel(io, t, g); }
 
-// The path tracer reads whole nodes and triangles (IPathTraceIO), so its first two slots are also
-// declared as buffers of those structs; only the pathTrace entry point uses these.
-[[vk::binding(0, 0)]] RWStructuredBuffer<PtNode> ptNodes;
-[[vk::binding(1, 0)]] RWStructuredBuffer<PtTri> ptTris;
+// Cornell path tracer: read-only BVH nodes (0) and triangles (1), read-write output pixels (2)
+[[vk::binding(0, 0)]] StructuredBuffer<PtNode> ptNodes;
+[[vk::binding(1, 0)]] StructuredBuffer<PtTri> ptTris;
 
 struct BoundPathTraceIO : IPathTraceIO {
-	PtNode node(uint index) { return ptNodes[index]; }
-	PtTri tri(uint index) { return ptTris[index]; }
-	void store(uint index, uint value) { slot2[index] = value; }
-	uint param(uint k) { return params.p[k]; }
+	[ForceInline] PtNode node(uint index) { return ptNodes[index]; }
+	[ForceInline] PtTri tri(uint index) { return ptTris[index]; }
+	[ForceInline] void store(uint index, uint value) { rw2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
 }
 
 [shader("compute")] [numthreads(16, 16, 1)]
 void pathTrace(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundPathTraceIO io; pathTraceKernel(io, t, g); }
 
-// GPT-2 reads and writes float4s and floats (IGptIO), so each slot is also declared as a buffer of
-// float4s; only the gpt* entry points use these. WGSL lets an entry point reach a binding through one
-// variable only, so the odd scalar access is a component of one of those.
-[[vk::binding(0, 0)]] RWStructuredBuffer<float4> gptV0;
-[[vk::binding(1, 0)]] RWStructuredBuffer<float4> gptV1;
-[[vk::binding(2, 0)]] RWStructuredBuffer<float4> gptV2;
-[[vk::binding(3, 0)]] RWStructuredBuffer<float4> gptV3;
+// GPT-2: read-only inputs/weights and read-write outputs, typed per slot (float4 or float)
+[[vk::binding(0, 0)]] StructuredBuffer<float4> gptRoV0;
+[[vk::binding(1, 0)]] StructuredBuffer<float4> gptRoV1;
+[[vk::binding(2, 0)]] StructuredBuffer<float4> gptRoV2;
+[[vk::binding(0, 0)]] StructuredBuffer<float> gptRoS0;
+[[vk::binding(1, 0)]] RWStructuredBuffer<float4> gptRwV1;
+[[vk::binding(2, 0)]] RWStructuredBuffer<float> gptRwS2;
+[[vk::binding(3, 0)]] RWStructuredBuffer<float4> gptRwV3;
 
-struct BoundGptIO : IGptIO {
-	float4 load4(uint slot, uint index) {
-		switch(slot) {
-		case 0: return gptV0[index];
-		case 1: return gptV1[index];
-		case 2: return gptV2[index];
-		default: return gptV3[index];
-		}
+// Slot 0 RO float, 1 RO float4, 2 RO float4, 3 RW float4 (gptEmbed, gptMatvec)
+struct GptIO_S0_V12_W3 : IGptIO {
+	[ForceInline] float4 load4(uint slot, uint index) {
+		if(slot == 1) return gptRoV1[index];
+		if(slot == 2) return gptRoV2[index];
+		return gptRwV3[index];
 	}
-	void store4(uint slot, uint index, float4 value) {
-		switch(slot) {
-		case 0: gptV0[index] = value; break;
-		case 1: gptV1[index] = value; break;
-		case 2: gptV2[index] = value; break;
-		default: gptV3[index] = value; break;
-		}
+	[ForceInline] void store4(uint, uint index, float4 value) { gptRwV3[index] = value; }
+	[ForceInline] float load(uint, uint index) { return gptRoS0[index]; }
+	[ForceInline] void store(uint, uint, float) {}
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO float4, 1 RO float4, 2 RO float4, 3 RW float4 (gptLayerNorm, gptMatmul)
+struct GptIO_V012_W3 : IGptIO {
+	[ForceInline] float4 load4(uint slot, uint index) {
+		if(slot == 0) return gptRoV0[index];
+		if(slot == 1) return gptRoV1[index];
+		if(slot == 2) return gptRoV2[index];
+		return gptRwV3[index];
 	}
-	float load(uint slot, uint index) {
-		switch(slot) {
-		case 0: return gptV0[index >> 2][index & 3];
-		case 1: return gptV1[index >> 2][index & 3];
-		case 2: return gptV2[index >> 2][index & 3];
-		default: return gptV3[index >> 2][index & 3];
-		}
-	}
-	void store(uint slot, uint index, float value) {
-		switch(slot) {
-		case 0: gptV0[index >> 2][index & 3] = value; break;
-		case 1: gptV1[index >> 2][index & 3] = value; break;
-		case 2: gptV2[index >> 2][index & 3] = value; break;
-		default: gptV3[index >> 2][index & 3] = value; break;
-		}
-	}
-	uint param(uint k) { return params.p[k]; }
+	[ForceInline] void store4(uint, uint index, float4 value) { gptRwV3[index] = value; }
+	[ForceInline] float load(uint, uint) { return 0.0; }
+	[ForceInline] void store(uint, uint, float) {}
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO float4, 1 RW float4 (gptAttention)
+struct GptIO_V0_W1 : IGptIO {
+	[ForceInline] float4 load4(uint, uint index) { return gptRoV0[index]; }
+	[ForceInline] void store4(uint, uint index, float4 value) { gptRwV1[index] = value; }
+	[ForceInline] float load(uint, uint) { return 0.0; }
+	[ForceInline] void store(uint, uint, float) {}
+	[ForceInline] uint param(uint k) { return params.p[k]; }
+}
+
+// Slot 0 RO float4, 1 RO float4, 2 RW float (gptLogits)
+struct GptIO_V01_WS2 : IGptIO {
+	[ForceInline] float4 load4(uint slot, uint index) { return slot == 0 ? gptRoV0[index] : gptRoV1[index]; }
+	[ForceInline] void store4(uint, uint, float4) {}
+	[ForceInline] float load(uint, uint) { return 0.0; }
+	[ForceInline] void store(uint, uint index, float value) { gptRwS2[index] = value; }
+	[ForceInline] uint param(uint k) { return params.p[k]; }
 }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void gptEmbed(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptEmbedKernel(io, t, g); }
+void gptEmbed(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_S0_V12_W3 io; gptEmbedKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void gptLayerNorm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptLayerNormKernel(io, t, g); }
+void gptLayerNorm(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_V012_W3 io; gptLayerNormKernel(io, t, g); }
 
 [shader("compute")] [numthreads(16, 16, 1)]
-void gptMatmul(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptMatmulKernel(io, t, g); }
+void gptMatmul(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_V012_W3 io; gptMatmulKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void gptMatvec(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptMatvecKernel(io, t, g); }
+void gptMatvec(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_S0_V12_W3 io; gptMatvecKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void gptAttention(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptAttentionKernel(io, t, g); }
+void gptAttention(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_V0_W1 io; gptAttentionKernel(io, t, g); }
 
 [shader("compute")] [numthreads(256, 1, 1)]
-void gptLogits(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { BoundGptIO io; gptLogitsKernel(io, t, g); }
+void gptLogits(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) { GptIO_V01_WS2 io; gptLogitsKernel(io, t, g); }

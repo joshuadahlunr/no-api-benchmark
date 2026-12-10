@@ -33,12 +33,12 @@ struct BistroRoot : IGpuLoadable {
 
 BistroVaryings bistroDrawVertex(uint vertex, uint instance) {
 	let root = *gpuVertexData<BistroRoot>();
-	return bistroVertex(*root.frame, root.vertices[int(vertex)], instance);
+	return bistroVertex(loadViewProjOnly(root.frame), root.vertices[int(vertex)], instance);
 }
 
 float4 bistroShadowDrawVertex(uint vertex) {
 	let root = *gpuVertexData<BistroRoot>();
-	return sceneShadowVertex(*root.frame, root.vertices[int(vertex)].position);
+	return sceneShadowVertex(loadLightViewProjOnly(root.frame), root.vertices[int(vertex)].position);
 }
 
 SceneOutput bistroFragment(ScenePoint v, uint draw, bool alphaMask) {

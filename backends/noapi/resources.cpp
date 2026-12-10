@@ -35,9 +35,10 @@ public:
 		buffers_.resize(cfg_.count);
 		textures_.resize(cfg_.count);
 		if(cfg_.texture) {
-			heap_ = gpuMalloc<GpuTextureDescriptor>(q_, cfg_.count, MEMORY_DESCRIPTOR_HEAP);
 			desc_ = {.type = TEXTURE_2D, .dimensions = {cfg_.edge, cfg_.edge, 1}, .format = FORMAT_RGBA8_UNORM,
 				.usage = (TEXTURE_USAGE_FLAGS)(USAGE_SAMPLED | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST)};
+			desc_size_ = gpuTextureSizeAlign(q_, desc_);
+			heap_ = alloc_descriptor_heap(ctx_, cfg_.count);
 		}
 	}
 
@@ -52,14 +53,20 @@ public:
 		if(cfg_.texture) {
 			for(uint32_t i = 0; i < cfg_.count; ++i) {
 				auto& t = textures_[i];
-				t.memory = static_cast<gpu*>(gpuMalloc(q_, gpuTextureSizeAlign(q_, desc_), MEMORY_TEXTURE));
+				t.memory = static_cast<gpu*>(gpuMalloc(q_, desc_size_, MEMORY_TEXTURE));
+				if(!t.memory) throw std::runtime_error("gpuMalloc(MEMORY_TEXTURE) failed");
 				t.texture = gpuCreateTexture(q_, desc_, t.memory);
+				if(!t.texture) throw std::runtime_error("gpuCreateTexture failed");
 				heap_[i] = gpuTextureViewDescriptor(q_, t.texture, GpuViewDesc{});
 			}
-			for(auto& t: textures_) gpuFree(q_, t.memory);
+			// Reverse (LIFO) order avoids O(N^2) vector erase on textures_pending_initial_layout
+			for(size_t i = textures_.size(); i-- > 0;) gpuFree(q_, textures_[i].memory);
 		} else {
-			for(auto& b: buffers_) b = static_cast<gpu*>(gpuMalloc(q_, cfg_.bytes, 16, MEMORY_GPU));
-			for(auto& b: buffers_) gpuFree(q_, b);
+			for(auto& b: buffers_) {
+				b = static_cast<gpu*>(gpuMalloc(q_, cfg_.bytes, 16, MEMORY_GPU));
+				if(!b) throw std::runtime_error("gpuMalloc(MEMORY_GPU) failed");
+			}
+			for(size_t i = buffers_.size(); i-- > 0;) gpuFree(q_, buffers_[i]);
 		}
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -90,6 +97,7 @@ private:
 	std::vector<Texture> textures_;
 	GpuTextureDescriptor* heap_ = nullptr;
 	GpuTextureDesc desc_{};
+	GpuTextureSizeAlign desc_size_{};
 };
 
 class Transfer final : public Test {
@@ -126,7 +134,7 @@ public:
 			gpuMemCpy(cmd, staging_gpu_, device_, cfg_.bytes);
 			gpuSyncMemoryEXT(cmd, staging_gpu_);
 		}
-		wait(q_, gpuSubmit(q_, {&cmd, 1}));
+		wait(q_, submit_checked(q_, cmd));
 		if(!cfg_.upload) std::memcpy(host_.data(), staging_, cfg_.bytes);
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -181,6 +189,23 @@ public:
 		add_module("nab_common", embedded(nab_common_src));
 		add_module("salted_common", embedded(salted_common_src));
 		add_module("postprocess_common", embedded(postprocess_common_src));
+		if constexpr(Context::kLazyGraphicsPipeline) {
+			if(cfg_.graphics) {
+				dummy_target_ = create_texture(q_, 1, 1, USAGE_COLOR_ATTACHMENT);
+				const uint32_t indices[3] = {0, 1, 2};
+				dummy_indices_ = upload_gpu(q_, indices, sizeof indices);
+			}
+		}
+	}
+
+	~PipelineCreate() override {
+		if constexpr(Context::kLazyGraphicsPipeline) {
+			if(dummy_target_.memory || dummy_indices_) {
+				gpuWaitIdleEXT(q_);
+				free_texture(q_, dummy_target_);
+				if(dummy_indices_) gpuFree(q_, dummy_indices_);
+			}
+		}
 	}
 
 	FrameResult frame(uint64_t index) override {
@@ -190,6 +215,20 @@ public:
 		auto source = shader_source(pipeline_create::salt(cfg_, index));
 		auto t0 = std::chrono::steady_clock::now();
 		GpuPipeline* pipeline = create(source);
+		if constexpr(Context::kLazyGraphicsPipeline) {
+			if(cfg_.graphics) {
+				// no-api/webgpu defers wgpuDeviceCreateRenderPipeline until the first draw; recording
+				// a pass + draw and freeing the command buffer forces actual pipeline creation synchronously.
+				GpuCommandBuffer* cmd = gpuStartCommandRecording(q_);
+				GpuColorAttachment color{.texture = dummy_target_.texture, .loadOp = LOAD_OP_DONT_CARE, .storeOp = STORE_OP_DONT_CARE};
+				GpuRenderPassDesc pass{.colorAttachments = {&color, 1}};
+				gpuBeginRenderPass(cmd, pass);
+				gpuSetPipeline(cmd, pipeline);
+				gpuDrawIndexedInstanced(cmd, dummy_indices_, dummy_indices_, dummy_indices_, 3, 1);
+				gpuEndRenderPass(cmd);
+				gpuFreeCommandBuffer(cmd);
+			}
+		}
 		gpuFreePipeline(q_, pipeline);
 		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
 		return result;
@@ -213,7 +252,7 @@ public:
 			gpuSetPipeline(cmd, pipeline);
 			gpuDrawIndexedInstanced(cmd, index_gpu, index_gpu, index_gpu, 3, 1);
 			gpuEndRenderPass(cmd);
-			wait(q_, gpuSubmit(q_, {&cmd, 1}));
+			wait(q_, submit_checked(q_, cmd));
 			out = read_texture(ctx_, target);
 			free_texture(q_, target);
 			for(void* p: owned) gpuFree(q_, p);
@@ -221,7 +260,7 @@ public:
 			gpu* output = upload_gpu(q_, nullptr, pipeline_create::kComputeWords * 4);
 			gpuSetPipeline(cmd, pipeline);
 			gpuDispatch(cmd, output, {1, 1, 1});
-			wait(q_, gpuSubmit(q_, {&cmd, 1}));
+			wait(q_, submit_checked(q_, cmd));
 			auto bytes = read_memory(ctx_, output, pipeline_create::kComputeWords * 4);
 			out = words_image(bytes.data(), bytes.size());
 			gpuFree(q_, output);
@@ -251,6 +290,8 @@ private:
 	Context& ctx_;
 	GpuQueue* q_;
 	pipeline_create::Config cfg_;
+	Texture dummy_target_{};
+	gpu* dummy_indices_ = nullptr;
 };
 
 }  // namespace

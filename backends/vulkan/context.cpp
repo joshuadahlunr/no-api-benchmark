@@ -32,8 +32,10 @@ Context::Context(const BackendOptions& options) {
 	req.optional_features.textureCompressionASTC_LDR = VK_TRUE;
 	req.optional_features.samplerAnisotropy = VK_TRUE;
 #if NAB_VK14
-	// nab-vulkan-1.4 reaches per-draw data through buffer device addresses (core in 1.2)
+	// nab-vulkan-1.4 reaches per-draw and compute data through buffer device addresses (core in 1.2)
+	// and uses inline shader modules in pipeline creation (maintenance5, core in 1.4)
 	req.features12.bufferDeviceAddress = VK_TRUE;
+	req.features14.maintenance5 = VK_TRUE;
 #endif
 	device_ = vkdev::create_device(options, req);
 
@@ -74,10 +76,13 @@ Context::Context(const BackendOptions& options) {
 		.queueFamilyIndex = queue_family,
 	};
 	NAB_VK(vkCreateCommandPool(device, &pool_info, nullptr, &one_shot_pool_));
+	VkPipelineCacheCreateInfo cache_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+	NAB_VK(vkCreatePipelineCache(device, &cache_info, nullptr, &pipeline_cache));
 }
 
 Context::~Context() {
 	if(device) vkDeviceWaitIdle(device);
+	if(pipeline_cache) vkDestroyPipelineCache(device, pipeline_cache, nullptr);
 	if(one_shot_pool_) vkDestroyCommandPool(device, one_shot_pool_, nullptr);
 	if(allocator) vmaDestroyAllocator(allocator);
 	vkdev::destroy_device(device_);
@@ -353,9 +358,30 @@ VkShaderModule Context::create_shader(const unsigned char* spirv, size_t size) {
 
 VkPipeline Context::create_compute_pipeline(VkPipelineLayout layout, const unsigned char* spirv, size_t size,
 	const uint32_t* specialization) {
-	VkShaderModule module = create_shader(spirv, size);
 	VkSpecializationMapEntry entry{.constantID = 0, .offset = 0, .size = sizeof(uint32_t)};
 	VkSpecializationInfo spec{.mapEntryCount = 1, .pMapEntries = &entry, .dataSize = sizeof(uint32_t), .pData = specialization};
+#if NAB_VK14
+	VkShaderModuleCreateInfo mod_info{
+		.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+		.codeSize = size,
+		.pCode = reinterpret_cast<const uint32_t*>(spirv),
+	};
+	VkComputePipelineCreateInfo info{
+		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+		.stage = {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+			.pNext = &mod_info,
+			.stage = VK_SHADER_STAGE_COMPUTE_BIT,
+			.pName = "main",
+			.pSpecializationInfo = specialization ? &spec : nullptr,
+		},
+		.layout = layout,
+	};
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	NAB_VK(vkCreateComputePipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline));
+	return pipeline;
+#else
+	VkShaderModule module = create_shader(spirv, size);
 	VkComputePipelineCreateInfo info{
 		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
 		.stage = {
@@ -368,10 +394,11 @@ VkPipeline Context::create_compute_pipeline(VkPipelineLayout layout, const unsig
 		.layout = layout,
 	};
 	VkPipeline pipeline = VK_NULL_HANDLE;
-	VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+	VkResult r = vkCreateComputePipelines(device, pipeline_cache, 1, &info, nullptr, &pipeline);
 	vkDestroyShaderModule(device, module, nullptr);
 	if(r != VK_SUCCESS) fail(r, "vkCreateComputePipelines");
 	return pipeline;
+#endif
 }
 
 void Context::submit_and_wait(const std::function<void(VkCommandBuffer)>& record) {

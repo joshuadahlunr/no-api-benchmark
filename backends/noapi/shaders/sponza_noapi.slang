@@ -45,18 +45,18 @@ struct HeapSurface : ISceneSurface {
 			: which == kSceneEmissive ? material.emissiveTexture : material.metalRoughTexture;
 		return gpuSample2DGrad(texture, gpuGetSamplerIndex(materialSampler()), uv, ddx, ddy);
 	}
-	float4 shadow(float2 uv) { return gpuSample(shadowMap, gpuGetSamplerIndex(shadowSampler()), float3(uv, 0.0), 0u, 0.0); }
+	float4 shadow(float2 uv) { return gpuSample2D(shadowMap, gpuGetSamplerIndex(shadowSampler()), uv); }
 	float4 environment(float2 uv, float lod) { return gpuSample(skyTexture, gpuGetSamplerIndex(materialSampler()), float3(uv, 0.0), 0u, lod); }
 }
 
 SceneVaryings sponzaVertex(uint vertex) {
 	let root = *gpuVertexData<SponzaRoot>();
-	return sceneVertex(*root.frame, root.vertices[int(vertex)]);
+	return sceneVertex(loadViewProjOnly(root.frame), root.vertices[int(vertex)]);
 }
 
 float4 sponzaShadowVertex(uint vertex) {
 	let root = *gpuVertexData<SponzaRoot>();
-	return sceneShadowVertex(*root.frame, root.vertices[int(vertex)].position);  // the unread fields' loads are dead code
+	return sceneShadowVertex(loadLightViewProjOnly(root.frame), root.vertices[int(vertex)].position);
 }
 
 SceneOutput sponzaFragment(SceneVaryings v, bool alphaMask) {

@@ -7,7 +7,7 @@ import noapi;
 __exported import drawcalls_noapi;
 import nab_common;
 
-// Must match BindingRoot in backends/noapi/binding_changes.cpp (24 bytes)
+// Must match BindingRoot in backends/noapi/graphics.cpp (24 bytes)
 struct BindingRoot : IGpuLoadable {
 	GpuPtr<float2> vertices;
 	GpuPtr<Object> objects;

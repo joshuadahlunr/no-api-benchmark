@@ -19,6 +19,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace nab::wgpudev {
 
@@ -30,6 +32,14 @@ struct ErrorLog {
 	std::string first;
 };
 
+// In-memory pipeline/shader blob cache for native Dawn (WGPUDawnCacheDeviceDescriptor), matching
+// the cache Chrome attaches to Dawn in the browser. Without it, native Dawn's BlobCache is a no-op
+// and warm pipeline creation recompiles WGSL through Tint on every call.
+struct BlobCache {
+	std::mutex mutex;
+	std::unordered_map<std::string, std::vector<uint8_t>> entries;
+};
+
 struct Device {
 	WGPUInstance instance = nullptr;
 	WGPUAdapter adapter = nullptr;
@@ -37,6 +47,7 @@ struct Device {
 	WGPUQueue queue = nullptr;
 	WGPULimits limits{};
 	std::unique_ptr<ErrorLog> errors;
+	std::unique_ptr<BlobCache> cache;
 	DeviceInfo info;
 };
 

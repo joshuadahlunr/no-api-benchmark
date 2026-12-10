@@ -76,3 +76,31 @@ struct GpuSceneFrame : ISceneFrame {
 	float4 getProjection() { return asfloat(at.offset(480).loadU32x4()); }
 	float4 getEffects() { return asfloat(at.offset(496).loadU32x4()); }
 }
+
+// Targeted partial loaders so vertex, cull and post passes do not materialize all 512 bytes of SceneFrame
+SceneFrame loadViewProjOnly(GpuPtr<SceneFrame> p) {
+	SceneFrame f = {};
+	[ForceUnroll] for(int r = 0; r < 4; ++r) f.viewProj[r] = asfloat(p.address.offset(r * 16).loadU32x4());
+	return f;
+}
+
+SceneFrame loadLightViewProjOnly(GpuPtr<SceneFrame> p) {
+	SceneFrame f = {};
+	[ForceUnroll] for(int r = 0; r < 4; ++r) f.lightViewProj[r] = asfloat(p.address.offset(64 + r * 16).loadU32x4());
+	return f;
+}
+
+SceneFrame loadCullMatrices(GpuPtr<SceneFrame> p) {
+	SceneFrame f = {};
+	[ForceUnroll] for(int r = 0; r < 4; ++r) f.viewProj[r] = asfloat(p.address.offset(r * 16).loadU32x4());
+	[ForceUnroll] for(int r = 0; r < 4; ++r) f.lightViewProj[r] = asfloat(p.address.offset(64 + r * 16).loadU32x4());
+	return f;
+}
+
+SceneFrame loadPostFrame(GpuPtr<SceneFrame> p) {
+	SceneFrame f = {};
+	f.lighting = asfloat(p.address.offset(464).loadU32x4());
+	f.projection = asfloat(p.address.offset(480).loadU32x4());
+	f.effects = asfloat(p.address.offset(496).loadU32x4());
+	return f;
+}

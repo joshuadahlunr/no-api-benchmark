@@ -82,15 +82,10 @@ public:
 		}
 		for(auto& s: plan_.steps) {
 			KernelPush push{};
-			std::vector<lvk::BufferHandle> deps;
 			for(uint32_t i = 0; i < compute::kSlots; ++i)
-				if(s.slots[i] >= 0) {
-					push.slots[i] = ctx_.ctx->gpuAddress(buffers_[s.slots[i]]);
-					deps.push_back(buffers_[s.slots[i]]);
-				}
+				if(s.slots[i] >= 0) push.slots[i] = ctx_.ctx->gpuAddress(buffers_[s.slots[i]]);
 			std::copy(s.params.begin(), s.params.end(), push.params);
 			pushes_.push_back(push);
-			deps_.push_back(std::move(deps));
 		}
 	}
 
@@ -101,18 +96,22 @@ public:
 
 		auto& cmd = frames_.begin();
 		lvk::ComputePipelineHandle bound;
+		const lvk::Barrier compute_barrier{
+			.srcStages = lvk::PipelineStageBits_Compute,
+			.srcAccess = lvk::AccessBits_ShaderWrite,
+			.dstStages = lvk::PipelineStageBits_Compute,
+			.dstAccess = lvk::AccessBits_ShaderRead | lvk::AccessBits_ShaderWrite,
+		};
 		for(size_t i = 0; i < plan_.steps.size(); ++i) {
 			const auto& s = plan_.steps[i];
+			if(s.barrier_before || i == 0) cmd.cmdBarrier(compute_barrier);
 			lvk::ComputePipelineHandle p = pipelines_[(int)s.kernel];
 			if(p != bound) {
 				cmd.cmdBindComputePipeline(p);
 				bound = p;
 			}
 			cmd.cmdPushConstants(pushes_[i]);
-			// The first step also orders against the previous frame, which wrote the same buffers
-			lvk::Dependencies deps;
-			if(s.barrier_before || i == 0) deps.buffers = {deps_[i].data(), deps_[i].size()};
-			cmd.cmdDispatch({s.groups_x, s.groups_y, 1}, deps);
+			cmd.cmdDispatch({s.groups_x, s.groups_y, 1});
 		}
 		frames_.submit();
 
@@ -135,7 +134,6 @@ private:
 	std::array<lvk::Holder<lvk::ShaderModuleHandle>, compute::kKernelCount> modules_;
 	std::array<lvk::Holder<lvk::ComputePipelineHandle>, compute::kKernelCount> pipelines_;
 	std::vector<KernelPush> pushes_;
-	std::vector<std::vector<lvk::BufferHandle>> deps_;
 };
 
 }  // namespace

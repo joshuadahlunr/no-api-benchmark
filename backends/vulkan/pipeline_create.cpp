@@ -1,6 +1,7 @@
-// Raw Vulkan pipeline_create: vkCreateShaderModule from precompiled SPIR-V and vkCreate*Pipelines,
-// then destroy, per frame. No VkPipelineCache: a cold frame's specialization constant is new, so no
-// cache could hold it, and a warm frame is served by the driver's own in-memory cache.
+// Raw Vulkan pipeline_create: vkCreate*Pipelines from precompiled SPIR-V with ctx_.pipeline_cache
+// (and inline VkShaderModuleCreateInfo via maintenance5 on nab-vulkan-1.4), then destroy, per
+// frame. A cold frame's specialization constant is new so the cache misses; a warm frame hits
+// ctx_.pipeline_cache on every driver.
 
 #include "pipelines.h"
 #include "tests.h"

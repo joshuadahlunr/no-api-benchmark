@@ -12,7 +12,7 @@ public:
 	explicit NoGraphicsAPIBackend(const BackendOptions& options) : ctx_(options) {}
 
 	std::string name() const override { return "nographicsapi"; }
-	DeviceInfo device_info() const override { return ctx_.info; }
+	DeviceInfo device_info() const override { return ctx_.device_info(); }
 	std::vector<std::string> tests() const override { return all_tests(); }
 
 	std::unique_ptr<Test> create_test(const std::string& test, const Params& params) override {

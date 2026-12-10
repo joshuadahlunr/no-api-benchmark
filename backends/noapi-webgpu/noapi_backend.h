@@ -18,20 +18,34 @@
 #include <wgpu_device.h>
 
 #include <memory>
+#include <mutex>
+#include <string_view>
+#include <vector>
 
 namespace nab::noapi {
 
 class Context {
 public:
+	static constexpr bool kLazyGraphicsPipeline = true;
+	static constexpr bool kTimerWaitsSubmission = true;
+
 	explicit Context(const BackendOptions& options);
 	~Context();
 	Context(const Context&) = delete;
 	Context& operator=(const Context&) = delete;
 
+	size_t min_heap_bytes() const { return 0; }
+	void record_unsupported(std::string_view message);
+	void throw_if_unsupported();
+
 	wgpudev::Device device;
 	GpuQueue* queue = nullptr;
 	DeviceInfo info;
 	std::string suffix;  // "-<ablation>" in an ablation build (see apply_ablations), else empty
+
+private:
+	std::mutex diag_mutex_;
+	std::vector<std::string> unsupported_;
 };
 
 // Two GPU timestamps around one frame's work; one per frame in flight
@@ -64,8 +78,11 @@ inline void require_indirect(Context& ctx) {
 		throw Unsupported("device lacks indirect-first-instance");
 }
 
-// Throws if Dawn reported an error (validation, device loss) since the device was created
-inline void check_errors(Context& ctx) { wgpudev::check_errors(ctx.device); }
+// Throws if Dawn reported an error (validation, device loss) or no-api reported an unsupported operation
+inline void check_errors(Context& ctx) {
+	wgpudev::check_errors(ctx.device);
+	ctx.throw_if_unsupported();
+}
 
 std::unique_ptr<Test> create_drawcalls(Context& ctx, const Params& params);
 

@@ -44,9 +44,22 @@ public:
 		auto vertices = drawcalls::make_vertices(cfg_);
 		auto indices = drawcalls::make_indices();
 		auto objects = drawcalls::make_objects(cfg_);
-		vertices_ = upload(vertices.data(), vertices.size() * sizeof(float));
-		indices_ = upload(indices.data(), indices.size() * sizeof(uint32_t));
-		objects_ = upload(objects.data(), objects.size() * sizeof(drawcalls::Object));
+		{
+			Uploader up(ctx_);
+			auto add = [&](const void* data, uint64_t bytes) {
+				auto r = gpu_.allocate(bytes);
+				up.buffer({r.gpu, bytes}, data, bytes);
+				return gpu::GpuRange{r.gpu, bytes};
+			};
+			vertices_ = add(vertices.data(), vertices.size() * sizeof(float));
+			indices_ = add(indices.data(), indices.size() * sizeof(uint32_t));
+			objects_ = add(objects.data(), objects.size() * sizeof(drawcalls::Object));
+			if(variant_ == Variant::Indirect) {
+				auto cmds = drawcalls::make_indirect(cfg_);
+				args_ = add(cmds.data(), cmds.size() * sizeof(drawcalls::DrawIndexedIndirect));
+			}
+			up.finish();
+		}
 		const auto* v = static_cast<const float*>(vertices_.gpu);
 		const auto* o = static_cast<const drawcalls::Object*>(objects_.gpu);
 
@@ -67,10 +80,6 @@ public:
 			auto root = cpu_.allocate(sizeof(DrawRoot), 16);
 			*reinterpret_cast<DrawRoot*>(root.cpu) = {v, o};
 			roots_ = reinterpret_cast<const DrawRoot*>(root.gpu);
-			if(variant_ == Variant::Indirect) {
-				auto cmds = drawcalls::make_indirect(cfg_);
-				args_ = upload(cmds.data(), cmds.size() * sizeof(drawcalls::DrawIndexedIndirect));
-			}
 			break;
 		}
 		}
@@ -147,12 +156,6 @@ public:
 
 private:
 	enum class Variant { Native, Push, BaseInstance, Indirect };
-
-	gpu::GpuRange upload(const void* data, uint64_t bytes) {
-		auto r = gpu_.allocate(bytes);
-		ctx_.upload({r.gpu, bytes}, data, bytes);
-		return {r.gpu, bytes};
-	}
 
 	Context& ctx_;
 	drawcalls::Config cfg_;

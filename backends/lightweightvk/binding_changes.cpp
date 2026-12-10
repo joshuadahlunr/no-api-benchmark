@@ -48,17 +48,15 @@ public:
 			.wrapU = lvk::SamplerWrap_Clamp, .wrapV = lvk::SamplerWrap_Clamp, .wrapW = lvk::SamplerWrap_Clamp}, &result);
 		check(result, "createSampler");
 		target_ = ctx_.ctx->createTexture({.format = lvk::Format_RGBA_UN8, .dimensions = {g.width, g.height, 1},
-			.usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled}, "nab target", &result);
+			.usage = lvk::TextureUsageBits_Attachment}, "nab target", &result);
 		check(result, "createTexture");
 
 		vs_ = ctx_.shader(binding_changes_vs, sizeof binding_changes_vs, lvk::Stage_Vert);
 		fs_ = ctx_.shader(binding_changes_fs, sizeof binding_changes_fs, lvk::Stage_Frag);
-		specialization_.resize(cfg_.distinct);
 		for(uint32_t p = 0; p < cfg_.distinct; ++p) {
-			specialization_[p] = p;
 			lvk::RenderPipelineDesc desc{.vertexInput = grid_vertex_input(), .smVert = vs_, .smFrag = fs_};
 			desc.specInfo.entries[0] = {.constantId = 0, .offset = 0, .size = sizeof(uint32_t)};
-			desc.specInfo.data = &specialization_[p];
+			desc.specInfo.data = &p;
 			desc.specInfo.dataSize = sizeof(uint32_t);
 			desc.color[0].format = lvk::Format_RGBA_UN8;
 			pipelines_.push_back(ctx_.ctx->createRenderPipeline(desc, &result));
@@ -77,8 +75,6 @@ public:
 		lvk::Framebuffer fb;
 		fb.color[0].texture = target_;
 		cmd.cmdBeginRendering(pass, fb);
-		cmd.cmdBindViewport({0, 0, (float)cfg_.grid.width, (float)cfg_.grid.height, 0, 1});
-		cmd.cmdBindScissorRect({0, 0, cfg_.grid.width, cfg_.grid.height});
 		cmd.cmdBindVertexBuffer(0, vertices_);
 		cmd.cmdBindIndexBuffer(indices_, lvk::IndexFormat_UI32);
 		Push push{.objects = objects_address_, .sampler = sampler_.index()};
@@ -89,9 +85,14 @@ public:
 				cmd.cmdBindRenderPipeline(pipelines_[p]);
 				bound_pipeline = p;
 			}
-			push.object = i;
-			push.texture = textures_[binding_changes::texture_of(cfg_, i)].index();
-			cmd.cmdPushConstants(push);
+			if(i == 0) {
+				push.object = 0;
+				push.texture = textures_[binding_changes::texture_of(cfg_, 0)].index();
+				cmd.cmdPushConstants(push);
+			} else {
+				uint32_t per_draw[2] = {i, textures_[binding_changes::texture_of(cfg_, i)].index()};
+				cmd.cmdPushConstants(per_draw, offsetof(Push, object));
+			}
 			cmd.cmdDrawIndexed(drawcalls::kIndicesPerDraw, 1, 0, (int32_t)(i * drawcalls::kVerticesPerDraw), 0);
 		}
 		cmd.cmdEndRendering();
@@ -115,7 +116,6 @@ private:
 	lvk::Holder<lvk::SamplerHandle> sampler_;
 	lvk::Holder<lvk::TextureHandle> target_;
 	lvk::Holder<lvk::ShaderModuleHandle> vs_, fs_;
-	std::vector<uint32_t> specialization_;
 	std::vector<lvk::Holder<lvk::RenderPipelineHandle>> pipelines_;
 };
 
