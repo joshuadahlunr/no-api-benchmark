@@ -1,32 +1,28 @@
 #!/usr/bin/env python3
-"""Make the committed GPT-2 reference (harness/include/nab/tests/gpt2.h) with Hugging Face transformers.
+"""Generates the committed GPT-2 reference (harness/include/nab/tests/gpt2.h) with Hugging Face transformers.
 
-    scripts/gpt2_reference.py --python-env ~/.cache/nab/gpt2-ref   # a venv with torch (CPU) and transformers
+Writes tests/reference/gpt2.json containing the prompt, its token ids, and the pinned model revision.
+For each prefill length the test runs, it writes tests/reference/gpt2-<tokens>.f32 as two rows of 50257 little-endian float32 logits.
+Row 0 holds the logits for the last prompt token after prefilling `tokens` tokens, and row 1 holds those for the next prompt token run as one decode step against the KV cache.
+Both rows come from the model's own fp32 CPU forward pass independently of how the benchmark computes them.
 
-Writes tests/reference/gpt2.json -- the prompt, its token ids, and the pinned model revision -- and,
-for each prefill length the test runs, tests/reference/gpt2-<tokens>.f32: two rows of 50257 float32
-logits, little endian. Row 0 is the logits for the last prompt token after prefilling `tokens` of
-them, row 1 those for the next prompt token run as one decode step against the KV cache, exactly the
-two the benchmark's frame produces. Both come from the model's own forward pass in fp32 on the CPU,
-with no attention to how the benchmark computes them.
+Weights are loaded from assets/data/gpt2/model.safetensors (assets/fetch.py gpt2) so the reference uses the exact bytes the benchmark loads.
+Only the tokenizer is fetched from Hugging Face at the same pinned revision.
 
-The weights are assets/data/gpt2/model.safetensors (assets/fetch.py gpt2), loaded from that file so
-the reference uses the same bytes the benchmark does. Only the tokenizer is fetched from Hugging Face,
-at the same pinned revision.
+Usage: python3 scripts/gpt2_reference.py [--python-env VENV]
 """
 import argparse
 import json
 import os
+import pathlib
 import subprocess
 import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = pathlib.Path(__file__).resolve().parent.parent
 REVISION = "607a30d783dfa663caf39e06633721c8d4cfcd7e"  # openai-community/gpt2, as in assets/manifest.json
 LENGTHS = [32, 64, 128]
 
-# Public domain (Dickens, A Tale of Two Cities, 1859): plain prose the model predicts well, so the
-# logits it is checked on are confident ones
+# Public domain prose (Dickens, A Tale of Two Cities, 1859) produces confident logits for verification.
 PROMPT = (
 	"It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of "
 	"foolishness, it was the epoch of belief, it was the epoch of incredulity, it was the season of Light, "
@@ -41,56 +37,76 @@ PROMPT = (
 )
 
 
-def main() -> int:
-	ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-	ap.add_argument("--python-env", help="run inside this virtual environment (one with torch and transformers)")
-	args = ap.parse_args()
-	if args.python_env and Path(sys.prefix).resolve() != Path(args.python_env).resolve():
-		python = Path(args.python_env) / "bin" / "python"
-		return subprocess.call([str(python), __file__], env={**os.environ, "VIRTUAL_ENV": args.python_env})
-
-	import numpy as np
+def load_gpt2_model(weights_path: pathlib.Path):
+	"""Loads the pinned GPT-2 weights in fp32 CPU evaluation mode."""
+	import safetensors.torch
 	import torch
-	from safetensors.torch import load_file
-	from transformers import GPT2Config, GPT2LMHeadModel, GPT2TokenizerFast
+	import transformers
 
-	weights = ROOT / "assets" / "data" / "gpt2" / "model.safetensors"
-	if not weights.exists():
-		sys.exit(f"{weights} is missing; run assets/fetch.py gpt2")
 	torch.set_grad_enabled(False)
 	torch.manual_seed(0)
-	config = GPT2Config.from_pretrained("openai-community/gpt2", revision=REVISION)
-	model = GPT2LMHeadModel(config).eval().float()
-	state = load_file(str(weights))
+	config = transformers.GPT2Config.from_pretrained("openai-community/gpt2", revision=REVISION)
+	model = transformers.GPT2LMHeadModel(config).eval().float()
+	state = safetensors.torch.load_file(str(weights_path))
 	missing, unexpected = model.transformer.load_state_dict(state, strict=False)
-	# attn.bias / masked_bias are causal-mask buffers, not weights
-	if [m for m in missing if not m.endswith(("attn.bias", "attn.masked_bias"))] or [u for u in unexpected if not u.endswith(("attn.bias", "attn.masked_bias"))]:
+	# Causal-mask buffers (attn.bias and attn.masked_bias) are not stored as weights.
+	mask_suffixes = ("attn.bias", "attn.masked_bias")
+	missing_weights = [name for name in missing if not name.endswith(mask_suffixes)]
+	unexpected_weights = [name for name in unexpected if not name.endswith(mask_suffixes)]
+	if missing_weights or unexpected_weights:
 		sys.exit(f"weights do not match the model: missing {missing}, unexpected {unexpected}")
 	model.tie_weights()
-	tokenizer = GPT2TokenizerFast.from_pretrained("openai-community/gpt2", revision=REVISION)
+	return model
+
+
+def write_logits_references(model, tokenizer, tokens: list[int], output_dir: pathlib.Path) -> None:
+	"""Runs prefill and cached decode passes for each configured length and writes binary logit files."""
+	import numpy
+	import torch
+
+	for length in LENGTHS:
+		token_ids = torch.tensor([tokens[:length + 1]])
+		prefill = model(token_ids[:, :length], use_cache=True)
+		decode = model(token_ids[:, length:length + 1], past_key_values=prefill.past_key_values, use_cache=True)
+		rows = numpy.stack([prefill.logits[0, -1].numpy(), decode.logits[0, -1].numpy()]).astype("<f4")
+		# Cached decode must agree with a full forward pass to validate the reference.
+		full = model(token_ids).logits[0, -1].numpy()
+		max_error = numpy.abs(full - rows[1]).max()
+		assert max_error < 1e-3, max_error
+		rows.tofile(output_dir / f"gpt2-{length}.f32")
+		top_tokens = [tokenizer.decode([int(index)]) for index in rows.argmax(axis=1)]
+		print(f"gpt2-{length}.f32: next tokens {top_tokens!r}, logit range {rows.min():.2f}..{rows.max():.2f}")
+
+
+def main() -> int:
+	"""CLI entry point for generating the committed GPT-2 reference files."""
+	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+	parser.add_argument("--python-env", help="run inside this virtual environment (one with torch and transformers)")
+	arguments = parser.parse_args()
+	if arguments.python_env and pathlib.Path(sys.prefix).resolve() != pathlib.Path(arguments.python_env).resolve():
+		python_binary = pathlib.Path(arguments.python_env) / "bin" / "python"
+		return subprocess.call([str(python_binary), __file__], env={**os.environ, "VIRTUAL_ENV": arguments.python_env})
+
+	import transformers
+
+	weights_path = ROOT / "assets" / "data" / "gpt2" / "model.safetensors"
+	if not weights_path.exists():
+		sys.exit(f"{weights_path} is missing; run assets/fetch.py gpt2")
+	model = load_gpt2_model(weights_path)
+	tokenizer = transformers.GPT2TokenizerFast.from_pretrained("openai-community/gpt2", revision=REVISION)
 	tokens = tokenizer(PROMPT)["input_ids"]
 	if len(tokens) <= max(LENGTHS):
 		sys.exit(f"the prompt is only {len(tokens)} tokens")
 
-	out = ROOT / "tests" / "reference"
-	out.mkdir(parents=True, exist_ok=True)
-	(out / "gpt2.json").write_text(json.dumps({
+	output_dir = ROOT / "tests" / "reference"
+	output_dir.mkdir(parents=True, exist_ok=True)
+	(output_dir / "gpt2.json").write_text(json.dumps({
 		"model": f"openai-community/gpt2@{REVISION}",
 		"source": "scripts/gpt2_reference.py",
 		"prompt": PROMPT,
 		"tokens": tokens,
 	}, indent=1) + "\n")
-	for n in LENGTHS:
-		ids = torch.tensor([tokens[:n + 1]])
-		prefill = model(ids[:, :n], use_cache=True)
-		decode = model(ids[:, n:n + 1], past_key_values=prefill.past_key_values, use_cache=True)
-		rows = np.stack([prefill.logits[0, -1].numpy(), decode.logits[0, -1].numpy()]).astype("<f4")
-		# The cached decode step has to agree with a full forward pass, or the reference itself is off
-		full = model(ids).logits[0, -1].numpy()
-		assert np.abs(full - rows[1]).max() < 1e-3, np.abs(full - rows[1]).max()
-		rows.tofile(out / f"gpt2-{n}.f32")
-		top = [tokenizer.decode([int(i)]) for i in rows.argmax(axis=1)]
-		print(f"gpt2-{n}.f32: next tokens {top!r}, logit range {rows.min():.2f}..{rows.max():.2f}")
+	write_logits_references(model, tokenizer, tokens, output_dir)
 	return 0
 
 

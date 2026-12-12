@@ -1,6 +1,4 @@
-# sebbbi/NoGraphicsAPI. Shaders are Slang sources compiled offline to SPIR-V with the same slangc as
-# every other framework, against NoGraphicsAPI's shader ABI (docs/slang.md: GPU_ROOT, descriptor heap
-# indices, C layout, row-major matrices; nab_slang_spirv_nga), and handed to its PSO creation as bytes.
+# Build sebbbi/NoGraphicsAPI and compile its Slang shaders offline to SPIR-V using nab_slang_spirv_nga.
 find_package(Vulkan REQUIRED)
 nab_add_backend(nographicsapi
 	backend.cpp

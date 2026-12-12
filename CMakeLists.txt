@@ -10,13 +10,8 @@ option(NAB_BACKEND_NOAPI_VULKAN "Build the no-api/Vulkan backend" ON)
 option(NAB_ENABLE_WEBGPU "Configure no-api's WebGPU backend (builds Dawn from source; slow)" OFF)
 option(NAB_BACKEND_WEBGPU_DAWN "Build the raw WebGPU (Dawn) baseline backend; needs NAB_ENABLE_WEBGPU" ON)
 option(NAB_BACKEND_NOAPI_WEBGPU "Build the no-api/WebGPU backend; needs NAB_ENABLE_WEBGPU" ON)
-# Frameworks that vendor their own copies of shared dependencies (volk, VMA, glslang) can't live in one
-# CMake project, so each build directory builds one group and run_all.py takes several of them:
-#   core             raw Vulkan, raw Dawn, no-api/Vulkan, no-api/WebGPU
-#   noapi-ablations  no-api built with its ablations, and only the ablated no-api backends, so the
-#                    as-shipped rows in core never carry the ablation code
-#   lightweightvk    LightweightVK, through its own dependency setup (its recommended path)
-#   nographicsapi    sebbbi/NoGraphicsAPI (Vulkan 1.4 + VK_EXT_descriptor_heap)
+# Separate build groups keep frameworks with conflicting vendored dependencies isolated.
+# Groups: core, noapi-ablations, lightweightvk, nographicsapi.
 set(NAB_BUILD_GROUP "core" CACHE STRING "Which backends this build directory builds: core, noapi-ablations, lightweightvk or nographicsapi")
 set_property(CACHE NAB_BUILD_GROUP PROPERTY STRINGS core noapi-ablations lightweightvk nographicsapi)
 if(NOT NAB_BUILD_GROUP MATCHES "^(core|noapi-ablations|lightweightvk|nographicsapi)$")
@@ -26,11 +21,11 @@ set(NAB_NOAPI_ABLATIONS OFF)
 if(NAB_BUILD_GROUP STREQUAL "noapi-ablations")
 	set(NAB_NOAPI_ABLATIONS ON)
 endif()
-# One switch for every benchmarked library, so no framework gets an optimization the others don't
+# Apply LTO uniformly across every benchmarked framework.
 option(NAB_ENABLE_LTO "Build every benchmarked library and backend with LTO" OFF)
+option(NAB_ENABLE_ASSERTS "Keep NAB_ASSERT checks active even in Release builds" OFF)
 
-# The browser tier: an Emscripten build of the WebGPU rows (raw Dawn, no-api/WebGPU) that runs in Chrome.
-# Configure with emcmake; see web/README.md.
+# Emscripten builds the browser WebGPU rows; configure with emcmake.
 if(EMSCRIPTEN)
 	if(NOT NAB_BUILD_GROUP MATCHES "^(core|noapi-ablations)$")
 		message(FATAL_ERROR "Only the core and noapi-ablations groups have a browser build")
@@ -38,7 +33,7 @@ if(EMSCRIPTEN)
 	set(NAB_ENABLE_WEBGPU ON CACHE BOOL "" FORCE)
 	set(NAB_BACKEND_VULKAN OFF CACHE BOOL "" FORCE)
 	set(NAB_BACKEND_NOAPI_VULKAN OFF CACHE BOOL "" FORCE)
-	# Directory wide because every object linked into one module has to agree: wasm64 (no-api's gpu* pointers carry a tag above bit 61) and native wasm exceptions (the harness reports results through them)
+	# Every object in one module shares wasm64 pointers and native wasm exceptions.
 	add_compile_options(-m64 -fwasm-exceptions)
 	add_link_options(-m64 -fwasm-exceptions)
 endif()
@@ -51,15 +46,22 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Enable strict compiler warnings on own targets without affecting vendored dependencies.
+function(nab_enable_warnings)
+	foreach(target IN LISTS ARGN)
+		if(MSVC)
+			target_compile_options(${target} PRIVATE /W4)
+		else()
+			target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-missing-field-initializers -Wshadow -Wstrict-aliasing)
+		endif()
+	endforeach()
+endfunction()
+
 # ---------------------------------------------------------------------------
 # Dependency pins
-#
-# no-api is the single source of truth for shared dependency versions (volk, VMA, vk-bootstrap,
-# glslang, Slang, Dawn). It looks for system copies with find_package before falling back to its
-# pinned FetchContent declarations, which would let whatever the benchmarking machine happens to
-# have installed leak into the results. Disabling those lookups forces the pinned versions.
 # ---------------------------------------------------------------------------
 
+# Disable system find_package lookups so every backend uses no-api's pinned versions.
 foreach(pkg volk VulkanMemoryAllocator vk-bootstrap glslang slang)
 	set(CMAKE_DISABLE_FIND_PACKAGE_${pkg} ON)
 endforeach()
@@ -68,9 +70,7 @@ include(cmake/slang.cmake)  # prebuilt Slang matching no-api's submodule; sets N
 include(cmake/shaders.cmake)
 include(cmake/zstd.cmake)  # KTX2 texture loading
 
-# glslang as fetched has no SPIRV-Tools checkout, so its optimizer has to be off or it refuses to
-# configure. no-api only uses glslang to compile its internal blit shader (gpuBlitTextureEXT), so
-# nothing measured goes through it.
+# Disable glslang's optimizer because the fetched checkout omits SPIRV-Tools.
 set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
 set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
 set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)

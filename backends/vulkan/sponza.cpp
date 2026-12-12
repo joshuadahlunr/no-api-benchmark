@@ -1,18 +1,8 @@
-// Raw Vulkan sponza (harness/include/nab/tests/sponza.h), written the way a small Vulkan renderer
-// usually is: interleaved vertices through vertex input, one index buffer, a descriptor set per
-// material (its three textures) in set 1, the frame's constants, shadow map and samplers in set 0,
-// material constants as push constants, dynamic rendering, and mips made with vkCmdBlitImage
-// (Bistro's compressed textures come with theirs, each level copied in).
-//
-// Bistro's gpu variant (nab/tests/bistro.h, shaders/bistro.slang) goes GPU driven the usual Vulkan
-// way: a compute shader writes the arguments, vkCmdDrawIndexedIndirect draws each array in one call
-// (multiDrawIndirect, drawIndirectFirstInstance), and descriptor indexing replaces the per-material
-// sets: one set holds every texture, the materials and the draws' materials in storage buffers.
-//
-// nab-vulkan-1.4 (NAB_VK14) does the same for the per-draw paths (sponza, bistro's cpu
-// variant): every material texture is an array in the frame's set 0 (binding 5), bound once, and a
-// material change is its push constants alone, whose texture indices pick from the array. There is no
-// set 1. The passes after the main one keep a set per pass: they bind once each, not per draw.
+/// Raw Vulkan Sponza and Bistro raster renderer with shadow map, MSAA PBR main pass, GTAO, bloom, and composite.
+///
+/// Uses interleaved vertex input, one shared index buffer, dynamic rendering, and mipmaps generated via vkCmdBlitImage (or prebuilt KTX2 BC7 mips for Bistro).
+/// On Vulkan 1.3, per-material textures live in set 1; on nab-vulkan-1.4 (NAB_VK14), all material textures bind once in set 0 binding 5 and materials switch by push constants alone.
+/// Bistro's gpu variant adds a compute frustum-culling pass writing indirect draw arguments and a bindless descriptor-indexed draw set.
 
 #include "frames.h"
 #include "pipelines.h"
@@ -30,812 +20,1525 @@
 #include <post_fs_composite.h>
 #include <post_fs_gtao.h>
 #include <post_vs.h>
-#include <sponza_fs_masked.h>
+#if NAB_VK14
 #include <sponza_fs_masked_bindless.h>
 #include <sponza_fs_opaque_bindless.h>
-#include <sponza_fs_sky.h>
-#include <sponza_vs_fullscreen.h>
+#else
+#include <sponza_fs_masked.h>
 #include <sponza_fs_opaque.h>
+#endif
 #include <sponza_fs_shadow.h>
+#include <sponza_fs_sky.h>
 #include <sponza_vs.h>
+#include <sponza_vs_fullscreen.h>
 #include <sponza_vs_shadow.h>
 
-#include <chrono>
-#include <cstring>
+#include <algorithm>
 #include <array>
-#include <initializer_list>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <memory>
+#include <optional>
 #include <span>
 #include <utility>
-#include <format>
+#include <vector>
 
 namespace nab::vk {
 
-namespace {
+	namespace {
 
-constexpr VkFormat kColor = VK_FORMAT_R8G8B8A8_UNORM, kDepth = VK_FORMAT_D32_SFLOAT, kHdr = VK_FORMAT_R16G16B16A16_SFLOAT;
-
-struct Target {
-	VkImage image = VK_NULL_HANDLE;
-	VmaAllocation allocation = nullptr;
-	VkImageView view = VK_NULL_HANDLE;
-};
-
-enum class DepthMode { write, sky, none };  // tested and written (less), tested only (less or equal, for the sky at depth 1), or no depth buffer
-
-struct PipelineDesc {
-	Spirv vs, fs;
-	uint32_t attributes = 4;  // all four, the position alone (the shadow pass), or none (a fullscreen triangle)
-	VkPipelineLayout layout = VK_NULL_HANDLE;  // sponza's when null
-	VkFormat color = kHdr;
-	DepthMode depth = DepthMode::write;
-	uint32_t samples = 1;
-	uint32_t colors = 1;  // targets, all of `color`: the main pass has two (radiance, ambient and depth)
-};
-
-constexpr uint32_t kBloomLevels = 6;
+		constexpr VkFormat kColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+		constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+		constexpr VkFormat kHdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+		constexpr uint32_t kBloomLevels = 6;
+		constexpr size_t kMaxUploadBatchBytes = 64ull << 20;
 
 #if NAB_VK14
-constexpr bool kBindless = true;
+		constexpr bool kBindlessMaterials = true;
 #else
-constexpr bool kBindless = false;
+		constexpr bool kBindlessMaterials = false;
 #endif
 
-// A fullscreen pass after the main one (shaders/scene_post.slang): what it runs, reads and writes
-struct PostPass {
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkImage image = VK_NULL_HANDLE;
-	VkImageView view = VK_NULL_HANDLE;
-	uint32_t width = 0, height = 0;
-	float params[4]{};
-	bool final = false;  // the image read back, left as a color attachment
-};
-
-class Sponza final : public Test {
-public:
-	Sponza(Context& ctx, const Params& params, sponza::RasterScene which) : ctx_(ctx), cfg_(sponza::parse(params, which)), frames_(ctx) {
-		gpu_driven_ = which == sponza::RasterScene::bistro && bistro::parse_variant(params) == bistro::Variant::gpu;
-		cpu_culled_ = which == sponza::RasterScene::bistro && !gpu_driven_;
-		if(gpu_driven_ && !ctx_.features.multiDrawIndirect) throw Unsupported("device lacks multiDrawIndirect");
-		if(gpu_driven_ && !ctx_.features.drawIndirectFirstInstance) throw Unsupported("device lacks drawIndirectFirstInstance");
-		auto [scene, constants, sky] = sponza::load(which, cfg_);
-		draws_ = scene.draws;
-		opaque_ = scene.opaque_draws;
-		materials_ = scene.materials;
-		frame_constants_ = constants;
-		for(uint32_t i = 0; i < draws_.size(); ++i) shadow_list_.push_back(i), main_list_.push_back(i);
-
-		vertices_ = ctx_.upload_buffer(scene.vertices.data(), scene.vertices.size() * sizeof(scene::Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-		indices_ = ctx_.upload_buffer(scene.indices.data(), scene.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-		constants_ = ctx_.upload_buffer(&constants, sizeof constants, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-		upload_textures(scene.textures, sky);
-
-		shadow_color_ = create_target(cfg_.shadow_size, cfg_.shadow_size, kColor, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-		shadow_depth_ = create_target(cfg_.shadow_size, cfg_.shadow_size, kDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
-		color_ = ctx_.create_render_target(cfg_.width, cfg_.height, kColor);
-		depth_ = create_target(cfg_.width, cfg_.height, kDepth, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, cfg_.samples);
-		if(cfg_.samples > 1) {  // at 1x the main pass renders straight into hdr_ and ambient_
-			hdr_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
-			ambient_msaa_ = create_target(cfg_.width, cfg_.height, kHdr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, cfg_.samples);
-		}
-		const VkImageUsageFlags post_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-		hdr_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
-		ambient_ = create_target(cfg_.width, cfg_.height, kHdr, post_usage);
-		ao_ = create_target(cfg_.width, cfg_.height, kColor, post_usage);
-		for(uint32_t i = 0; i < kBloomLevels; ++i) {
-			bloom_size_[i] = {std::max(cfg_.width >> (i + 1), 1u), std::max(cfg_.height >> (i + 1), 1u)};
-			bloom_down_[i] = create_target(bloom_size_[i][0], bloom_size_[i][1], kHdr, post_usage);
-			if(i + 1 < kBloomLevels) bloom_up_[i] = create_target(bloom_size_[i][0], bloom_size_[i][1], kHdr, post_usage);
-		}
-		// Every target starts in the layout a frame leaves it in, so a frame's barriers are the same each time
-		ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
-			std::vector<VkImageMemoryBarrier2> barriers;
-			auto add_sampled = [&](VkImage image) {
-				barriers.push_back(make_image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT));
-			};
-			for(VkImage image: {shadow_color_.image, hdr_.image, ambient_.image, ao_.image}) add_sampled(image);
-			for(uint32_t i = 0; i < kBloomLevels; ++i) {
-				add_sampled(bloom_down_[i].image);
-				if(i + 1 < kBloomLevels) add_sampled(bloom_up_[i].image);
-			}
-			for(VkImage image: {shadow_depth_.image, depth_.image})
-				barriers.push_back(make_image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-					VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-					VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-					VK_IMAGE_ASPECT_DEPTH_BIT));
-			image_barriers(cmd, barriers);
-		});
-
-		VkSamplerCreateInfo nearest{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
-			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0};
-		NAB_VK(vkCreateSampler(ctx_.device, &nearest, nullptr, &shadow_sampler_));
-		VkSamplerCreateInfo linear{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT, .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
-			.anisotropyEnable = ctx_.features.samplerAnisotropy ? VK_TRUE : VK_FALSE,
-			.maxAnisotropy = ctx_.features.samplerAnisotropy ? std::min((float)sponza::kMaxAnisotropy, ctx_.properties.limits.maxSamplerAnisotropy) : 1.0f,
-			.maxLod = VK_LOD_CLAMP_NONE};
-		NAB_VK(vkCreateSampler(ctx_.device, &linear, nullptr, &material_sampler_));
-
-		const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-		const uint32_t texture_count = (uint32_t)textures_.size();
-		VkDescriptorSetLayoutBinding frame_bindings[6]{
-			{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, both},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &shadow_sampler_},
-			{3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &material_sampler_},
-			{4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT},  // NAB_VK14 only
+		enum class DepthMode : uint8_t {
+			WRITE, // depth test (less) and write
+			SKY, // depth test only (less or equal) for sky at depth 1
+			NONE, // no depth attachment
 		};
-		VkDescriptorSetLayoutCreateInfo frame_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = kBindless ? 6u : 5u,
-			.pBindings = frame_bindings};
-		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &frame_info, nullptr, &set_layouts_[0]));
-		if(!kBindless) {
-			VkDescriptorSetLayoutBinding material_bindings[4]{
-				{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-				{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-				{2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-				{3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			};
-			VkDescriptorSetLayoutCreateInfo material_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = material_bindings};
-			NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &material_info, nullptr, &set_layouts_[1]));
-		}
-		VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material)};
-		VkPipelineLayoutCreateInfo layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = kBindless ? 1u : 2u, .pSetLayouts = set_layouts_,
-			.pushConstantRangeCount = 1, .pPushConstantRanges = &push};
-		NAB_VK(vkCreatePipelineLayout(ctx_.device, &layout_info, nullptr, &layout_));
-		VkSamplerCreateInfo clamped{.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
-			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0};
-		NAB_VK(vkCreateSampler(ctx_.device, &clamped, nullptr, &post_sampler_));
-		// The passes after the main one: the constants, four textures, a linear clamped sampler; parameters as push constants
-		VkDescriptorSetLayoutBinding post_bindings[6]{
-			{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{5, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &post_sampler_},
+
+		struct Target {
+			VkImage image = VK_NULL_HANDLE;
+			VmaAllocation allocation = nullptr;
+			VkImageView view = VK_NULL_HANDLE;
 		};
-		VkDescriptorSetLayoutCreateInfo post_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6, .pBindings = post_bindings};
-		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &post_info, nullptr, &post_set_layout_));
-		VkPushConstantRange post_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float)};
-		VkPipelineLayoutCreateInfo post_layout_info{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &post_set_layout_,
-			.pushConstantRangeCount = 1, .pPushConstantRanges = &post_push};
-		NAB_VK(vkCreatePipelineLayout(ctx_.device, &post_layout_info, nullptr, &post_layout_));
 
-		constexpr uint32_t kPostPasses = 2 + 2 * kBloomLevels;  // GTAO, the bloom down and up chains, the composite
-		const uint32_t material_sets = kBindless ? 0 : (uint32_t)materials_.size();
-		const uint32_t sets = 1 + kPostPasses + material_sets;
-		VkDescriptorPoolSize sizes[3]{
-			{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 + kPostPasses},
-			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPasses + 4 * material_sets + (kBindless ? texture_count : 0)},
-			{VK_DESCRIPTOR_TYPE_SAMPLER, 2 + kPostPasses},
+		struct ColorAttachment {
+			VkImageView view = VK_NULL_HANDLE;
+			VkImageView resolve = VK_NULL_HANDLE;
 		};
-		VkDescriptorPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = sets, .poolSizeCount = 3, .pPoolSizes = sizes};
-		NAB_VK(vkCreateDescriptorPool(ctx_.device, &pool_info, nullptr, &pool_));
 
-		frame_set_ = allocate(set_layouts_[0]);
-		{
-			VkDescriptorBufferInfo ubo{constants_.buffer, 0, VK_WHOLE_SIZE};
-			VkDescriptorImageInfo shadow{.imageView = shadow_color_.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-			VkDescriptorImageInfo sky_image{.imageView = sky_.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-			VkWriteDescriptorSet writes[3]{
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame_set_, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo},
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame_set_, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &shadow},
-				{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame_set_, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &sky_image},
-			};
-			vkUpdateDescriptorSets(ctx_.device, 3, writes, 0, nullptr);
-		}
-		if(kBindless) {
-			std::vector<VkDescriptorImageInfo> images;
-			for(auto& t: textures_) images.push_back({.imageView = t.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-			VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = frame_set_, .dstBinding = 5, .descriptorCount = texture_count,
-				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = images.data()};
-			vkUpdateDescriptorSets(ctx_.device, 1, &write, 0, nullptr);
-		}
-		for(auto& m: kBindless ? std::span<const scene::Material>() : std::span<const scene::Material>(materials_)) {
-			VkDescriptorSet set = allocate(set_layouts_[1]);
-			const uint32_t which[4] = {m.base_color_texture, m.normal_texture, m.metal_rough_texture, m.emissive_texture};
-			VkDescriptorImageInfo images[4];
-			VkWriteDescriptorSet writes[4];
-			for(uint32_t k = 0; k < 4; ++k) {
-				images[k] = {.imageView = textures_[which[k]].view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-				writes[k] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = k, .descriptorCount = 1,
-					.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &images[k]};
-			}
-			vkUpdateDescriptorSets(ctx_.device, 4, writes, 0, nullptr);
-			material_sets_.push_back(set);
-		}
-
-		shadow_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs_shadow), NAB_SPIRV(sponza_fs_shadow), 1, VK_NULL_HANDLE, kColor});
-		opaque_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), kBindless ? NAB_SPIRV(sponza_fs_opaque_bindless) : NAB_SPIRV(sponza_fs_opaque), 4,
-			VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
-		masked_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs), kBindless ? NAB_SPIRV(sponza_fs_masked_bindless) : NAB_SPIRV(sponza_fs_masked), 4,
-			VK_NULL_HANDLE, kHdr, DepthMode::write, cfg_.samples, 2});
-		sky_pipeline_ = create_pipeline({NAB_SPIRV(sponza_vs_fullscreen), NAB_SPIRV(sponza_fs_sky), 0, VK_NULL_HANDLE, kHdr, DepthMode::sky, cfg_.samples, 2});
-		make_post_passes();
-		if(gpu_driven_) make_gpu_driven(scene);
-	}
-
-	~Sponza() override {
-		vkDeviceWaitIdle(ctx_.device);
-		for(auto p: {shadow_pipeline_, opaque_pipeline_, masked_pipeline_, sky_pipeline_, gtao_pipeline_, down_pipeline_, up_pipeline_, composite_pipeline_,
-				cull_pipeline_, gd_opaque_, gd_masked_})
-			vkDestroyPipeline(ctx_.device, p, nullptr);
-		for(auto l: {layout_, post_layout_, gd_layout_, cull_layout_}) vkDestroyPipelineLayout(ctx_.device, l, nullptr);
-		vkDestroyDescriptorPool(ctx_.device, gd_pool_, nullptr);
-		for(auto l: {post_set_layout_, gd_set_layout_, cull_set_layout_}) vkDestroyDescriptorSetLayout(ctx_.device, l, nullptr);
-		destroy(sky_);
-		for(auto* t: {&hdr_, &hdr_msaa_, &ambient_, &ambient_msaa_, &ao_}) destroy(*t);
-		for(auto& t: bloom_down_) destroy(t);
-		for(auto& t: bloom_up_)
-			if(t.image) destroy(t);
-		vkDestroySampler(ctx_.device, post_sampler_, nullptr);
-		for(auto* b: {&gd_materials_, &draw_materials_, &cull_draws_, &shadow_args_, &opaque_args_, &masked_args_})
-			if(b->buffer) ctx_.destroy(*b);
-		vkDestroyDescriptorPool(ctx_.device, pool_, nullptr);
-		for(auto l: set_layouts_) vkDestroyDescriptorSetLayout(ctx_.device, l, nullptr);
-		vkDestroySampler(ctx_.device, shadow_sampler_, nullptr);
-		vkDestroySampler(ctx_.device, material_sampler_, nullptr);
-		for(auto& t: textures_) destroy(t);
-		destroy(shadow_color_);
-		destroy(shadow_depth_);
-		destroy(depth_);
-		ctx_.destroy(color_);
-		ctx_.destroy(vertices_);
-		ctx_.destroy(indices_);
-		ctx_.destroy(constants_);
-	}
-
-	FrameResult frame(uint64_t index) override {
-		FrameResult result;
-		frames_.acquire(index, result.gpu);
-		auto t0 = std::chrono::steady_clock::now();
-
-		if(cpu_culled_) bistro::cull_cpu(frame_constants_, draws_, shadow_list_, main_list_);
-		VkCommandBuffer cmd = frames_.begin();
-		VkDeviceSize zero = 0;
-		if(gpu_driven_) cull(cmd);
-		// Order both depth buffers after last frame's writes and transition shadow_color_ in one barrier
-		{
-			VkMemoryBarrier2 depth_reuse{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-				.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-				.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-				.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
-			VkImageMemoryBarrier2 shadow_to_att = make_image_barrier(shadow_color_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-			VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &depth_reuse,
-				.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &shadow_to_att};
-			vkCmdPipelineBarrier2(cmd, &dep);
-		}
-
-		// Shadow pass
-		begin(cmd, {{shadow_color_.view, VK_NULL_HANDLE}}, shadow_depth_.view, cfg_.shadow_size, cfg_.shadow_size, true, {1, 1, 1, 1});
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline_);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &frame_set_, 0, nullptr);
-		vkCmdBindVertexBuffers(cmd, 0, 1, &vertices_.buffer, &zero);
-		vkCmdBindIndexBuffer(cmd, indices_.buffer, 0, VK_INDEX_TYPE_UINT32);
-		if(gpu_driven_) draw_indirect(cmd, shadow_args_, (uint32_t)draws_.size());
-		else
-			for(uint32_t i: shadow_list_) vkCmdDrawIndexed(cmd, draws_[i].index_count, 1, draws_[i].first_index, draws_[i].vertex_offset, 0);
-		vkCmdEndRendering(cmd);
-
-		// Main pass: batch shadow_color_ -> sampled with hdr_/ambient_ (and MSAA targets) -> attachment
-		{
-			VkImageMemoryBarrier2 pre_main[5]{
-				make_image_barrier(shadow_color_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-				make_image_barrier(hdr_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-				make_image_barrier(ambient_.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-				make_image_barrier(hdr_msaa_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-				make_image_barrier(ambient_msaa_.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT),
-			};
-			image_barriers(cmd, {pre_main, cfg_.samples > 1 ? 5u : 3u});
-		}
-		if(cfg_.samples > 1)
-			begin(cmd, {{hdr_msaa_.view, hdr_.view}, {ambient_msaa_.view, ambient_.view}}, depth_.view, cfg_.width, cfg_.height);
-		else
-			begin(cmd, {{hdr_.view, VK_NULL_HANDLE}, {ambient_.view, VK_NULL_HANDLE}}, depth_.view, cfg_.width, cfg_.height);
-		if(gpu_driven_) {
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gd_layout_, 0, 1, &gd_set_, 0, nullptr);
-			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gd_opaque_);
-			draw_indirect(cmd, opaque_args_, opaque_);
-			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gd_masked_);
-			draw_indirect(cmd, masked_args_, (uint32_t)draws_.size() - opaque_);
-		}
-		if(!gpu_driven_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, opaque_pipeline_);
-		uint32_t bound = UINT32_MAX;
-		bool masked = false;
-		for(uint32_t i: gpu_driven_ ? std::span<const uint32_t>() : std::span<const uint32_t>(main_list_)) {
-			const auto& d = draws_[i];
-			if(!masked && i >= opaque_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, masked_pipeline_), masked = true;
-			if(d.material != bound) {
-				if(!kBindless) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 1, 1, &material_sets_[d.material], 0, nullptr);
-				vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material), &materials_[d.material]);
-				bound = d.material;
-			}
-			vkCmdDrawIndexed(cmd, d.index_count, 1, d.first_index, d.vertex_offset, 0);
-		}
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sky_pipeline_);
-		if(gpu_driven_) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &frame_set_, 0, nullptr);
-		vkCmdDraw(cmd, 3, 1, 0, 0);
-		vkCmdEndRendering(cmd);
-
-		// GTAO, the bloom chains, the composite: a fullscreen triangle each (DONT_CARE loadOp, batched barriers)
-		auto to_post_attachment = [](const PostPass& p) {
-			return make_image_barrier(p.image, p.final ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				p.final ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-				p.final ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_NONE,
-				VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		struct Extent2D {
+			uint32_t width = 0;
+			uint32_t height = 0;
 		};
-		{
-			VkImageMemoryBarrier2 post_main[3]{
-				make_image_barrier(hdr_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-				make_image_barrier(ambient_.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-					VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-				to_post_attachment(post_passes_[0]),
-			};
-			image_barriers(cmd, post_main);
-		}
-		for(size_t i = 0; i < post_passes_.size(); ++i) {
-			const auto& p = post_passes_[i];
-			begin(cmd, {{p.view, VK_NULL_HANDLE}}, VK_NULL_HANDLE, p.width, p.height, false);
-			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.pipeline);
-			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, post_layout_, 0, 1, &p.set, 0, nullptr);
-			vkCmdPushConstants(cmd, post_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p.params, p.params);
-			vkCmdDraw(cmd, 3, 1, 0, 0);
-			vkCmdEndRendering(cmd);
-			if(i + 1 < post_passes_.size()) {
-				VkImageMemoryBarrier2 step[2]{
-					make_image_barrier(p.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-						VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-						VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
-					to_post_attachment(post_passes_[i + 1]),
-				};
-				image_barriers(cmd, step);
-			}
-		}
-		frames_.submit();
 
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-		return result;
-	}
-
-	std::vector<GpuSample> drain() override { return frames_.drain(); }
-
-	nab::Image readback() override {
-		vkDeviceWaitIdle(ctx_.device);
-		return ctx_.read_image(color_);
-	}
-
-private:
-	// The passes after the main one, in order: GTAO, the bloom down chain, back up, the composite
-	void make_post_passes() {
-		gtao_pipeline_ = create_pipeline({NAB_SPIRV(post_vs), NAB_SPIRV(post_fs_gtao), 0, post_layout_, kColor, DepthMode::none});
-		down_pipeline_ = create_pipeline({NAB_SPIRV(post_vs), NAB_SPIRV(post_fs_bloom_down), 0, post_layout_, kHdr, DepthMode::none});
-		up_pipeline_ = create_pipeline({NAB_SPIRV(post_vs), NAB_SPIRV(post_fs_bloom_up), 0, post_layout_, kHdr, DepthMode::none});
-		composite_pipeline_ = create_pipeline({NAB_SPIRV(post_vs), NAB_SPIRV(post_fs_composite), 0, post_layout_, kColor, DepthMode::none});
-		// The inputs a pass doesn't read get the sky, which no pass renders to
-		auto pass = [&](VkPipeline pipeline, std::array<VkImageView, 4> inputs, const Target& target, uint32_t width, uint32_t height,
-			float tx = 0, float ty = 0) {
-			PostPass p{pipeline, allocate(post_set_layout_), target.image, target.view, width, height, {tx, ty, float(width), float(height)}};
-			VkDescriptorBufferInfo ubo{constants_.buffer, 0, VK_WHOLE_SIZE};
-			VkDescriptorImageInfo images[4];
-			VkWriteDescriptorSet writes[5]{{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p.set, .dstBinding = 0, .descriptorCount = 1,
-				.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo}};
-			for(uint32_t k = 0; k < 4; ++k) {
-				images[k] = {.imageView = inputs[k] ? inputs[k] : sky_.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-				writes[1 + k] = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = p.set, .dstBinding = 1 + k, .descriptorCount = 1,
-					.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &images[k]};
-			}
-			vkUpdateDescriptorSets(ctx_.device, 5, writes, 0, nullptr);
-			post_passes_.push_back(p);
+		struct PipelineConfig {
+			Spirv vertex_shader;
+			Spirv fragment_shader;
+			VkPipelineLayout layout = VK_NULL_HANDLE; // scene layout when null
+			VkFormat color_format = kHdrFormat;
+			uint32_t attribute_count = 4; // 4 full vertex, 1 position only (shadow), or 0 fullscreen triangle
+			uint32_t sample_count = 1;
+			uint32_t color_count = 1; // targets of color_format; main pass has radiance and ambient
+			DepthMode depth_mode = DepthMode::WRITE;
 		};
-		pass(gtao_pipeline_, {ambient_.view}, ao_, cfg_.width, cfg_.height);
-		for(uint32_t i = 0; i < kBloomLevels; ++i) {
-			const uint32_t sw = i ? bloom_size_[i - 1][0] : cfg_.width, sh = i ? bloom_size_[i - 1][1] : cfg_.height;
-			pass(down_pipeline_, {i ? bloom_down_[i - 1].view : hdr_.view}, bloom_down_[i], bloom_size_[i][0], bloom_size_[i][1], 1.0f / sw, 1.0f / sh);
-		}
-		for(uint32_t i = kBloomLevels - 1; i-- > 0;) {
-			const Target& below = i + 2 < kBloomLevels ? bloom_up_[i + 1] : bloom_down_[i + 1];
-			pass(up_pipeline_, {bloom_down_[i].view, below.view}, bloom_up_[i], bloom_size_[i][0], bloom_size_[i][1],
-				1.0f / bloom_size_[i + 1][0], 1.0f / bloom_size_[i + 1][1]);
-		}
-		Target final{color_.image, nullptr, color_.view};
-		pass(composite_pipeline_, {hdr_.view, ambient_.view, ao_.view, bloom_up_[0].view}, final, cfg_.width, cfg_.height);
-		post_passes_.back().final = true;
-	}
 
-	void make_gpu_driven(const scene::Scene& scene) {
-		auto draws = bistro::cull_draws(scene);
-		const uint32_t n = (uint32_t)draws.size();
-		std::vector<uint32_t> draw_materials;
-		for(auto& d: draws) draw_materials.push_back(d.material);
-		gd_materials_ = ctx_.upload_buffer(materials_.data(), materials_.size() * sizeof(scene::Material), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		draw_materials_ = ctx_.upload_buffer(draw_materials.data(), draw_materials.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		cull_draws_ = ctx_.upload_buffer(draws.data(), draws.size() * sizeof(bistro::CullDraw), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-		const VkBufferUsageFlags args = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-		// At least one struct each, so every binding has a buffer
-		shadow_args_ = ctx_.device_buffer(n * sizeof(bistro::DrawArgs), args);
-		opaque_args_ = ctx_.device_buffer(std::max(opaque_, 1u) * sizeof(bistro::DrawArgs), args);
-		masked_args_ = ctx_.device_buffer(std::max(n - opaque_, 1u) * sizeof(bistro::DrawArgs), args);
-		cull_groups_ = (n + bistro::kCullGroupSize - 1) / bistro::kCullGroupSize;
-
-		const VkShaderStageFlags graphics = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-		const uint32_t texture_count = (uint32_t)textures_.size();
-		VkDescriptorSetLayoutBinding draw_bindings[8]{
-			{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, graphics},
-			{1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &shadow_sampler_},
-			{3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &material_sampler_},
-			{4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
-			{11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT},
+		// Fullscreen post-processing pass descriptor matching shaders/scene_post.slang.
+		struct PostPass {
+			VkPipeline pipeline = VK_NULL_HANDLE;
+			VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+			VkImage image = VK_NULL_HANDLE;
+			VkImageView view = VK_NULL_HANDLE;
+			std::array<float, 4> params { };
+			uint32_t width = 0;
+			uint32_t height = 0;
+			bool is_final = false; // read back at frame end and left in color attachment layout
 		};
-		VkDescriptorSetLayoutCreateInfo draw_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 8, .pBindings = draw_bindings};
-		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &draw_info, nullptr, &gd_set_layout_));
-		VkPipelineLayoutCreateInfo draw_layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &gd_set_layout_};
-		NAB_VK(vkCreatePipelineLayout(ctx_.device, &draw_layout, nullptr, &gd_layout_));
 
-		VkDescriptorSetLayoutBinding cull_bindings[5]{
-			{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-			{7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-			{8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-			{9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-			{10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
-		};
-		VkDescriptorSetLayoutCreateInfo cull_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = cull_bindings};
-		NAB_VK(vkCreateDescriptorSetLayout(ctx_.device, &cull_info, nullptr, &cull_set_layout_));
-		VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bistro::CullParams)};
-		VkPipelineLayoutCreateInfo cull_layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &cull_set_layout_,
-			.pushConstantRangeCount = 1, .pPushConstantRanges = &push};
-		NAB_VK(vkCreatePipelineLayout(ctx_.device, &cull_layout, nullptr, &cull_layout_));
-
-		VkDescriptorPoolSize sizes[4]{
-			{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
-			{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + texture_count},
-			{VK_DESCRIPTOR_TYPE_SAMPLER, 2},
-			{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
-		};
-		VkDescriptorPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 4, .pPoolSizes = sizes};
-		NAB_VK(vkCreateDescriptorPool(ctx_.device, &pool_info, nullptr, &gd_pool_));
-		VkDescriptorSetLayout set_layouts[2] = {gd_set_layout_, cull_set_layout_};
-		VkDescriptorSet sets[2];
-		VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = gd_pool_, .descriptorSetCount = 2, .pSetLayouts = set_layouts};
-		NAB_VK(vkAllocateDescriptorSets(ctx_.device, &alloc, sets));
-		gd_set_ = sets[0], cull_set_ = sets[1];
-
-		VkDescriptorBufferInfo ubo{constants_.buffer, 0, VK_WHOLE_SIZE};
-		VkDescriptorImageInfo shadow{.imageView = shadow_color_.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-		std::vector<VkDescriptorImageInfo> images;
-		for(auto& t: textures_) images.push_back({.imageView = t.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
-		VkDescriptorBufferInfo buffers[6]{{gd_materials_.buffer, 0, VK_WHOLE_SIZE}, {draw_materials_.buffer, 0, VK_WHOLE_SIZE},
-			{cull_draws_.buffer, 0, VK_WHOLE_SIZE}, {shadow_args_.buffer, 0, VK_WHOLE_SIZE}, {opaque_args_.buffer, 0, VK_WHOLE_SIZE}, {masked_args_.buffer, 0, VK_WHOLE_SIZE}};
-		auto write = [](VkDescriptorSet set, uint32_t binding, VkDescriptorType type, uint32_t count = 1) {
-			return VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binding, .descriptorCount = count, .descriptorType = type};
-		};
-		VkDescriptorImageInfo sky_image{.imageView = sky_.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-		VkWriteDescriptorSet writes[11]{
-			write(gd_set_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), write(gd_set_, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
-			write(gd_set_, 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count), write(gd_set_, 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-			write(gd_set_, 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), write(cull_set_, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-			write(cull_set_, 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), write(cull_set_, 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-			write(cull_set_, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER), write(cull_set_, 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-			write(gd_set_, 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
-		};
-		writes[0].pBufferInfo = writes[5].pBufferInfo = &ubo;
-		writes[1].pImageInfo = &shadow;
-		writes[2].pImageInfo = images.data();
-		writes[3].pBufferInfo = &buffers[0];
-		writes[4].pBufferInfo = &buffers[1];
-		for(int k = 0; k < 4; ++k) writes[6 + k].pBufferInfo = &buffers[2 + k];
-		writes[10].pImageInfo = &sky_image;
-		vkUpdateDescriptorSets(ctx_.device, 11, writes, 0, nullptr);
-
-		cull_pipeline_ = ctx_.create_compute_pipeline(cull_layout_, bistro_cs_cull, sizeof bistro_cs_cull);
-		gd_opaque_ = create_pipeline({NAB_SPIRV(bistro_vs), NAB_SPIRV(bistro_fs_opaque), 4, gd_layout_, kHdr, DepthMode::write, cfg_.samples, 2});
-		gd_masked_ = create_pipeline({NAB_SPIRV(bistro_vs), NAB_SPIRV(bistro_fs_masked), 4, gd_layout_, kHdr, DepthMode::write, cfg_.samples, 2});
-	}
-
-	// The arguments, once last frame's indirect draws have read them
-	void cull(VkCommandBuffer cmd) {
-		auto barrier = [&](VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access) {
-			VkMemoryBarrier2 b{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = src, .srcAccessMask = src_access, .dstStageMask = dst, .dstAccessMask = dst_access};
-			VkDependencyInfo dep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
-			vkCmdPipelineBarrier2(cmd, &dep);
-		};
-		barrier(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE);
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_pipeline_);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cull_layout_, 0, 1, &cull_set_, 0, nullptr);
-		bistro::CullParams params{(uint32_t)draws_.size(), {}};
-		vkCmdPushConstants(cmd, cull_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, &params);
-		vkCmdDispatch(cmd, cull_groups_, 1, 1);
-		barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
-	}
-
-	// drawCount is capped by maxDrawIndirectCount, so a long array goes in chunks
-	void draw_indirect(VkCommandBuffer cmd, const Buffer& args, uint32_t count) {
-		const uint32_t limit = std::max<uint32_t>(1, ctx_.properties.limits.maxDrawIndirectCount);
-		for(uint32_t first = 0; first < count; first += limit)
-			vkCmdDrawIndexedIndirect(cmd, args.buffer, (VkDeviceSize)first * sizeof(bistro::DrawArgs), std::min(limit, count - first), sizeof(bistro::DrawArgs));
-	}
-
-	Target create_target(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t mips = 1, uint32_t samples = 1) {
-		Target t;
-		VkImageCreateInfo info{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
-			.extent = {width, height, 1}, .mipLevels = mips, .arrayLayers = 1, .samples = (VkSampleCountFlagBits)samples,
-			.tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-		VmaAllocationCreateInfo alloc{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-		NAB_VK(vmaCreateImage(ctx_.allocator, &info, &alloc, &t.image, &t.allocation, nullptr));
-		VkImageViewCreateInfo view{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
-			.subresourceRange = {format == kDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1}};
-		NAB_VK(vkCreateImageView(ctx_.device, &view, nullptr, &t.view));
-		return t;
-	}
-
-	void destroy(Target& t) {
-		vkDestroyImageView(ctx_.device, t.view, nullptr);
-		vmaDestroyImage(ctx_.allocator, t.image, t.allocation);
-		t = {};
-	}
-
-	// Upload all scene textures plus the sky in batched submissions (flushing staging chunks at ~64 MiB)
-	void upload_textures(const std::vector<scene::Texture>& scene_textures, const scene::Texture& sky) {
-		struct Pending {
-			const scene::Texture* src;
-			Target* dst;
+		struct PendingTextureUpload {
+			const scene::Texture* source = nullptr;
+			Target* destination = nullptr;
 			Buffer staging;
 			std::vector<VkBufferImageCopy> copies;
-			uint32_t mips = 1;
-		};
-		textures_.resize(scene_textures.size());
-		std::vector<std::pair<const scene::Texture*, Target*>> all;
-		all.reserve(scene_textures.size() + 1);
-		for(size_t i = 0; i < scene_textures.size(); ++i) all.push_back({&scene_textures[i], &textures_[i]});
-		all.push_back({&sky, &sky_});
-
-		std::vector<Pending> batch;
-		size_t batch_bytes = 0;
-		constexpr size_t kMaxBatchBytes = 64ull << 20;
-		auto flush = [&] {
-			if(batch.empty()) return;
-			ctx_.submit_and_wait([&](VkCommandBuffer cmd) {
-				std::vector<VkImageMemoryBarrier2> barriers;
-				barriers.reserve(batch.size());
-				for(auto& p: batch)
-					barriers.push_back(make_image_barrier(p.dst->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-						VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-						VK_IMAGE_ASPECT_COLOR_BIT, 0, p.mips));
-				image_barriers(cmd, barriers);
-				for(auto& p: batch)
-					vkCmdCopyBufferToImage(cmd, p.staging.buffer, p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)p.copies.size(), p.copies.data());
-				// Blit mip chains for uncompressed textures
-				for(auto& p: batch) {
-					if(p.src->compressed() || p.mips <= 1) continue;
-					for(uint32_t m = 1; m < p.mips; ++m) {
-						VkImageMemoryBarrier2 b = make_image_barrier(p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-							VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 1);
-						image_barriers(cmd, {&b, 1});
-						const int32_t sw = (int32_t)std::max(1u, p.src->width >> (m - 1)), sh = (int32_t)std::max(1u, p.src->height >> (m - 1));
-						VkImageBlit blit{
-							.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1},
-							.srcOffsets = {{0, 0, 0}, {sw, sh, 1}},
-							.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1},
-							.dstOffsets = {{0, 0, 0}, {std::max(1, sw / 2), std::max(1, sh / 2), 1}},
-						};
-						vkCmdBlitImage(cmd, p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-					}
-				}
-				barriers.clear();
-				for(auto& p: batch) {
-					if(!p.src->compressed() && p.mips > 1) {
-						barriers.push_back(make_image_barrier(p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-							VK_IMAGE_ASPECT_COLOR_BIT, 0, p.mips - 1));
-						barriers.push_back(make_image_barrier(p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-							VK_IMAGE_ASPECT_COLOR_BIT, p.mips - 1, 1));
-					} else {
-						barriers.push_back(make_image_barrier(p.dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-							VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-							VK_IMAGE_ASPECT_COLOR_BIT, 0, p.mips));
-					}
-				}
-				image_barriers(cmd, barriers);
-			});
-			for(auto& p: batch) ctx_.destroy(p.staging);
-			batch.clear();
-			batch_bytes = 0;
+			uint32_t mip_count = 1;
 		};
 
-		for(auto [tex, out]: all) {
-			Pending p{.src = tex, .dst = out};
-			size_t bytes = 0;
-			if(tex->compressed()) {
-				const auto format = (VkFormat)tex->vk_format;
-				VkFormatProperties props;
-				vkGetPhysicalDeviceFormatProperties(ctx_.physical_device, format, &props);
-				if(!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
-					throw Unsupported(std::format("device can't sample VkFormat {} textures", tex->vk_format));
-				p.mips = (uint32_t)tex->levels.size();
-				*out = create_target(tex->width, tex->height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, p.mips);
-				for(auto& l: tex->levels) bytes += l.size();
-				p.staging = ctx_.staging_buffer(bytes);
-				size_t offset = 0;
-				for(uint32_t m = 0; m < p.mips; ++m) {
-					std::memcpy((uint8_t*)p.staging.mapped + offset, tex->levels[m].data(), tex->levels[m].size());
-					p.copies.push_back({.bufferOffset = offset, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1},
-						.imageExtent = {std::max(tex->width >> m, 1u), std::max(tex->height >> m, 1u), 1}});
-					offset += tex->levels[m].size();
-				}
-			} else {
-				p.mips = scene::mip_count(tex->width, tex->height);
-				*out = create_target(tex->width, tex->height, kColor,
-					VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, p.mips);
-				bytes = tex->rgba.size();
-				p.staging = ctx_.staging_buffer(bytes);
-				std::memcpy(p.staging.mapped, tex->rgba.data(), bytes);
-				p.copies.push_back({.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {tex->width, tex->height, 1}});
+		struct TextureUploadEntry {
+			const scene::Texture* source = nullptr;
+			Target* destination = nullptr;
+		};
+
+		struct Sponza final : Test {
+			Context* context = nullptr;
+			sponza::Config config;
+			Frames frames;
+			sponza::FrameConstants frame_constants { };
+			std::vector<scene::Draw> draws;
+			std::vector<scene::Material> materials;
+			std::vector<Target> textures;
+			std::vector<VkDescriptorSet> material_sets;
+			std::vector<PostPass> post_passes;
+			std::vector<uint32_t> shadow_list;
+			std::vector<uint32_t> main_list;
+
+			Buffer vertices;
+			Buffer indices;
+			Buffer constants;
+			vk::Image color;
+			Target shadow_color;
+			Target shadow_depth;
+			Target depth;
+			Target sky;
+			Target hdr;
+			Target hdr_msaa;
+			Target ambient;
+			Target ambient_msaa;
+			Target ambient_occlusion;
+			std::array<Target, kBloomLevels> bloom_down;
+			std::array<Target, kBloomLevels> bloom_up; // last up level aliases last down level
+			std::array<Extent2D, kBloomLevels> bloom_sizes;
+
+			VkSampler shadow_sampler = VK_NULL_HANDLE;
+			VkSampler material_sampler = VK_NULL_HANDLE;
+			VkSampler post_sampler = VK_NULL_HANDLE;
+			std::array<VkDescriptorSetLayout, 2> set_layouts { };
+			VkPipelineLayout scene_layout = VK_NULL_HANDLE;
+			VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
+			VkDescriptorSet frame_set = VK_NULL_HANDLE;
+			VkDescriptorSetLayout post_set_layout = VK_NULL_HANDLE;
+			VkPipelineLayout post_layout = VK_NULL_HANDLE;
+
+			VkPipeline shadow_pipeline = VK_NULL_HANDLE;
+			VkPipeline opaque_pipeline = VK_NULL_HANDLE;
+			VkPipeline masked_pipeline = VK_NULL_HANDLE;
+			VkPipeline sky_pipeline = VK_NULL_HANDLE;
+			VkPipeline gtao_pipeline = VK_NULL_HANDLE;
+			VkPipeline down_pipeline = VK_NULL_HANDLE;
+			VkPipeline up_pipeline = VK_NULL_HANDLE;
+			VkPipeline composite_pipeline = VK_NULL_HANDLE;
+
+			// GPU-driven Bistro culling and indirect draw resources.
+			Buffer gpu_materials;
+			Buffer draw_materials;
+			Buffer cull_draws;
+			Buffer shadow_arguments;
+			Buffer opaque_arguments;
+			Buffer masked_arguments;
+			VkDescriptorSetLayout gpu_set_layout = VK_NULL_HANDLE;
+			VkDescriptorSetLayout cull_set_layout = VK_NULL_HANDLE;
+			VkPipelineLayout gpu_layout = VK_NULL_HANDLE;
+			VkPipelineLayout cull_layout = VK_NULL_HANDLE;
+			VkDescriptorPool gpu_pool = VK_NULL_HANDLE;
+			VkDescriptorSet gpu_set = VK_NULL_HANDLE;
+			VkDescriptorSet cull_set = VK_NULL_HANDLE;
+			VkPipeline cull_pipeline = VK_NULL_HANDLE;
+			VkPipeline gpu_opaque_pipeline = VK_NULL_HANDLE;
+			VkPipeline gpu_masked_pipeline = VK_NULL_HANDLE;
+
+			uint32_t opaque_count = 0;
+			uint32_t cull_groups = 0;
+			bool cpu_culled = false;
+			bool gpu_driven = false;
+
+			~Sponza() override;
+			FrameResult frame(uint64_t index) override;
+			std::vector<GpuSample> drain() override;
+			nab::Image readback() override;
+		};
+
+	} // namespace
+
+	[[nodiscard]] static std::unique_ptr<Test> create_raster_scene(Context& context, const Params& params, sponza::RasterScene scene_kind);
+	static void destroy_target(Context& context, Target& target);
+	static void record_gpu_cull(const Sponza& test, VkCommandBuffer command_buffer);
+	static void record_shadow_pass(const Sponza& test, VkCommandBuffer command_buffer);
+	static void record_main_pass(const Sponza& test, VkCommandBuffer command_buffer);
+	static void record_post_passes(const Sponza& test, VkCommandBuffer command_buffer);
+	static void validate_invariants(const Sponza& test);
+
+	std::unique_ptr<Test> create_sponza(Context& context, const Params& params) {
+		validate_invariants(context);
+
+		return create_raster_scene(context, params, sponza::RasterScene::sponza);
+	}
+
+	std::unique_ptr<Test> create_bistro(Context& context, const Params& params) {
+		validate_invariants(context);
+
+		return create_raster_scene(context, params, sponza::RasterScene::bistro);
+	}
+
+	namespace {
+
+		Sponza::~Sponza() {
+			if (context == nullptr || context->device == VK_NULL_HANDLE) { return; }
+			const VkDevice device = context->device;
+			(void)vkDeviceWaitIdle(device);
+			destroy_frames(frames);
+			for (const VkPipeline pipeline : {
+					 shadow_pipeline,
+					 opaque_pipeline,
+					 masked_pipeline,
+					 sky_pipeline,
+					 gtao_pipeline,
+					 down_pipeline,
+					 up_pipeline,
+					 composite_pipeline,
+					 cull_pipeline,
+					 gpu_opaque_pipeline,
+					 gpu_masked_pipeline,
+				 }) {
+				vkDestroyPipeline(device, pipeline, nullptr);
 			}
-			NAB_VK(vmaFlushAllocation(ctx_.allocator, p.staging.allocation, 0, VK_WHOLE_SIZE));
-			batch_bytes += bytes;
-			batch.push_back(std::move(p));
-			if(batch_bytes >= kMaxBatchBytes) flush();
+			for (const VkPipelineLayout layout : { scene_layout, post_layout, gpu_layout, cull_layout }) { vkDestroyPipelineLayout(device, layout, nullptr); }
+			vkDestroyDescriptorPool(device, gpu_pool, nullptr);
+			for (const VkDescriptorSetLayout layout : { post_set_layout, gpu_set_layout, cull_set_layout }) { vkDestroyDescriptorSetLayout(device, layout, nullptr); }
+			for (Target* target : { &sky, &hdr, &hdr_msaa, &ambient, &ambient_msaa, &ambient_occlusion, &shadow_color, &shadow_depth, &depth }) { destroy_target(*context, *target); }
+			for (Target& target : bloom_down) { destroy_target(*context, target); }
+			for (Target& target : bloom_up) { destroy_target(*context, target); }
+			for (Target& texture : textures) { destroy_target(*context, texture); }
+			for (Buffer* buffer : {
+					 &gpu_materials,
+					 &draw_materials,
+					 &cull_draws,
+					 &shadow_arguments,
+					 &opaque_arguments,
+					 &masked_arguments,
+					 &vertices,
+					 &indices,
+					 &constants,
+				 }) {
+				destroy_buffer(*context, *buffer);
+			}
+			vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+			for (const VkDescriptorSetLayout layout : set_layouts) { vkDestroyDescriptorSetLayout(device, layout, nullptr); }
+			vkDestroySampler(device, post_sampler, nullptr);
+			vkDestroySampler(device, shadow_sampler, nullptr);
+			vkDestroySampler(device, material_sampler, nullptr);
+			destroy_image(*context, color);
 		}
-		flush();
+
+		FrameResult Sponza::frame(uint64_t index) {
+			validate_invariants(*this);
+
+			FrameResult result;
+			if (const std::optional<GpuSample> sample = acquire_frame(frames, index); sample.has_value()) { result.gpu.push_back(*sample); }
+			const auto start_time = std::chrono::steady_clock::now();
+
+			if (cpu_culled) { bistro::cull_cpu(frame_constants, draws, shadow_list, main_list); }
+			const VkCommandBuffer command_buffer = begin_frame(frames);
+			if (gpu_driven) { record_gpu_cull(*this, command_buffer); }
+			record_shadow_pass(*this, command_buffer);
+			record_main_pass(*this, command_buffer);
+			record_post_passes(*this, command_buffer);
+			submit_frame(frames);
+
+			result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+
+			NAB_ASSERT(result.cpu_ns >= 0.0, "measured scene frame time must be non-negative");
+			return result;
+		}
+
+		std::vector<GpuSample> Sponza::drain() {
+			validate_invariants(*this);
+
+			return drain_frames(frames);
+		}
+
+		nab::Image Sponza::readback() {
+			validate_invariants(*this);
+
+			NAB_VK(vkDeviceWaitIdle(context->device));
+			const nab::Image image = read_image(*context, color);
+
+			NAB_ASSERT(image.width == config.width, "scene readback width must match render width");
+			NAB_ASSERT(image.height == config.height, "scene readback height must match render height");
+			return image;
+		}
+
+	} // namespace
+
+	// --- helpers ---
+
+	static void validate_invariants(const Target& target) {
+		NAB_ASSERT(target.image != VK_NULL_HANDLE, "render target image handle must be non-null");
+		NAB_ASSERT(target.allocation != nullptr, "render target VMA allocation must be non-null");
+		NAB_ASSERT(target.view != VK_NULL_HANDLE, "render target image view must be non-null");
 	}
 
-	// Dynamic rendering into color attachments (cleared or DONT_CARE for fullscreen passes) and optional depth.
-	// The depth buffers stay in DEPTH_ATTACHMENT_OPTIMAL; frame() orders each frame's depth writes after the last frame's.
-	// Each color as {view, resolve}: with a resolve, the view is multisampled and averaged into it at the end, and itself not kept.
-	static void begin(VkCommandBuffer cmd, std::initializer_list<std::pair<VkImageView, VkImageView>> colors, VkImageView depth, uint32_t width, uint32_t height,
-		bool clear = true, VkClearColorValue clear_value = {.float32 = {0, 0, 0, 1}}) {
-		VkRenderingAttachmentInfo c[2];
-		uint32_t count = 0;
-		for(auto [view, resolve]: colors)
-			c[count++] = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				.resolveMode = resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE, .resolveImageView = resolve,
-				.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-				.storeOp = resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = clear_value}};
-		VkRenderingAttachmentInfo d{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = depth,
-			.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-			.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue = {.depthStencil = {1.0f, 0}}};
-		VkRenderingInfo info{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {width, height}}, .layerCount = 1,
-			.colorAttachmentCount = count, .pColorAttachments = c, .pDepthAttachment = depth ? &d : nullptr};
-		vkCmdBeginRendering(cmd, &info);
-		VkViewport viewport{0, 0, (float)width, (float)height, 0, 1};
-		VkRect2D scissor{{0, 0}, {width, height}};
-		vkCmdSetViewport(cmd, 0, 1, &viewport);
-		vkCmdSetScissor(cmd, 0, 1, &scissor);
+	[[nodiscard]] static Target create_target(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t mip_levels = 1, uint32_t sample_count = 1) {
+		validate_invariants(context);
+		NAB_ASSERT(width > 0, "target width must be positive");
+		NAB_ASSERT(height > 0, "target height must be positive");
+		NAB_ASSERT(mip_levels > 0, "target mip count must be positive");
+		NAB_ASSERT(sample_count > 0, "target sample count must be positive");
+
+		Target target;
+		bool committed = false;
+		NAB_DEFER(if (!committed) { destroy_target(context, target); });
+
+		const VkImageCreateInfo image_info {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+			.imageType = VK_IMAGE_TYPE_2D,
+			.format = format,
+			.extent = { width, height, 1 },
+			.mipLevels = mip_levels,
+			.arrayLayers = 1,
+			.samples = static_cast<VkSampleCountFlagBits>(sample_count),
+			.tiling = VK_IMAGE_TILING_OPTIMAL,
+			.usage = usage,
+			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		};
+		const VmaAllocationCreateInfo allocation_info { .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE };
+		NAB_VK(vmaCreateImage(context.allocator, &image_info, &allocation_info, &target.image, &target.allocation, nullptr));
+
+		const VkImageAspectFlags aspect = format == kDepthFormat ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+		const VkImageViewCreateInfo view_info {
+			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+			.image = target.image,
+			.viewType = VK_IMAGE_VIEW_TYPE_2D,
+			.format = format,
+			.subresourceRange = { aspect, 0, mip_levels, 0, 1 },
+		};
+		NAB_VK(vkCreateImageView(context.device, &view_info, nullptr, &target.view));
+		committed = true;
+
+		validate_invariants(target);
+		return target;
 	}
 
-	VkPipeline create_pipeline(const PipelineDesc& p) {
-#if NAB_VK14
-		VkShaderModuleCreateInfo vs_mod{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = p.vs.size, .pCode = reinterpret_cast<const uint32_t*>(p.vs.data)};
-		VkShaderModuleCreateInfo fs_mod{.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = p.fs.size, .pCode = reinterpret_cast<const uint32_t*>(p.fs.data)};
-		VkPipelineShaderStageCreateInfo stages[2]{
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &vs_mod, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main"},
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &fs_mod, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main"},
-		};
-#else
-		VkShaderModule vs = ctx_.create_shader(p.vs.data, p.vs.size);
-		VkShaderModule fs = ctx_.create_shader(p.fs.data, p.fs.size);
-		VkPipelineShaderStageCreateInfo stages[2]{
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
-			{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"},
-		};
-#endif
-		VkVertexInputBindingDescription binding{0, sizeof(scene::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-		VkVertexInputAttributeDescription attributes[4]{
-			{0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(scene::Vertex, position)},
-			{1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(scene::Vertex, normal)},
-			{2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(scene::Vertex, tangent)},
-			{3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(scene::Vertex, uv)},
-		};
-		VkPipelineVertexInputStateCreateInfo vertex_input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-			.vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
-			.vertexAttributeDescriptionCount = p.attributes, .pVertexAttributeDescriptions = attributes};
-		if(p.attributes == 0) vertex_input.vertexBindingDescriptionCount = 0;
-		VkPipelineInputAssemblyStateCreateInfo input_assembly{.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-		VkPipelineViewportStateCreateInfo viewport{.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
-		VkPipelineRasterizationStateCreateInfo raster{.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL,
-			.cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f};
-		VkPipelineMultisampleStateCreateInfo multisample{.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)p.samples};
-		VkPipelineDepthStencilStateCreateInfo depth{.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-			.depthTestEnable = p.depth != DepthMode::none, .depthWriteEnable = p.depth == DepthMode::write,
-			.depthCompareOp = p.depth == DepthMode::sky ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS};
-		VkPipelineColorBlendAttachmentState blend_attachments[2]{{.colorWriteMask = 0xf}, {.colorWriteMask = 0xf}};
-		VkPipelineColorBlendStateCreateInfo blend{.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = p.colors, .pAttachments = blend_attachments};
-		const VkFormat formats[2] = {p.color, p.color};
-		VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-		VkPipelineDynamicStateCreateInfo dynamic{.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dynamic_states};
-		VkPipelineRenderingCreateInfo rendering{.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = p.colors,
-			.pColorAttachmentFormats = formats, .depthAttachmentFormat = p.depth == DepthMode::none ? VK_FORMAT_UNDEFINED : kDepth};
-		VkGraphicsPipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering, .stageCount = 2, .pStages = stages,
-			.pVertexInputState = &vertex_input, .pInputAssemblyState = &input_assembly, .pViewportState = &viewport,
-			.pRasterizationState = &raster, .pMultisampleState = &multisample, .pDepthStencilState = &depth,
-			.pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = p.layout ? p.layout : layout_};
-		VkPipeline pipeline = VK_NULL_HANDLE;
-		VkResult r = vkCreateGraphicsPipelines(ctx_.device, ctx_.pipeline_cache, 1, &info, nullptr, &pipeline);
-#if !NAB_VK14
-		vkDestroyShaderModule(ctx_.device, vs, nullptr);
-		vkDestroyShaderModule(ctx_.device, fs, nullptr);
-#endif
-		if(r != VK_SUCCESS) fail(r, "vkCreateGraphicsPipelines");
-		return pipeline;
+	static void destroy_target(Context& context, Target& target) {
+		NAB_ASSERT(target.view == VK_NULL_HANDLE || context.device != VK_NULL_HANDLE, "destroying a live target view requires a live Vulkan device");
+		NAB_ASSERT(target.image == VK_NULL_HANDLE || context.allocator != nullptr, "destroying a live target image requires a live allocator");
+
+		if (target.view != VK_NULL_HANDLE) { vkDestroyImageView(context.device, target.view, nullptr); }
+		if (target.image != VK_NULL_HANDLE) { vmaDestroyImage(context.allocator, target.image, target.allocation); }
+		target = { };
+
+		NAB_ASSERT(target.image == VK_NULL_HANDLE, "destroyed target image must be null");
+		NAB_ASSERT(target.view == VK_NULL_HANDLE, "destroyed target view must be null");
 	}
 
-	VkDescriptorSet allocate(VkDescriptorSetLayout layout) {
-		VkDescriptorSetAllocateInfo alloc{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool_, .descriptorSetCount = 1, .pSetLayouts = &layout};
-		VkDescriptorSet set;
-		NAB_VK(vkAllocateDescriptorSets(ctx_.device, &alloc, &set));
+	[[nodiscard]] static VkDescriptorSet allocate_descriptor_set(const Context& context, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
+		validate_invariants(context);
+		NAB_ASSERT(pool != VK_NULL_HANDLE, "descriptor pool must be non-null");
+		NAB_ASSERT(layout != VK_NULL_HANDLE, "descriptor set layout must be non-null");
+
+		const VkDescriptorSetAllocateInfo allocate_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = pool,
+			.descriptorSetCount = 1,
+			.pSetLayouts = &layout,
+		};
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		NAB_VK(vkAllocateDescriptorSets(context.device, &allocate_info, &set));
+
+		NAB_ASSERT(set != VK_NULL_HANDLE, "allocated descriptor set must be non-null");
 		return set;
 	}
 
-	Context& ctx_;
-	sponza::Config cfg_;
-	Frames frames_;
-	std::vector<scene::Draw> draws_;
-	uint32_t opaque_ = 0;
-	std::vector<scene::Material> materials_;
-	Buffer vertices_, indices_, constants_;
-	std::vector<Target> textures_;
-	Target shadow_color_, shadow_depth_, depth_;
-	vk::Image color_;
-	VkSampler shadow_sampler_ = VK_NULL_HANDLE, material_sampler_ = VK_NULL_HANDLE;
-	VkDescriptorSetLayout set_layouts_[2]{};
-	VkPipelineLayout layout_ = VK_NULL_HANDLE;
-	VkDescriptorPool pool_ = VK_NULL_HANDLE;
-	VkDescriptorSet frame_set_ = VK_NULL_HANDLE;
-	std::vector<VkDescriptorSet> material_sets_;
-	VkPipeline shadow_pipeline_ = VK_NULL_HANDLE, opaque_pipeline_ = VK_NULL_HANDLE, masked_pipeline_ = VK_NULL_HANDLE;
-	Target sky_, hdr_, hdr_msaa_, ambient_, ambient_msaa_, ao_;
-	Target bloom_down_[kBloomLevels], bloom_up_[kBloomLevels];  // the last up level is the last down level
-	std::array<uint32_t, 2> bloom_size_[kBloomLevels];
-	VkDescriptorSetLayout post_set_layout_ = VK_NULL_HANDLE;
-	VkPipelineLayout post_layout_ = VK_NULL_HANDLE;
-	VkSampler post_sampler_ = VK_NULL_HANDLE;
-	std::vector<PostPass> post_passes_;
-	VkPipeline sky_pipeline_ = VK_NULL_HANDLE, gtao_pipeline_ = VK_NULL_HANDLE, down_pipeline_ = VK_NULL_HANDLE, up_pipeline_ = VK_NULL_HANDLE,
-		composite_pipeline_ = VK_NULL_HANDLE;
-	// Every draw, or bistro's cpu variant's culled each frame
-	bool cpu_culled_ = false;
-	sponza::FrameConstants frame_constants_{};
-	std::vector<uint32_t> shadow_list_, main_list_;
-	// The gpu variant's
-	bool gpu_driven_ = false;
-	uint32_t cull_groups_ = 0;
-	Buffer gd_materials_, draw_materials_, cull_draws_, shadow_args_, opaque_args_, masked_args_;
-	VkDescriptorSetLayout gd_set_layout_ = VK_NULL_HANDLE, cull_set_layout_ = VK_NULL_HANDLE;
-	VkPipelineLayout gd_layout_ = VK_NULL_HANDLE, cull_layout_ = VK_NULL_HANDLE;
-	VkDescriptorPool gd_pool_ = VK_NULL_HANDLE;
-	VkDescriptorSet gd_set_ = VK_NULL_HANDLE, cull_set_ = VK_NULL_HANDLE;
-	VkPipeline cull_pipeline_ = VK_NULL_HANDLE, gd_opaque_ = VK_NULL_HANDLE, gd_masked_ = VK_NULL_HANDLE;
-};
+	static void record_mip_blits(VkCommandBuffer command_buffer, const PendingTextureUpload& upload) {
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "mip blit recording requires a non-null command buffer");
+		NAB_ASSERT(upload.source != nullptr, "mip blit upload must reference a source texture");
+		NAB_ASSERT(upload.destination != nullptr, "mip blit upload must reference a destination target");
 
-}  // namespace
+		for (uint32_t mip = 1; mip < upload.mip_count; ++mip) {
+			const VkImageMemoryBarrier2 to_source = make_image_barrier(upload.destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 1);
+			image_barriers(command_buffer, { &to_source, 1 });
 
-std::unique_ptr<Test> create_sponza(Context& ctx, const Params& params) { return std::make_unique<Sponza>(ctx, params, sponza::RasterScene::sponza); }
-std::unique_ptr<Test> create_bistro(Context& ctx, const Params& params) { return std::make_unique<Sponza>(ctx, params, sponza::RasterScene::bistro); }
+			const int32_t source_width = static_cast<int32_t>(std::max(1u, upload.source->width >> (mip - 1)));
+			const int32_t source_height = static_cast<int32_t>(std::max(1u, upload.source->height >> (mip - 1)));
+			const VkImageBlit blit {
+				.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 0, 1 },
+				.srcOffsets = { { 0, 0, 0 }, { source_width, source_height, 1 } },
+				.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 },
+				.dstOffsets = { { 0, 0, 0 }, { std::max(1, source_width / 2), std::max(1, source_height / 2), 1 } },
+			};
+			vkCmdBlitImage(command_buffer, upload.destination->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, upload.destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+		}
+	}
 
-}  // namespace nab::vk
+	static void append_post_upload_barriers(const PendingTextureUpload& item, std::vector<VkImageMemoryBarrier2>& barriers) {
+		NAB_ASSERT(item.source != nullptr, "post-upload barrier requires a source texture");
+		NAB_ASSERT(item.destination != nullptr, "post-upload barrier requires a destination target");
+
+		if (!item.source->compressed() && item.mip_count > 1) {
+			barriers.push_back(make_image_barrier(item.destination->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0, item.mip_count - 1));
+			barriers.push_back(make_image_barrier(item.destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, item.mip_count - 1, 1));
+			return;
+		}
+		barriers.push_back(make_image_barrier(item.destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0, item.mip_count));
+	}
+
+	static void flush_texture_batch(Context& context, std::vector<PendingTextureUpload>& batch) {
+		validate_invariants(context);
+
+		if (batch.empty()) { return; }
+		NAB_DEFER(for (PendingTextureUpload& item : batch) { destroy_buffer(context, item.staging); } batch.clear(););
+
+		submit_and_wait(context, [&](VkCommandBuffer command_buffer) {
+			std::vector<VkImageMemoryBarrier2> barriers;
+			barriers.reserve(batch.size() * 2);
+			for (const PendingTextureUpload& item : batch) { barriers.push_back(make_image_barrier(item.destination->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 0, item.mip_count)); }
+			image_barriers(command_buffer, barriers);
+
+			for (const PendingTextureUpload& item : batch) { vkCmdCopyBufferToImage(command_buffer, item.staging.buffer, item.destination->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(item.copies.size()), item.copies.data()); }
+			for (const PendingTextureUpload& item : batch) {
+				if (!item.source->compressed() && item.mip_count > 1) { record_mip_blits(command_buffer, item); }
+			}
+
+			barriers.clear();
+			for (const PendingTextureUpload& item : batch) { append_post_upload_barriers(item, barriers); }
+			image_barriers(command_buffer, barriers);
+		});
+	}
+
+	[[nodiscard]] static PendingTextureUpload prepare_texture_upload(Context& context, const scene::Texture& source, Target& destination) {
+		validate_invariants(context);
+		NAB_ASSERT(source.width > 0, "scene texture width must be positive");
+		NAB_ASSERT(source.height > 0, "scene texture height must be positive");
+
+		PendingTextureUpload upload { .source = &source, .destination = &destination };
+		bool committed = false;
+		NAB_DEFER(if (!committed) { destroy_buffer(context, upload.staging); });
+		if (source.compressed()) {
+			const auto format = static_cast<VkFormat>(source.vk_format);
+			VkFormatProperties format_properties { };
+			vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &format_properties);
+			if ((format_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0) { throw Unsupported(std::format("device can't sample VkFormat {} textures", source.vk_format)); }
+			upload.mip_count = static_cast<uint32_t>(source.levels.size());
+			destination = create_target(context, source.width, source.height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
+			size_t total_bytes = 0;
+			for (const std::vector<uint8_t>& level : source.levels) { total_bytes += level.size(); }
+			upload.staging = staging_buffer(context, total_bytes);
+			size_t byte_offset = 0;
+			for (uint32_t mip = 0; mip < upload.mip_count; ++mip) {
+				const std::vector<uint8_t>& level = source.levels[mip];
+				std::memcpy(static_cast<uint8_t*>(upload.staging.mapped) + byte_offset, level.data(), level.size());
+				upload.copies.push_back({
+					.bufferOffset = byte_offset,
+					.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 },
+					.imageExtent = { std::max(source.width >> mip, 1u), std::max(source.height >> mip, 1u), 1 },
+				});
+				byte_offset += level.size();
+			}
+		} else {
+			upload.mip_count = scene::mip_count(source.width, source.height);
+			destination = create_target(context, source.width, source.height, kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
+			const size_t total_bytes = source.rgba.size();
+			upload.staging = staging_buffer(context, total_bytes);
+			std::memcpy(upload.staging.mapped, source.rgba.data(), total_bytes);
+			upload.copies.push_back({
+				.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+				.imageExtent = { source.width, source.height, 1 },
+			});
+		}
+		NAB_VK(vmaFlushAllocation(context.allocator, upload.staging.allocation, 0, VK_WHOLE_SIZE));
+		committed = true;
+
+		validate_invariants(destination);
+		NAB_ASSERT(!upload.copies.empty(), "texture upload must queue at least one mip copy");
+		return upload;
+	}
+
+	static void upload_textures(Sponza& test, const std::vector<scene::Texture>& scene_textures, const scene::Texture& sky_texture) {
+		NAB_ASSERT(test.context != nullptr, "scene texture upload requires a live context");
+		NAB_ASSERT(!scene_textures.empty(), "scene must contain at least one texture");
+
+		test.textures.resize(scene_textures.size());
+		std::vector<TextureUploadEntry> entries;
+		entries.reserve(scene_textures.size() + 1);
+		for (size_t i = 0; i < scene_textures.size(); ++i) { entries.push_back({ &scene_textures[i], &test.textures[i] }); }
+		entries.push_back({ &sky_texture, &test.sky });
+
+		std::vector<PendingTextureUpload> batch;
+		size_t batch_bytes = 0;
+		NAB_DEFER(for (PendingTextureUpload& item : batch) { destroy_buffer(*test.context, item.staging); });
+
+		for (const TextureUploadEntry& entry : entries) {
+			PendingTextureUpload upload = prepare_texture_upload(*test.context, *entry.source, *entry.destination);
+			batch_bytes += static_cast<size_t>(upload.staging.size_bytes);
+			batch.push_back(std::move(upload));
+			if (batch_bytes >= kMaxUploadBatchBytes) {
+				flush_texture_batch(*test.context, batch);
+				batch_bytes = 0;
+			}
+		}
+		flush_texture_batch(*test.context, batch);
+
+		validate_invariants(test.sky);
+		NAB_ASSERT(test.textures.size() == scene_textures.size(), "uploaded texture count must match scene textures");
+	}
+
+	static void transition_initial_target_layouts(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "initial layout transition requires a live context");
+		validate_invariants(test.shadow_color);
+		validate_invariants(test.hdr);
+
+		// Transition every target to its post-frame layout so per-frame barriers stay uniform.
+		submit_and_wait(*test.context, [&](VkCommandBuffer command_buffer) {
+			std::vector<VkImageMemoryBarrier2> barriers;
+			const auto append_sampled = [&](VkImage image) { barriers.push_back(make_image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)); };
+			for (const VkImage image : { test.shadow_color.image, test.hdr.image, test.ambient.image, test.ambient_occlusion.image }) { append_sampled(image); }
+			for (uint32_t i = 0; i < kBloomLevels; ++i) {
+				append_sampled(test.bloom_down[i].image);
+				if (i + 1 < kBloomLevels) { append_sampled(test.bloom_up[i].image); }
+			}
+			for (const VkImage image : { test.shadow_depth.image, test.depth.image }) { barriers.push_back(make_image_barrier(image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)); }
+			image_barriers(command_buffer, barriers);
+		});
+	}
+
+	static void init_render_targets(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "render target initialization requires a live context");
+		NAB_ASSERT(test.config.width > 0, "scene render width must be positive");
+		NAB_ASSERT(test.config.height > 0, "scene render height must be positive");
+
+		const uint32_t width = test.config.width;
+		const uint32_t height = test.config.height;
+		const uint32_t shadow_size = test.config.shadow_size;
+		const uint32_t sample_count = test.config.samples;
+		const VkImageUsageFlags post_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+		test.shadow_color = create_target(*test.context, shadow_size, shadow_size, kColorFormat, post_usage);
+		test.shadow_depth = create_target(*test.context, shadow_size, shadow_size, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+		test.color = create_render_target(*test.context, width, height, kColorFormat);
+		test.depth = create_target(*test.context, width, height, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, sample_count);
+		if (sample_count > 1) {
+			// At 1x MSAA the main pass renders straight into hdr and ambient.
+			test.hdr_msaa = create_target(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
+			test.ambient_msaa = create_target(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
+		}
+		test.hdr = create_target(*test.context, width, height, kHdrFormat, post_usage);
+		test.ambient = create_target(*test.context, width, height, kHdrFormat, post_usage);
+		test.ambient_occlusion = create_target(*test.context, width, height, kColorFormat, post_usage);
+		for (uint32_t i = 0; i < kBloomLevels; ++i) {
+			test.bloom_sizes[i] = { std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u) };
+			test.bloom_down[i] = create_target(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage);
+			if (i + 1 < kBloomLevels) { test.bloom_up[i] = create_target(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage); }
+		}
+		transition_initial_target_layouts(test);
+	}
+
+	static void init_samplers(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "sampler initialization requires a live context");
+
+		const VkDevice device = test.context->device;
+		const VkSamplerCreateInfo nearest {
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.magFilter = VK_FILTER_NEAREST,
+			.minFilter = VK_FILTER_NEAREST,
+			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+			.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.maxLod = 0.0f,
+		};
+		NAB_VK(vkCreateSampler(device, &nearest, nullptr, &test.shadow_sampler));
+
+		const bool use_anisotropy = test.context->features.samplerAnisotropy != VK_FALSE;
+		const float max_anisotropy = use_anisotropy ? std::min(static_cast<float>(sponza::kMaxAnisotropy), test.context->properties.limits.maxSamplerAnisotropy) : 1.0f;
+		const VkSamplerCreateInfo linear {
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.magFilter = VK_FILTER_LINEAR,
+			.minFilter = VK_FILTER_LINEAR,
+			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+			.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+			.anisotropyEnable = use_anisotropy ? VK_TRUE : VK_FALSE,
+			.maxAnisotropy = max_anisotropy,
+			.maxLod = VK_LOD_CLAMP_NONE,
+		};
+		NAB_VK(vkCreateSampler(device, &linear, nullptr, &test.material_sampler));
+
+		const VkSamplerCreateInfo clamped {
+			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+			.magFilter = VK_FILTER_LINEAR,
+			.minFilter = VK_FILTER_LINEAR,
+			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+			.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+			.maxLod = 0.0f,
+		};
+		NAB_VK(vkCreateSampler(device, &clamped, nullptr, &test.post_sampler));
+
+		NAB_ASSERT(test.shadow_sampler != VK_NULL_HANDLE, "shadow sampler must be non-null");
+		NAB_ASSERT(test.material_sampler != VK_NULL_HANDLE, "material sampler must be non-null");
+		NAB_ASSERT(test.post_sampler != VK_NULL_HANDLE, "post-process sampler must be non-null");
+	}
+
+	static void init_scene_layouts(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "scene layout initialization requires a live context");
+		NAB_ASSERT(test.shadow_sampler != VK_NULL_HANDLE, "samplers must exist before descriptor set layouts");
+
+		const VkDevice device = test.context->device;
+		const VkShaderStageFlags graphics_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		const auto texture_count = static_cast<uint32_t>(test.textures.size());
+		const std::array<VkDescriptorSetLayoutBinding, 6> frame_bindings { {
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, graphics_stages },
+			{ 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &test.shadow_sampler },
+			{ 3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &test.material_sampler },
+			{ 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 5, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT }, // NAB_VK14 only
+		} };
+		const VkDescriptorSetLayoutCreateInfo frame_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			.bindingCount = kBindlessMaterials ? 6u : 5u,
+			.pBindings = frame_bindings.data(),
+		};
+		NAB_VK(vkCreateDescriptorSetLayout(device, &frame_info, nullptr, &test.set_layouts[0]));
+
+		if (!kBindlessMaterials) {
+			const std::array<VkDescriptorSetLayoutBinding, 4> material_bindings { {
+				{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+				{ 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+				{ 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+				{ 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			} };
+			const VkDescriptorSetLayoutCreateInfo material_info {
+				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+				.bindingCount = static_cast<uint32_t>(material_bindings.size()),
+				.pBindings = material_bindings.data(),
+			};
+			NAB_VK(vkCreateDescriptorSetLayout(device, &material_info, nullptr, &test.set_layouts[1]));
+		}
+
+		const VkPushConstantRange scene_push { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material) };
+		const VkPipelineLayoutCreateInfo scene_layout_info {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			.setLayoutCount = kBindlessMaterials ? 1u : 2u,
+			.pSetLayouts = test.set_layouts.data(),
+			.pushConstantRangeCount = 1,
+			.pPushConstantRanges = &scene_push,
+		};
+		NAB_VK(vkCreatePipelineLayout(device, &scene_layout_info, nullptr, &test.scene_layout));
+
+		NAB_ASSERT(test.scene_layout != VK_NULL_HANDLE, "scene pipeline layout must be non-null");
+	}
+
+	static void init_post_layouts(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "post layout initialization requires a live context");
+		NAB_ASSERT(test.post_sampler != VK_NULL_HANDLE, "post sampler must exist before post layout");
+
+		const VkDevice device = test.context->device;
+		// Post passes bind constants, four sampled images, and a clamped linear sampler.
+		const std::array<VkDescriptorSetLayoutBinding, 6> post_bindings { {
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 5, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &test.post_sampler },
+		} };
+		const VkDescriptorSetLayoutCreateInfo post_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			.bindingCount = static_cast<uint32_t>(post_bindings.size()),
+			.pBindings = post_bindings.data(),
+		};
+		NAB_VK(vkCreateDescriptorSetLayout(device, &post_info, nullptr, &test.post_set_layout));
+
+		const VkPushConstantRange post_push { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4 * sizeof(float) };
+		const VkPipelineLayoutCreateInfo post_layout_info {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			.setLayoutCount = 1,
+			.pSetLayouts = &test.post_set_layout,
+			.pushConstantRangeCount = 1,
+			.pPushConstantRanges = &post_push,
+		};
+		NAB_VK(vkCreatePipelineLayout(device, &post_layout_info, nullptr, &test.post_layout));
+
+		NAB_ASSERT(test.post_layout != VK_NULL_HANDLE, "post-process pipeline layout must be non-null");
+	}
+
+	static void init_material_descriptors(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "material descriptor setup requires a live context");
+		NAB_ASSERT(test.descriptor_pool != VK_NULL_HANDLE, "descriptor pool must exist before material sets");
+
+		const VkDevice device = test.context->device;
+		if (kBindlessMaterials) {
+			std::vector<VkDescriptorImageInfo> texture_infos;
+			texture_infos.reserve(test.textures.size());
+			for (const Target& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
+			const VkWriteDescriptorSet texture_write {
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = test.frame_set,
+				.dstBinding = 5,
+				.descriptorCount = static_cast<uint32_t>(test.textures.size()),
+				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+				.pImageInfo = texture_infos.data(),
+			};
+			vkUpdateDescriptorSets(device, 1, &texture_write, 0, nullptr);
+			return;
+		}
+
+		test.material_sets.reserve(test.materials.size());
+		for (const scene::Material& material : test.materials) {
+			const VkDescriptorSet set = allocate_descriptor_set(*test.context, test.descriptor_pool, test.set_layouts[1]);
+			const std::array<uint32_t, 4> texture_indices {
+				material.base_color_texture,
+				material.normal_texture,
+				material.metal_rough_texture,
+				material.emissive_texture,
+			};
+			std::array<VkDescriptorImageInfo, 4> images { };
+			std::array<VkWriteDescriptorSet, 4> writes { };
+			for (uint32_t slot = 0; slot < 4; ++slot) {
+				images[slot] = {
+					.imageView = test.textures[texture_indices[slot]].view,
+					.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				};
+				writes[slot] = {
+					.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+					.dstSet = set,
+					.dstBinding = slot,
+					.descriptorCount = 1,
+					.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+					.pImageInfo = &images[slot],
+				};
+			}
+			vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+			test.material_sets.push_back(set);
+		}
+	}
+
+	static void init_scene_descriptors(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "descriptor initialization requires a live context");
+		NAB_ASSERT(test.set_layouts[0] != VK_NULL_HANDLE, "frame descriptor set layout must exist");
+
+		const VkDevice device = test.context->device;
+		constexpr uint32_t kPostPassCount = 2 + 2 * kBloomLevels; // GTAO, bloom down/up chains, and composite
+		const auto texture_count = static_cast<uint32_t>(test.textures.size());
+		const uint32_t material_set_count = kBindlessMaterials ? 0u : static_cast<uint32_t>(test.materials.size());
+		const uint32_t total_sets = 1 + kPostPassCount + material_set_count;
+		const uint32_t bindless_textures = kBindlessMaterials ? texture_count : 0u;
+		const std::array<VkDescriptorPoolSize, 3> pool_sizes { {
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 + kPostPassCount },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + 4 * kPostPassCount + 4 * material_set_count + bindless_textures },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, 2 + kPostPassCount },
+		} };
+		const VkDescriptorPoolCreateInfo pool_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+			.maxSets = total_sets,
+			.poolSizeCount = static_cast<uint32_t>(pool_sizes.size()),
+			.pPoolSizes = pool_sizes.data(),
+		};
+		NAB_VK(vkCreateDescriptorPool(device, &pool_info, nullptr, &test.descriptor_pool));
+
+		test.frame_set = allocate_descriptor_set(*test.context, test.descriptor_pool, test.set_layouts[0]);
+		const VkDescriptorBufferInfo ubo_info { test.constants.buffer, 0, VK_WHOLE_SIZE };
+		const VkDescriptorImageInfo shadow_info {
+			.imageView = test.shadow_color.view,
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		const VkDescriptorImageInfo sky_info {
+			.imageView = test.sky.view,
+			.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+		};
+		const std::array<VkWriteDescriptorSet, 3> frame_writes { {
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.frame_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo_info },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.frame_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &shadow_info },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.frame_set, .dstBinding = 4, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &sky_info },
+		} };
+		vkUpdateDescriptorSets(device, static_cast<uint32_t>(frame_writes.size()), frame_writes.data(), 0, nullptr);
+		init_material_descriptors(test);
+
+		NAB_ASSERT(test.frame_set != VK_NULL_HANDLE, "scene frame descriptor set must be non-null");
+	}
+
+	[[nodiscard]] static VkPipeline create_scene_pipeline_with_stages(const Sponza& test, const PipelineConfig& config, std::span<const VkPipelineShaderStageCreateInfo> stages) {
+		NAB_ASSERT(test.context != nullptr, "scene pipeline creation requires a live context");
+		NAB_ASSERT(stages.size() == 2, "scene graphics pipeline expects vertex and fragment stages");
+
+		const VkVertexInputBindingDescription binding { 0, sizeof(scene::Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
+		const std::array<VkVertexInputAttributeDescription, 4> attributes { {
+			{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(scene::Vertex, position) },
+			{ 1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(scene::Vertex, normal) },
+			{ 2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(scene::Vertex, tangent) },
+			{ 3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(scene::Vertex, uv) },
+		} };
+		const VkPipelineVertexInputStateCreateInfo vertex_input {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+			.vertexBindingDescriptionCount = config.attribute_count > 0 ? 1u : 0u,
+			.pVertexBindingDescriptions = &binding,
+			.vertexAttributeDescriptionCount = config.attribute_count,
+			.pVertexAttributeDescriptions = attributes.data(),
+		};
+		const VkPipelineInputAssemblyStateCreateInfo input_assembly { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+		const VkPipelineViewportStateCreateInfo viewport { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1 };
+		const VkPipelineRasterizationStateCreateInfo rasterization { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1.0f };
+		const VkPipelineMultisampleStateCreateInfo multisample { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = static_cast<VkSampleCountFlagBits>(config.sample_count) };
+		const VkBool32 depth_test = config.depth_mode != DepthMode::NONE ? VK_TRUE : VK_FALSE;
+		const VkBool32 depth_write = config.depth_mode == DepthMode::WRITE ? VK_TRUE : VK_FALSE;
+		const VkCompareOp depth_compare = config.depth_mode == DepthMode::SKY ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
+		const VkPipelineDepthStencilStateCreateInfo depth_stencil { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = depth_test, .depthWriteEnable = depth_write, .depthCompareOp = depth_compare };
+		const std::array<VkPipelineColorBlendAttachmentState, 2> blend_attachments { { { .colorWriteMask = 0xf }, { .colorWriteMask = 0xf } } };
+		const VkPipelineColorBlendStateCreateInfo blend { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = config.color_count, .pAttachments = blend_attachments.data() };
+		const std::array<VkFormat, 2> color_formats { config.color_format, config.color_format };
+		const std::array<VkDynamicState, 2> dynamic_states { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+		const VkPipelineDynamicStateCreateInfo dynamic { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = static_cast<uint32_t>(dynamic_states.size()), .pDynamicStates = dynamic_states.data() };
+		const VkPipelineRenderingCreateInfo rendering { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = config.color_count, .pColorAttachmentFormats = color_formats.data(), .depthAttachmentFormat = config.depth_mode == DepthMode::NONE ? VK_FORMAT_UNDEFINED : kDepthFormat };
+		const VkGraphicsPipelineCreateInfo pipeline_info { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+			.pNext = &rendering,
+			.stageCount = static_cast<uint32_t>(stages.size()),
+			.pStages = stages.data(),
+			.pVertexInputState = &vertex_input,
+			.pInputAssemblyState = &input_assembly,
+			.pViewportState = &viewport,
+			.pRasterizationState = &rasterization,
+			.pMultisampleState = &multisample,
+			.pDepthStencilState = &depth_stencil,
+			.pColorBlendState = &blend,
+			.pDynamicState = &dynamic,
+			.layout = config.layout != VK_NULL_HANDLE ? config.layout : test.scene_layout };
+		VkPipeline pipeline = VK_NULL_HANDLE;
+		NAB_VK(vkCreateGraphicsPipelines(test.context->device, test.context->pipeline_cache, 1, &pipeline_info, nullptr, &pipeline));
+
+		NAB_ASSERT(pipeline != VK_NULL_HANDLE, "created scene graphics pipeline must be non-null");
+		return pipeline;
+	}
+
+	[[nodiscard]] static VkPipeline create_scene_pipeline(const Sponza& test, const PipelineConfig& config) {
+		NAB_ASSERT(test.context != nullptr, "scene pipeline creation requires a live context");
+		NAB_ASSERT(config.vertex_shader.data != nullptr, "scene vertex shader SPIR-V must be non-null");
+		NAB_ASSERT(config.fragment_shader.data != nullptr, "scene fragment shader SPIR-V must be non-null");
+
+#if NAB_VK14
+		const VkShaderModuleCreateInfo vertex_module_info {
+			.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+			.codeSize = config.vertex_shader.size_bytes,
+			.pCode = reinterpret_cast<const uint32_t*>(config.vertex_shader.data),
+		};
+		const VkShaderModuleCreateInfo fragment_module_info {
+			.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+			.codeSize = config.fragment_shader.size_bytes,
+			.pCode = reinterpret_cast<const uint32_t*>(config.fragment_shader.data),
+		};
+		const std::array<VkPipelineShaderStageCreateInfo, 2> stages { {
+			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &vertex_module_info, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main" },
+			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &fragment_module_info, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main" },
+		} };
+		return create_scene_pipeline_with_stages(test, config, stages);
+#else
+		const VkShaderModule vertex_module = create_shader(*test.context, config.vertex_shader.data, config.vertex_shader.size_bytes);
+		NAB_DEFER(vkDestroyShaderModule(test.context->device, vertex_module, nullptr));
+		const VkShaderModule fragment_module = create_shader(*test.context, config.fragment_shader.data, config.fragment_shader.size_bytes);
+		NAB_DEFER(vkDestroyShaderModule(test.context->device, fragment_module, nullptr));
+		const std::array<VkPipelineShaderStageCreateInfo, 2> stages { {
+			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vertex_module, .pName = "main" },
+			{ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fragment_module, .pName = "main" },
+		} };
+		return create_scene_pipeline_with_stages(test, config, stages);
+#endif
+	}
+
+	static void init_scene_pipelines(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "scene pipeline initialization requires a live context");
+		NAB_ASSERT(test.scene_layout != VK_NULL_HANDLE, "scene pipeline layout must exist");
+
+#if NAB_VK14
+		const Spirv opaque_fragment = NAB_SPIRV(sponza_fs_opaque_bindless);
+		const Spirv masked_fragment = NAB_SPIRV(sponza_fs_masked_bindless);
+#else
+		const Spirv opaque_fragment = NAB_SPIRV(sponza_fs_opaque);
+		const Spirv masked_fragment = NAB_SPIRV(sponza_fs_masked);
+#endif
+		test.shadow_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(sponza_vs_shadow),
+				.fragment_shader = NAB_SPIRV(sponza_fs_shadow),
+				.color_format = kColorFormat,
+				.attribute_count = 1,
+			});
+		test.opaque_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(sponza_vs),
+				.fragment_shader = opaque_fragment,
+				.color_format = kHdrFormat,
+				.attribute_count = 4,
+				.sample_count = test.config.samples,
+				.color_count = 2,
+				.depth_mode = DepthMode::WRITE,
+			});
+		test.masked_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(sponza_vs),
+				.fragment_shader = masked_fragment,
+				.color_format = kHdrFormat,
+				.attribute_count = 4,
+				.sample_count = test.config.samples,
+				.color_count = 2,
+				.depth_mode = DepthMode::WRITE,
+			});
+		test.sky_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(sponza_vs_fullscreen),
+				.fragment_shader = NAB_SPIRV(sponza_fs_sky),
+				.color_format = kHdrFormat,
+				.attribute_count = 0,
+				.sample_count = test.config.samples,
+				.color_count = 2,
+				.depth_mode = DepthMode::SKY,
+			});
+
+		NAB_ASSERT(test.shadow_pipeline != VK_NULL_HANDLE, "shadow pipeline must be non-null");
+		NAB_ASSERT(test.opaque_pipeline != VK_NULL_HANDLE, "opaque pipeline must be non-null");
+	}
+
+	static void add_post_pass(Sponza& test, VkPipeline pipeline, std::array<VkImageView, 4> inputs, const Target& target, Extent2D extent, float texel_x = 0.0f, float texel_y = 0.0f) {
+		NAB_ASSERT(test.context != nullptr, "post pass setup requires a live context");
+		NAB_ASSERT(pipeline != VK_NULL_HANDLE, "post pass pipeline must be non-null");
+		NAB_ASSERT(target.view != VK_NULL_HANDLE, "post pass target view must be non-null");
+
+		// Unused input slots bind the sky texture, which no post pass writes to.
+		const PostPass pass {
+			.pipeline = pipeline,
+			.descriptor_set = allocate_descriptor_set(*test.context, test.descriptor_pool, test.post_set_layout),
+			.image = target.image,
+			.view = target.view,
+			.params = { texel_x, texel_y, static_cast<float>(extent.width), static_cast<float>(extent.height) },
+			.width = extent.width,
+			.height = extent.height,
+		};
+		const VkDescriptorBufferInfo ubo_info { test.constants.buffer, 0, VK_WHOLE_SIZE };
+		std::array<VkDescriptorImageInfo, 4> image_infos { };
+		std::array<VkWriteDescriptorSet, 5> writes { };
+		writes[0] = {
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = pass.descriptor_set,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			.pBufferInfo = &ubo_info,
+		};
+		for (uint32_t slot = 0; slot < 4; ++slot) {
+			image_infos[slot] = {
+				.imageView = inputs[slot] != VK_NULL_HANDLE ? inputs[slot] : test.sky.view,
+				.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			writes[1 + slot] = {
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = pass.descriptor_set,
+				.dstBinding = 1 + slot,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+				.pImageInfo = &image_infos[slot],
+			};
+		}
+		vkUpdateDescriptorSets(test.context->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+		test.post_passes.push_back(pass);
+	}
+
+	static void init_post_pipelines(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "post pipeline initialization requires a live context");
+		NAB_ASSERT(test.post_layout != VK_NULL_HANDLE, "post pipeline layout must exist");
+
+		test.gtao_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(post_vs),
+				.fragment_shader = NAB_SPIRV(post_fs_gtao),
+				.layout = test.post_layout,
+				.color_format = kColorFormat,
+				.attribute_count = 0,
+				.depth_mode = DepthMode::NONE,
+			});
+		test.down_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(post_vs),
+				.fragment_shader = NAB_SPIRV(post_fs_bloom_down),
+				.layout = test.post_layout,
+				.color_format = kHdrFormat,
+				.attribute_count = 0,
+				.depth_mode = DepthMode::NONE,
+			});
+		test.up_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(post_vs),
+				.fragment_shader = NAB_SPIRV(post_fs_bloom_up),
+				.layout = test.post_layout,
+				.color_format = kHdrFormat,
+				.attribute_count = 0,
+				.depth_mode = DepthMode::NONE,
+			});
+		test.composite_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(post_vs),
+				.fragment_shader = NAB_SPIRV(post_fs_composite),
+				.layout = test.post_layout,
+				.color_format = kColorFormat,
+				.attribute_count = 0,
+				.depth_mode = DepthMode::NONE,
+			});
+
+		NAB_ASSERT(test.gtao_pipeline != VK_NULL_HANDLE, "GTAO pipeline must be non-null");
+		NAB_ASSERT(test.composite_pipeline != VK_NULL_HANDLE, "composite pipeline must be non-null");
+	}
+
+	static void init_post_passes(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "post pass initialization requires a live context");
+		NAB_ASSERT(test.post_layout != VK_NULL_HANDLE, "post pipeline layout must exist");
+
+		init_post_pipelines(test);
+		const Extent2D full_extent { test.config.width, test.config.height };
+		add_post_pass(test, test.gtao_pipeline, { test.ambient.view }, test.ambient_occlusion, full_extent);
+		for (uint32_t i = 0; i < kBloomLevels; ++i) {
+			const Extent2D source_extent = i > 0 ? test.bloom_sizes[i - 1] : full_extent;
+			const VkImageView source_view = i > 0 ? test.bloom_down[i - 1].view : test.hdr.view;
+			add_post_pass(test, test.down_pipeline, { source_view }, test.bloom_down[i], test.bloom_sizes[i], 1.0f / static_cast<float>(source_extent.width), 1.0f / static_cast<float>(source_extent.height));
+		}
+		for (uint32_t i = kBloomLevels - 1; i-- > 0;) {
+			const Target& below = i + 2 < kBloomLevels ? test.bloom_up[i + 1] : test.bloom_down[i + 1];
+			add_post_pass(test, test.up_pipeline, { test.bloom_down[i].view, below.view }, test.bloom_up[i], test.bloom_sizes[i], 1.0f / static_cast<float>(test.bloom_sizes[i + 1].width), 1.0f / static_cast<float>(test.bloom_sizes[i + 1].height));
+		}
+		const Target final_target { test.color.image, nullptr, test.color.view };
+		add_post_pass(test, test.composite_pipeline, { test.hdr.view, test.ambient.view, test.ambient_occlusion.view, test.bloom_up[0].view }, final_target, full_extent);
+		test.post_passes.back().is_final = true;
+
+		NAB_ASSERT(!test.post_passes.empty(), "scene must register post-processing passes");
+		NAB_ASSERT(test.post_passes.back().is_final, "last post-processing pass must be marked final");
+	}
+
+	static void init_gpu_driven_buffers(Sponza& test, const scene::Scene& scene) {
+		NAB_ASSERT(test.context != nullptr, "GPU-driven buffer setup requires a live context");
+		NAB_ASSERT(!test.materials.empty(), "GPU-driven scene must contain materials");
+
+		const std::vector<bistro::CullDraw> cull_list = bistro::cull_draws(scene);
+		const auto draw_count = static_cast<uint32_t>(cull_list.size());
+		std::vector<uint32_t> draw_material_ids;
+		draw_material_ids.reserve(cull_list.size());
+		for (const bistro::CullDraw& draw : cull_list) { draw_material_ids.push_back(draw.material); }
+		test.gpu_materials = upload_buffer(*test.context, test.materials.data(), test.materials.size() * sizeof(scene::Material), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		test.draw_materials = upload_buffer(*test.context, draw_material_ids.data(), draw_material_ids.size() * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+		test.cull_draws = upload_buffer(*test.context, cull_list.data(), cull_list.size() * sizeof(bistro::CullDraw), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+
+		const VkBufferUsageFlags argument_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+		// Allocate at least one command struct per array so every binding stays non-empty.
+		test.shadow_arguments = device_buffer(*test.context, draw_count * sizeof(bistro::DrawArgs), argument_usage);
+		test.opaque_arguments = device_buffer(*test.context, std::max(test.opaque_count, 1u) * sizeof(bistro::DrawArgs), argument_usage);
+		test.masked_arguments = device_buffer(*test.context, std::max(draw_count - test.opaque_count, 1u) * sizeof(bistro::DrawArgs), argument_usage);
+		test.cull_groups = (draw_count + bistro::kCullGroupSize - 1) / bistro::kCullGroupSize;
+
+		NAB_ASSERT(test.cull_groups > 0, "GPU cull workgroup count must be positive");
+		validate_invariants(test.shadow_arguments);
+	}
+
+	static void init_gpu_driven_layouts(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "GPU-driven layout setup requires a live context");
+		NAB_ASSERT(!test.textures.empty(), "GPU-driven layout setup requires uploaded textures");
+
+		const VkDevice device = test.context->device;
+		const VkShaderStageFlags graphics_stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		const auto texture_count = static_cast<uint32_t>(test.textures.size());
+		const std::array<VkDescriptorSetLayoutBinding, 8> draw_bindings { {
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, graphics_stages },
+			{ 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 2, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &test.shadow_sampler },
+			{ 3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &test.material_sampler },
+			{ 4, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+			{ 11, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT },
+		} };
+		const VkDescriptorSetLayoutCreateInfo draw_set_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			.bindingCount = static_cast<uint32_t>(draw_bindings.size()),
+			.pBindings = draw_bindings.data(),
+		};
+		NAB_VK(vkCreateDescriptorSetLayout(device, &draw_set_info, nullptr, &test.gpu_set_layout));
+
+		const VkPipelineLayoutCreateInfo draw_layout_info {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			.setLayoutCount = 1,
+			.pSetLayouts = &test.gpu_set_layout,
+		};
+		NAB_VK(vkCreatePipelineLayout(device, &draw_layout_info, nullptr, &test.gpu_layout));
+
+		const std::array<VkDescriptorSetLayoutBinding, 5> cull_bindings { {
+			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+			{ 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+			{ 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+			{ 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+			{ 10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+		} };
+		const VkDescriptorSetLayoutCreateInfo cull_set_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			.bindingCount = static_cast<uint32_t>(cull_bindings.size()),
+			.pBindings = cull_bindings.data(),
+		};
+		NAB_VK(vkCreateDescriptorSetLayout(device, &cull_set_info, nullptr, &test.cull_set_layout));
+
+		const VkPushConstantRange cull_push { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bistro::CullParams) };
+		const VkPipelineLayoutCreateInfo cull_layout_info {
+			.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+			.setLayoutCount = 1,
+			.pSetLayouts = &test.cull_set_layout,
+			.pushConstantRangeCount = 1,
+			.pPushConstantRanges = &cull_push,
+		};
+		NAB_VK(vkCreatePipelineLayout(device, &cull_layout_info, nullptr, &test.cull_layout));
+
+		NAB_ASSERT(test.gpu_layout != VK_NULL_HANDLE, "GPU-driven draw pipeline layout must be non-null");
+		NAB_ASSERT(test.cull_layout != VK_NULL_HANDLE, "GPU cull pipeline layout must be non-null");
+	}
+
+	static void init_gpu_driven_descriptors(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "GPU-driven descriptor setup requires a live context");
+		NAB_ASSERT(test.gpu_set_layout != VK_NULL_HANDLE, "GPU-driven set layout must exist");
+
+		const VkDevice device = test.context->device;
+		const auto texture_count = static_cast<uint32_t>(test.textures.size());
+		const std::array<VkDescriptorPoolSize, 4> pool_sizes { {
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 },
+			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2 + texture_count },
+			{ VK_DESCRIPTOR_TYPE_SAMPLER, 2 },
+			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 },
+		} };
+		const VkDescriptorPoolCreateInfo pool_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+			.maxSets = 2,
+			.poolSizeCount = static_cast<uint32_t>(pool_sizes.size()),
+			.pPoolSizes = pool_sizes.data(),
+		};
+		NAB_VK(vkCreateDescriptorPool(device, &pool_info, nullptr, &test.gpu_pool));
+
+		const std::array<VkDescriptorSetLayout, 2> layouts { test.gpu_set_layout, test.cull_set_layout };
+		std::array<VkDescriptorSet, 2> sets { };
+		const VkDescriptorSetAllocateInfo allocate_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = test.gpu_pool,
+			.descriptorSetCount = static_cast<uint32_t>(layouts.size()),
+			.pSetLayouts = layouts.data(),
+		};
+		NAB_VK(vkAllocateDescriptorSets(device, &allocate_info, sets.data()));
+		test.gpu_set = sets[0];
+		test.cull_set = sets[1];
+
+		const VkDescriptorBufferInfo ubo_info { test.constants.buffer, 0, VK_WHOLE_SIZE };
+		const VkDescriptorImageInfo shadow_info { .imageView = test.shadow_color.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		const VkDescriptorImageInfo sky_info { .imageView = test.sky.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+		std::vector<VkDescriptorImageInfo> texture_infos;
+		texture_infos.reserve(test.textures.size());
+		for (const Target& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
+		const std::array<VkDescriptorBufferInfo, 6> buffer_infos { {
+			{ test.gpu_materials.buffer, 0, VK_WHOLE_SIZE },
+			{ test.draw_materials.buffer, 0, VK_WHOLE_SIZE },
+			{ test.cull_draws.buffer, 0, VK_WHOLE_SIZE },
+			{ test.shadow_arguments.buffer, 0, VK_WHOLE_SIZE },
+			{ test.opaque_arguments.buffer, 0, VK_WHOLE_SIZE },
+			{ test.masked_arguments.buffer, 0, VK_WHOLE_SIZE },
+		} };
+		const std::array<VkWriteDescriptorSet, 11> writes { {
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo_info },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &shadow_info },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 4, .descriptorCount = texture_count, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = texture_infos.data() },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 5, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[0] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 6, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[1] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.cull_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &ubo_info },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.cull_set, .dstBinding = 7, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[2] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.cull_set, .dstBinding = 8, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[3] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.cull_set, .dstBinding = 9, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[4] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.cull_set, .dstBinding = 10, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffer_infos[5] },
+			{ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = test.gpu_set, .dstBinding = 11, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &sky_info },
+		} };
+		vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+		NAB_ASSERT(test.gpu_set != VK_NULL_HANDLE, "GPU-driven draw descriptor set must be non-null");
+		NAB_ASSERT(test.cull_set != VK_NULL_HANDLE, "GPU cull descriptor set must be non-null");
+	}
+
+	static void init_gpu_driven_pipelines(Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "GPU-driven pipeline setup requires a live context");
+		NAB_ASSERT(test.gpu_layout != VK_NULL_HANDLE, "GPU-driven draw layout must exist");
+		NAB_ASSERT(test.cull_layout != VK_NULL_HANDLE, "GPU cull layout must exist");
+
+		test.cull_pipeline = create_compute_pipeline(*test.context, test.cull_layout, bistro_cs_cull, sizeof(bistro_cs_cull));
+		test.gpu_opaque_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(bistro_vs),
+				.fragment_shader = NAB_SPIRV(bistro_fs_opaque),
+				.layout = test.gpu_layout,
+				.color_format = kHdrFormat,
+				.attribute_count = 4,
+				.sample_count = test.config.samples,
+				.color_count = 2,
+				.depth_mode = DepthMode::WRITE,
+			});
+		test.gpu_masked_pipeline = create_scene_pipeline(test,
+			{
+				.vertex_shader = NAB_SPIRV(bistro_vs),
+				.fragment_shader = NAB_SPIRV(bistro_fs_masked),
+				.layout = test.gpu_layout,
+				.color_format = kHdrFormat,
+				.attribute_count = 4,
+				.sample_count = test.config.samples,
+				.color_count = 2,
+				.depth_mode = DepthMode::WRITE,
+			});
+
+		NAB_ASSERT(test.cull_pipeline != VK_NULL_HANDLE, "GPU cull pipeline must be non-null");
+		NAB_ASSERT(test.gpu_opaque_pipeline != VK_NULL_HANDLE, "GPU opaque pipeline must be non-null");
+	}
+
+	static std::unique_ptr<Test> create_raster_scene(Context& context, const Params& params, sponza::RasterScene scene_kind) {
+		validate_invariants(context);
+
+		auto test = std::make_unique<Sponza>();
+		test->context = &context;
+		test->config = sponza::parse(params, scene_kind);
+		test->gpu_driven = scene_kind == sponza::RasterScene::bistro && bistro::parse_variant(params) == bistro::Variant::gpu;
+		test->cpu_culled = scene_kind == sponza::RasterScene::bistro && !test->gpu_driven;
+		if (test->gpu_driven && context.features.multiDrawIndirect == VK_FALSE) { throw Unsupported("device lacks multiDrawIndirect"); }
+		if (test->gpu_driven && context.features.drawIndirectFirstInstance == VK_FALSE) { throw Unsupported("device lacks drawIndirectFirstInstance"); }
+		test->frames = create_frames(context);
+
+		const sponza::Loaded loaded = sponza::load(scene_kind, test->config);
+		test->draws = loaded.scene.draws;
+		test->opaque_count = loaded.scene.opaque_draws;
+		test->materials = loaded.scene.materials;
+		test->frame_constants = loaded.constants;
+		test->shadow_list.reserve(test->draws.size());
+		test->main_list.reserve(test->draws.size());
+		for (uint32_t i = 0; i < test->draws.size(); ++i) {
+			test->shadow_list.push_back(i);
+			test->main_list.push_back(i);
+		}
+
+		test->vertices = upload_buffer(context, loaded.scene.vertices.data(), loaded.scene.vertices.size() * sizeof(scene::Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+		test->indices = upload_buffer(context, loaded.scene.indices.data(), loaded.scene.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+		test->constants = upload_buffer(context, &loaded.constants, sizeof(loaded.constants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+		upload_textures(*test, loaded.scene.textures, loaded.sky);
+		init_render_targets(*test);
+		init_samplers(*test);
+		init_scene_layouts(*test);
+		init_post_layouts(*test);
+		init_scene_descriptors(*test);
+		init_scene_pipelines(*test);
+		init_post_passes(*test);
+		if (test->gpu_driven) {
+			init_gpu_driven_buffers(*test, loaded.scene);
+			init_gpu_driven_layouts(*test);
+			init_gpu_driven_descriptors(*test);
+			init_gpu_driven_pipelines(*test);
+		}
+
+		validate_invariants(*test);
+		return test;
+	}
+
+	/// Begins dynamic rendering into up to two color attachments and an optional depth buffer.
+	/// Color attachments with a non-null resolve view are multisampled and averaged on store.
+	static void begin_pass(VkCommandBuffer command_buffer, std::span<const ColorAttachment> colors, VkImageView depth_view, Extent2D extent, LoadAction load_action = LoadAction::CLEAR, VkClearColorValue clear_value = { .float32 = { 0.0f, 0.0f, 0.0f, 1.0f } }) {
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "begin_pass requires a non-null command buffer");
+		NAB_ASSERT(!colors.empty(), "begin_pass requires at least one color attachment");
+		NAB_ASSERT(colors.size() <= 2, "begin_pass supports at most two color attachments");
+		NAB_ASSERT(extent.width > 0, "render pass width must be positive");
+		NAB_ASSERT(extent.height > 0, "render pass height must be positive");
+
+		const VkAttachmentLoadOp load_op = load_action == LoadAction::CLEAR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		std::array<VkRenderingAttachmentInfo, 2> color_attachments { };
+		for (size_t i = 0; i < colors.size(); ++i) {
+			const bool has_resolve = colors[i].resolve != VK_NULL_HANDLE;
+			color_attachments[i] = {
+				.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+				.imageView = colors[i].view,
+				.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				.resolveMode = has_resolve ? VK_RESOLVE_MODE_AVERAGE_BIT : VK_RESOLVE_MODE_NONE,
+				.resolveImageView = colors[i].resolve,
+				.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+				.loadOp = load_op,
+				.storeOp = has_resolve ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+				.clearValue = { .color = clear_value },
+			};
+		}
+		const VkRenderingAttachmentInfo depth_attachment {
+			.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+			.imageView = depth_view,
+			.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+			.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+			.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			.clearValue = { .depthStencil = { 1.0f, 0 } },
+		};
+		const VkRenderingInfo rendering_info {
+			.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+			.renderArea = { { 0, 0 }, { extent.width, extent.height } },
+			.layerCount = 1,
+			.colorAttachmentCount = static_cast<uint32_t>(colors.size()),
+			.pColorAttachments = color_attachments.data(),
+			.pDepthAttachment = depth_view != VK_NULL_HANDLE ? &depth_attachment : nullptr,
+		};
+		vkCmdBeginRendering(command_buffer, &rendering_info);
+		const VkViewport viewport { 0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
+		const VkRect2D scissor { { 0, 0 }, { extent.width, extent.height } };
+		vkCmdSetViewport(command_buffer, 0, 1, &viewport);
+		vkCmdSetScissor(command_buffer, 0, 1, &scissor);
+	}
+
+	static void draw_indirect_chunked(const Sponza& test, VkCommandBuffer command_buffer, const Buffer& arguments, uint32_t count) {
+		NAB_ASSERT(test.context != nullptr, "indirect draw requires a live context");
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "indirect draw requires a non-null command buffer");
+		validate_invariants(arguments);
+
+		// Split long indirect argument arrays by maxDrawIndirectCount.
+		const uint32_t chunk_limit = std::max<uint32_t>(1, test.context->properties.limits.maxDrawIndirectCount);
+		for (uint32_t first = 0; first < count; first += chunk_limit) { vkCmdDrawIndexedIndirect(command_buffer, arguments.buffer, static_cast<VkDeviceSize>(first) * sizeof(bistro::DrawArgs), std::min(chunk_limit, count - first), sizeof(bistro::DrawArgs)); }
+	}
+
+	static void emit_memory_barrier(VkCommandBuffer command_buffer, VkPipelineStageFlags2 source_stage, VkAccessFlags2 source_access, VkPipelineStageFlags2 destination_stage, VkAccessFlags2 destination_access) {
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "memory barrier requires a non-null command buffer");
+
+		const VkMemoryBarrier2 barrier {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = source_stage,
+			.srcAccessMask = source_access,
+			.dstStageMask = destination_stage,
+			.dstAccessMask = destination_access,
+		};
+		const VkDependencyInfo dependency {
+			.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.memoryBarrierCount = 1,
+			.pMemoryBarriers = &barrier,
+		};
+		vkCmdPipelineBarrier2(command_buffer, &dependency);
+	}
+
+	static void record_gpu_cull(const Sponza& test, VkCommandBuffer command_buffer) {
+		validate_invariants(test);
+		NAB_ASSERT(test.gpu_driven, "GPU cull pass only applies to GPU-driven Bistro");
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "GPU cull requires a non-null command buffer");
+
+		// Order culling writes after the previous frame's indirect draws.
+		emit_memory_barrier(command_buffer, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_NONE);
+		vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, test.cull_pipeline);
+		vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, test.cull_layout, 0, 1, &test.cull_set, 0, nullptr);
+		const bistro::CullParams cull_params { static_cast<uint32_t>(test.draws.size()), { } };
+		vkCmdPushConstants(command_buffer, test.cull_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cull_params), &cull_params);
+		vkCmdDispatch(command_buffer, test.cull_groups, 1, 1);
+		emit_memory_barrier(command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+	}
+
+	static void record_shadow_pass(const Sponza& test, VkCommandBuffer command_buffer) {
+		validate_invariants(test);
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "shadow pass requires a non-null command buffer");
+
+		// Order depth reuse after last frame's writes and transition shadow_color in one barrier.
+		const VkMemoryBarrier2 depth_reuse {
+			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+			.srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+			.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+			.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		};
+		const VkImageMemoryBarrier2 shadow_to_attachment = make_image_barrier(test.shadow_color.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		const VkDependencyInfo dependency {
+			.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+			.memoryBarrierCount = 1,
+			.pMemoryBarriers = &depth_reuse,
+			.imageMemoryBarrierCount = 1,
+			.pImageMemoryBarriers = &shadow_to_attachment,
+		};
+		vkCmdPipelineBarrier2(command_buffer, &dependency);
+
+		const std::array<ColorAttachment, 1> shadow_attachment { { { test.shadow_color.view, VK_NULL_HANDLE } } };
+		const VkClearColorValue white_clear { .float32 = { 1.0f, 1.0f, 1.0f, 1.0f } };
+		begin_pass(command_buffer, shadow_attachment, test.shadow_depth.view, { test.config.shadow_size, test.config.shadow_size }, LoadAction::CLEAR, white_clear);
+		vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.shadow_pipeline);
+		vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.scene_layout, 0, 1, &test.frame_set, 0, nullptr);
+		const VkDeviceSize zero_offset = 0;
+		vkCmdBindVertexBuffers(command_buffer, 0, 1, &test.vertices.buffer, &zero_offset);
+		vkCmdBindIndexBuffer(command_buffer, test.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+		if (test.gpu_driven) {
+			draw_indirect_chunked(test, command_buffer, test.shadow_arguments, static_cast<uint32_t>(test.draws.size()));
+		} else {
+			for (const uint32_t draw_index : test.shadow_list) {
+				const scene::Draw& draw = test.draws[draw_index];
+				vkCmdDrawIndexed(command_buffer, draw.index_count, 1, draw.first_index, draw.vertex_offset, 0);
+			}
+		}
+		vkCmdEndRendering(command_buffer);
+	}
+
+	static void record_main_draws(const Sponza& test, VkCommandBuffer command_buffer) {
+		validate_invariants(test);
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "main draw recording requires a non-null command buffer");
+
+		if (test.gpu_driven) {
+			vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.gpu_layout, 0, 1, &test.gpu_set, 0, nullptr);
+			vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.gpu_opaque_pipeline);
+			draw_indirect_chunked(test, command_buffer, test.opaque_arguments, test.opaque_count);
+			vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.gpu_masked_pipeline);
+			draw_indirect_chunked(test, command_buffer, test.masked_arguments, static_cast<uint32_t>(test.draws.size()) - test.opaque_count);
+			return;
+		}
+
+		vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.opaque_pipeline);
+		uint32_t bound_material = UINT32_MAX;
+		bool bound_masked = false;
+		for (const uint32_t draw_index : test.main_list) {
+			const scene::Draw& draw = test.draws[draw_index];
+			if (!bound_masked && draw_index >= test.opaque_count) {
+				vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.masked_pipeline);
+				bound_masked = true;
+			}
+			if (draw.material != bound_material) {
+				if (!kBindlessMaterials) { vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.scene_layout, 1, 1, &test.material_sets[draw.material], 0, nullptr); }
+				vkCmdPushConstants(command_buffer, test.scene_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(scene::Material), &test.materials[draw.material]);
+				bound_material = draw.material;
+			}
+			vkCmdDrawIndexed(command_buffer, draw.index_count, 1, draw.first_index, draw.vertex_offset, 0);
+		}
+	}
+
+	static void record_main_pass(const Sponza& test, VkCommandBuffer command_buffer) {
+		validate_invariants(test);
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "main pass requires a non-null command buffer");
+
+		// Batch shadow map -> sampled with hdr, ambient, and MSAA targets -> attachment.
+		std::array<VkImageMemoryBarrier2, 5> pre_main { };
+		uint32_t barrier_count = 3;
+		pre_main[0] = make_image_barrier(test.shadow_color.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+		pre_main[1] = make_image_barrier(test.hdr.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		pre_main[2] = make_image_barrier(test.ambient.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+		if (test.config.samples > 1) {
+			pre_main[3] = make_image_barrier(test.hdr_msaa.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			pre_main[4] = make_image_barrier(test.ambient_msaa.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+			barrier_count = 5;
+		}
+		image_barriers(command_buffer, { pre_main.data(), barrier_count });
+
+		const std::array<ColorAttachment, 2> main_attachments = test.config.samples > 1 ? std::array<ColorAttachment, 2> { { { test.hdr_msaa.view, test.hdr.view }, { test.ambient_msaa.view, test.ambient.view } } } : std::array<ColorAttachment, 2> { { { test.hdr.view, VK_NULL_HANDLE }, { test.ambient.view, VK_NULL_HANDLE } } };
+		begin_pass(command_buffer, main_attachments, test.depth.view, { test.config.width, test.config.height });
+		record_main_draws(test, command_buffer);
+		vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.sky_pipeline);
+		if (test.gpu_driven) { vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.scene_layout, 0, 1, &test.frame_set, 0, nullptr); }
+		vkCmdDraw(command_buffer, 3, 1, 0, 0);
+		vkCmdEndRendering(command_buffer);
+	}
+
+	[[nodiscard]] static VkImageMemoryBarrier2 make_post_attachment_barrier(const PostPass& pass) {
+		NAB_ASSERT(pass.image != VK_NULL_HANDLE, "post pass image handle must be non-null");
+
+		const VkImageLayout old_layout = pass.is_final ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		const VkPipelineStageFlags2 source_stage = pass.is_final ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+		const VkAccessFlags2 source_access = pass.is_final ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_NONE;
+		return make_image_barrier(pass.image, old_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, source_stage, source_access, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	}
+
+	static void record_post_passes(const Sponza& test, VkCommandBuffer command_buffer) {
+		validate_invariants(test);
+		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "post pass recording requires a non-null command buffer");
+
+		const std::array<VkImageMemoryBarrier2, 3> post_main { {
+			make_image_barrier(test.hdr.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+			make_image_barrier(test.ambient.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+			make_post_attachment_barrier(test.post_passes[0]),
+		} };
+		image_barriers(command_buffer, post_main);
+
+		for (size_t i = 0; i < test.post_passes.size(); ++i) {
+			const PostPass& pass = test.post_passes[i];
+			const std::array<ColorAttachment, 1> target_attachment { { { pass.view, VK_NULL_HANDLE } } };
+			begin_pass(command_buffer, target_attachment, VK_NULL_HANDLE, { pass.width, pass.height }, LoadAction::DONT_CARE);
+			vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pass.pipeline);
+			vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, test.post_layout, 0, 1, &pass.descriptor_set, 0, nullptr);
+			vkCmdPushConstants(command_buffer, test.post_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, static_cast<uint32_t>(sizeof(pass.params)), pass.params.data());
+			vkCmdDraw(command_buffer, 3, 1, 0, 0);
+			vkCmdEndRendering(command_buffer);
+			if (i + 1 < test.post_passes.size()) {
+				const std::array<VkImageMemoryBarrier2, 2> step_barriers { {
+					make_image_barrier(pass.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT),
+					make_post_attachment_barrier(test.post_passes[i + 1]),
+				} };
+				image_barriers(command_buffer, step_barriers);
+			}
+		}
+	}
+
+	static void validate_invariants(const Sponza& test) {
+		NAB_ASSERT(test.context != nullptr, "scene test must reference a live context");
+		vk::validate_invariants(*test.context);
+		vk::validate_invariants(test.frames);
+		vk::validate_invariants(test.vertices);
+		vk::validate_invariants(test.indices);
+		vk::validate_invariants(test.constants);
+		vk::validate_invariants(test.color);
+		vk::validate_invariants(test.shadow_color);
+		vk::validate_invariants(test.shadow_depth);
+		vk::validate_invariants(test.depth);
+		vk::validate_invariants(test.sky);
+		vk::validate_invariants(test.hdr);
+		vk::validate_invariants(test.ambient);
+		vk::validate_invariants(test.ambient_occlusion);
+		NAB_ASSERT(!test.draws.empty(), "scene must contain at least one draw");
+		NAB_ASSERT(!test.materials.empty(), "scene must contain at least one material");
+		NAB_ASSERT(!test.post_passes.empty(), "scene must contain post-processing passes");
+		NAB_ASSERT(test.scene_layout != VK_NULL_HANDLE, "scene pipeline layout must be non-null");
+		NAB_ASSERT(test.post_layout != VK_NULL_HANDLE, "post pipeline layout must be non-null");
+		NAB_ASSERT(test.frame_set != VK_NULL_HANDLE, "scene frame descriptor set must be non-null");
+		NAB_ASSERT(test.shadow_pipeline != VK_NULL_HANDLE, "shadow pipeline must be non-null");
+		NAB_ASSERT(test.opaque_pipeline != VK_NULL_HANDLE, "opaque pipeline must be non-null");
+		NAB_ASSERT(test.masked_pipeline != VK_NULL_HANDLE, "masked pipeline must be non-null");
+		NAB_ASSERT(test.sky_pipeline != VK_NULL_HANDLE, "sky pipeline must be non-null");
+		if (test.gpu_driven) {
+			NAB_ASSERT(test.gpu_set != VK_NULL_HANDLE, "GPU-driven scene requires a bindless draw descriptor set");
+			NAB_ASSERT(test.cull_set != VK_NULL_HANDLE, "GPU-driven scene requires a cull descriptor set");
+			NAB_ASSERT(test.cull_pipeline != VK_NULL_HANDLE, "GPU-driven scene requires a cull pipeline");
+			NAB_ASSERT(test.gpu_opaque_pipeline != VK_NULL_HANDLE, "GPU-driven scene requires an opaque draw pipeline");
+			NAB_ASSERT(test.gpu_masked_pipeline != VK_NULL_HANDLE, "GPU-driven scene requires a masked draw pipeline");
+		}
+	}
+
+} // namespace nab::vk

@@ -1,0 +1,38 @@
+Checks: >
+  -*,
+  bugprone-branch-clone,
+  bugprone-unchecked-optional-access,
+  bugprone-unused-return-value,
+  misc-const-correctness,
+  misc-no-recursion,
+  performance-unnecessary-value-param,
+  readability-avoid-nested-conditional-operator,
+  readability-container-contains,
+  readability-container-size-empty,
+  readability-duplicate-include,
+  readability-else-after-return,
+  readability-function-size,
+  readability-identifier-length,
+  readability-isolate-declaration,
+  readability-misleading-indentation,
+  readability-redundant-control-flow,
+  readability-redundant-nested-if
+WarningsAsErrors: ''
+HeaderFilterRegex: '^(?!.*(third_party|external|_deps|build|stb_|cgltf)).*$'
+CheckOptions:
+  - key: readability-function-size.LineThreshold
+    value: '70'
+  - key: readability-identifier-length.MinimumVariableNameLength
+    value: '2'
+  - key: readability-identifier-length.MinimumParameterNameLength
+    value: '2'
+  - key: readability-identifier-length.IgnoredVariableNames
+    value: '^(i|j|k|x|y|z|r|g|b|a)$'
+  - key: readability-identifier-length.IgnoredParameterNames
+    value: '^(i|j|k|x|y|z|r|g|b|a)$'
+  - key: misc-const-correctness.AnalyzeValues
+    value: 'true'
+  - key: misc-const-correctness.AnalyzePointers
+    value: 'false'
+  - key: misc-const-correctness.AnalyzeReferences
+    value: 'false'

@@ -1,7 +1,5 @@
-# LightweightVK. Shaders are Slang sources compiled offline to SPIR-V with the same slangc and options
-# as the raw Vulkan baseline (nab_slang_spirv), written against lvk's model (buffer device addresses
-# in push constants, its bindless texture set), and handed to lvk as binary modules. Y is not inverted
-# in the shaders: lvk flips it in cmdBindViewport instead.
+# Compile LightweightVK Slang shaders offline to SPIR-V with shared slangc options.
+# Pass NO_INVERT_Y because LightweightVK flips Y in cmdBindViewport.
 nab_add_backend(lightweightvk
 	backend.cpp
 	binding_changes.cpp

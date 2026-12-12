@@ -1,11 +1,6 @@
-// Raw WebGPU (Dawn) compute tests: dispatch_chain and the kernels, from the shared dispatch list in
-// nab/tests/compute_plan.h.
-//
-// Written the way a WebGPU compute pipeline usually is: per-kernel explicit bind group layouts with
-// only the storage buffers the kernel reads (ReadOnlyStorage) or writes (Storage) in group 0 -- no
-// dummy bindings or spurious read-write hazards -- a dynamic-offset uniform buffer for parameters in
-// group 1, a bind group per distinct (layout, buffer assignment) built at setup, and one compute
-// pass per frame.
+/// Raw WebGPU (Dawn) compute tests (dispatch_chain and kernels) built from nab/tests/compute_plan.h.
+/// Each kernel uses an explicit bind group layout containing only its read or read-write storage buffers in group 0.
+/// Step parameters live in a dynamic-offset uniform buffer bound in group 1, and every frame executes inside a single compute pass.
 
 #include "context.h"
 
@@ -14,6 +9,13 @@
 
 #include <kernel_chainDependent.h>
 #include <kernel_chainIndependent.h>
+#include <kernel_gptAttention.h>
+#include <kernel_gptEmbed.h>
+#include <kernel_gptLayerNorm.h>
+#include <kernel_gptLogits.h>
+#include <kernel_gptMatmul.h>
+#include <kernel_gptMatvec.h>
+#include <kernel_pathTrace.h>
 #include <kernel_reduceFinal.h>
 #include <kernel_reducePartial.h>
 #include <kernel_scanAdd.h>
@@ -21,251 +23,395 @@
 #include <kernel_scanBlockInPlace.h>
 #include <kernel_scanSums.h>
 #include <kernel_sgemm.h>
-#include <kernel_pathTrace.h>
-#include <kernel_gptEmbed.h>
-#include <kernel_gptLayerNorm.h>
-#include <kernel_gptMatmul.h>
-#include <kernel_gptMatvec.h>
-#include <kernel_gptAttention.h>
-#include <kernel_gptLogits.h>
 #include <kernel_sortHistogram.h>
 #include <kernel_sortScatter.h>
 
+#include <array>
 #include <chrono>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
-#include <utility>
+#include <string>
+#include <vector>
 
 namespace nab::dawn {
 
-namespace {
+	namespace {
 
-enum class Access : uint8_t { None, Read, ReadWrite };
-using SlotLayout = std::array<Access, compute::kSlots>;
+		enum class SlotAccess : uint8_t {
+			NONE,
+			READ,
+			READ_WRITE,
+		};
 
-SlotLayout kernel_slots(compute::Kernel k) {
-	using K = compute::Kernel;
-	using A = Access;
-	switch(k) {
-	case K::ChainDependent:
-	case K::ChainIndependent: return {A::ReadWrite, A::None, A::None, A::None};
-	case K::ReducePartial:
-	case K::SortHistogram: return {A::Read, A::ReadWrite, A::None, A::None};
-	case K::ReduceFinal: return {A::None, A::Read, A::ReadWrite, A::None};
-	case K::ScanBlock: return {A::Read, A::ReadWrite, A::ReadWrite, A::None};
-	case K::ScanBlockInPlace: return {A::None, A::ReadWrite, A::ReadWrite, A::None};
-	case K::ScanSums: return {A::None, A::None, A::ReadWrite, A::None};
-	case K::ScanAdd: return {A::None, A::ReadWrite, A::Read, A::None};
-	case K::SortScatter: return {A::Read, A::Read, A::None, A::ReadWrite};
-	case K::Sgemm:
-	case K::PathTrace:
-	case K::GptLogits: return {A::Read, A::Read, A::ReadWrite, A::None};
-	case K::GptEmbed:
-	case K::GptLayerNorm:
-	case K::GptMatmul:
-	case K::GptMatvec: return {A::Read, A::Read, A::Read, A::ReadWrite};
-	case K::GptAttention: return {A::Read, A::ReadWrite, A::None, A::None};
+		using SlotLayout = std::array<SlotAccess, compute::kSlots>;
+
+		struct KernelSpec {
+			const unsigned char* wgsl_bytes = nullptr;
+			size_t wgsl_length = 0;
+			SlotLayout slots { };
+			compute::Kernel kernel = compute::Kernel::ChainDependent;
+		};
+
+		struct LayoutBundle {
+			WGPUBindGroupLayout bind_group_layout = nullptr;
+			WGPUPipelineLayout pipeline_layout = nullptr;
+		};
+
+		struct BindGroupKey {
+			SlotLayout access { };
+			std::array<int, compute::kSlots> buffer_slots { };
+
+			auto operator<=>(const BindGroupKey&) const = default;
+		};
+
+		constexpr WGPUBufferUsage kStorageUsage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+		constexpr uint64_t kStepParamsBytes = 16;
+
+		struct Compute final : Test {
+			wgpudev::Device* device = nullptr;
+			compute::Plan plan { };
+			Frames frames { };
+			std::vector<WGPUBuffer> buffers;
+			std::vector<WGPUBindGroupLayout> owned_bind_group_layouts;
+			std::vector<WGPUPipelineLayout> owned_pipeline_layouts;
+			std::array<WGPUComputePipeline, compute::kKernelCount> pipelines { };
+			std::vector<WGPUBindGroup> owned_bind_groups;
+			std::vector<WGPUBindGroup> step_bind_groups;
+			WGPUBindGroupLayout params_layout = nullptr;
+			WGPUBuffer params_buffer = nullptr;
+			WGPUBindGroup params_bind_group = nullptr;
+			uint64_t params_stride_bytes = 256;
+
+			~Compute() override;
+			FrameResult frame(uint64_t index) override;
+			std::vector<GpuSample> drain() override;
+			nab::Image readback() override;
+		};
+
+	} // namespace
+
+	[[nodiscard]] static const KernelSpec& kernel_spec(compute::Kernel kernel);
+	[[nodiscard]] static WGPUBindGroupLayout create_params_layout(wgpudev::Device& device);
+	[[nodiscard]] static LayoutBundle get_or_create_layout_bundle(Compute& state, std::map<SlotLayout, LayoutBundle>& layout_cache, const SlotLayout& slots);
+	static void create_compute_pipelines(Compute& state, std::map<SlotLayout, LayoutBundle>& layout_cache);
+	static void create_params_resources(Compute& state);
+	static void create_step_bind_groups(Compute& state, const std::map<SlotLayout, LayoutBundle>& layout_cache);
+	static void release_compute(Compute& state);
+	static void validate_invariants(const Compute& state);
+
+	std::unique_ptr<Test> create_compute(wgpudev::Device& device, const std::string& test, const Params& params) {
+		wgpudev::validate_invariants(device);
+		NAB_ASSERT(!test.empty(), "compute test name must be non-empty");
+
+		auto instance = std::make_unique<Compute>();
+		instance->device = &device;
+		instance->plan = compute::plan(test, params);
+		instance->frames = create_frames(device);
+
+		for (const compute::Buffer& buffer_spec : instance->plan.buffers) {
+			const void* initial_data = buffer_spec.init.empty() ? nullptr : buffer_spec.init.data();
+			instance->buffers.push_back(create_buffer(device, buffer_spec.bytes, kStorageUsage, initial_data));
+		}
+		instance->params_layout = create_params_layout(device);
+
+		std::map<SlotLayout, LayoutBundle> layout_cache;
+		create_compute_pipelines(*instance, layout_cache);
+		create_params_resources(*instance);
+		create_step_bind_groups(*instance, layout_cache);
+		wgpudev::check_errors(device);
+
+		validate_invariants(*instance);
+		return instance;
 	}
-	throw std::logic_error("unknown kernel");
-}
 
-WGPUStringView kernel_wgsl(compute::Kernel k) {
-	using K = compute::Kernel;
-	switch(k) {
-	case K::ChainDependent: return text(kernel_chainDependent);
-	case K::ChainIndependent: return text(kernel_chainIndependent);
-	case K::ReducePartial: return text(kernel_reducePartial);
-	case K::ReduceFinal: return text(kernel_reduceFinal);
-	case K::ScanBlock: return text(kernel_scanBlock);
-	case K::ScanBlockInPlace: return text(kernel_scanBlockInPlace);
-	case K::ScanSums: return text(kernel_scanSums);
-	case K::ScanAdd: return text(kernel_scanAdd);
-	case K::SortHistogram: return text(kernel_sortHistogram);
-	case K::SortScatter: return text(kernel_sortScatter);
-	case K::Sgemm: return text(kernel_sgemm);
-	case K::PathTrace: return text(kernel_pathTrace);
-	case K::GptEmbed: return text(kernel_gptEmbed);
-	case K::GptLayerNorm: return text(kernel_gptLayerNorm);
-	case K::GptMatmul: return text(kernel_gptMatmul);
-	case K::GptMatvec: return text(kernel_gptMatvec);
-	case K::GptAttention: return text(kernel_gptAttention);
-	case K::GptLogits: return text(kernel_gptLogits);
+	Compute::~Compute() {
+		release_compute(*this);
+
+		NAB_ASSERT(params_bind_group == nullptr, "destroyed compute params bind group must be null");
+		NAB_ASSERT(params_buffer == nullptr, "destroyed compute params buffer must be null");
 	}
-	throw std::logic_error("unknown kernel");
-}
 
-constexpr WGPUBufferUsage kStorage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc;
+	FrameResult Compute::frame(uint64_t index) {
+		validate_invariants(*this);
 
-class Compute final : public Test {
-public:
-	Compute(wgpudev::Device& device, const std::string& test, const Params& params)
-		: dev_(device), plan_(compute::plan(test, params)), frames_(device) {
-		for(auto& b: plan_.buffers) buffers_.push_back(create_buffer(dev_, b.bytes, kStorage, b.init.empty() ? nullptr : b.init.data()));
+		FrameResult result;
+		if (const std::optional<GpuSample> completed = acquire_frame(frames, index)) { result.gpu.push_back(*completed); }
+		const auto start_time = std::chrono::steady_clock::now();
+
+		const WGPUCommandEncoder encoder = begin_frame(frames);
+		const WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, nullptr);
+		if (pass == nullptr) { throw std::runtime_error("wgpuCommandEncoderBeginComputePass failed"); }
+		WGPUComputePipeline bound_pipeline = nullptr;
+		WGPUBindGroup bound_group = nullptr;
+		for (size_t i = 0; i < plan.steps.size(); ++i) {
+			const compute::Step& step = plan.steps[i];
+			const WGPUComputePipeline pipeline = pipelines[static_cast<size_t>(step.kernel)];
+			if (pipeline != bound_pipeline) {
+				wgpuComputePassEncoderSetPipeline(pass, pipeline);
+				bound_pipeline = pipeline;
+			}
+			if (step_bind_groups[i] != bound_group) {
+				wgpuComputePassEncoderSetBindGroup(pass, 0, step_bind_groups[i], 0, nullptr);
+				bound_group = step_bind_groups[i];
+			}
+			const uint32_t offset = static_cast<uint32_t>(i * params_stride_bytes);
+			wgpuComputePassEncoderSetBindGroup(pass, 1, params_bind_group, 1, &offset);
+			wgpuComputePassEncoderDispatchWorkgroups(pass, step.groups_x, step.groups_y, 1);
+		}
+		wgpuComputePassEncoderEnd(pass);
+		wgpuComputePassEncoderRelease(pass);
+		submit_frame(frames);
+
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+		mark_frame_submitted(frames);
+
+		NAB_ASSERT(result.cpu_ns >= 0.0, "measured CPU frame time must be non-negative");
+		return result;
+	}
+
+	std::vector<GpuSample> Compute::drain() {
+		validate_invariants(*this);
+
+		std::vector<GpuSample> samples = drain_frames(frames);
+
+		NAB_ASSERT(samples.size() <= Frames::kInFlight, "drained sample count cannot exceed frames in flight");
+		return samples;
+	}
+
+	nab::Image Compute::readback() {
+		validate_invariants(*this);
+
+		const std::vector<uint8_t> bytes = read_buffer(*device, buffers[static_cast<size_t>(plan.result)], plan.result_bytes);
+
+		NAB_ASSERT(bytes.size() == plan.result_bytes, "compute readback size must match plan result bytes");
+		return words_image(bytes.data(), bytes.size());
+	}
+
+	// --- helpers ---
+
+	static constexpr std::array<KernelSpec, compute::kKernelCount> kKernelSpecs = { {
+		{ kernel_chainDependent, sizeof(kernel_chainDependent), { SlotAccess::READ_WRITE, SlotAccess::NONE, SlotAccess::NONE, SlotAccess::NONE }, compute::Kernel::ChainDependent },
+		{ kernel_chainIndependent, sizeof(kernel_chainIndependent), { SlotAccess::READ_WRITE, SlotAccess::NONE, SlotAccess::NONE, SlotAccess::NONE }, compute::Kernel::ChainIndependent },
+		{ kernel_reducePartial, sizeof(kernel_reducePartial), { SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE, SlotAccess::NONE }, compute::Kernel::ReducePartial },
+		{ kernel_reduceFinal, sizeof(kernel_reduceFinal), { SlotAccess::NONE, SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::ReduceFinal },
+		{ kernel_scanBlock, sizeof(kernel_scanBlock), { SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::ScanBlock },
+		{ kernel_scanBlockInPlace, sizeof(kernel_scanBlockInPlace), { SlotAccess::NONE, SlotAccess::READ_WRITE, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::ScanBlockInPlace },
+		{ kernel_scanSums, sizeof(kernel_scanSums), { SlotAccess::NONE, SlotAccess::NONE, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::ScanSums },
+		{ kernel_scanAdd, sizeof(kernel_scanAdd), { SlotAccess::NONE, SlotAccess::READ_WRITE, SlotAccess::READ, SlotAccess::NONE }, compute::Kernel::ScanAdd },
+		{ kernel_sortHistogram, sizeof(kernel_sortHistogram), { SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE, SlotAccess::NONE }, compute::Kernel::SortHistogram },
+		{ kernel_sortScatter, sizeof(kernel_sortScatter), { SlotAccess::READ, SlotAccess::READ, SlotAccess::NONE, SlotAccess::READ_WRITE }, compute::Kernel::SortScatter },
+		{ kernel_sgemm, sizeof(kernel_sgemm), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::Sgemm },
+		{ kernel_pathTrace, sizeof(kernel_pathTrace), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::PathTrace },
+		{ kernel_gptEmbed, sizeof(kernel_gptEmbed), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE }, compute::Kernel::GptEmbed },
+		{ kernel_gptLayerNorm, sizeof(kernel_gptLayerNorm), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE }, compute::Kernel::GptLayerNorm },
+		{ kernel_gptMatmul, sizeof(kernel_gptMatmul), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE }, compute::Kernel::GptMatmul },
+		{ kernel_gptMatvec, sizeof(kernel_gptMatvec), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE }, compute::Kernel::GptMatvec },
+		{ kernel_gptAttention, sizeof(kernel_gptAttention), { SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE, SlotAccess::NONE }, compute::Kernel::GptAttention },
+		{ kernel_gptLogits, sizeof(kernel_gptLogits), { SlotAccess::READ, SlotAccess::READ, SlotAccess::READ_WRITE, SlotAccess::NONE }, compute::Kernel::GptLogits },
+	} };
+	static_assert(kKernelSpecs.size() == compute::kKernelCount);
+
+	static const KernelSpec& kernel_spec(compute::Kernel kernel) {
+		const auto index = static_cast<size_t>(kernel);
+		NAB_ASSERT(index < kKernelSpecs.size(), "kernel enum index must be in range");
+
+		if (index >= kKernelSpecs.size()) { throw std::logic_error("unknown kernel"); }
+		const KernelSpec& spec = kKernelSpecs[index];
+
+		NAB_ASSERT(spec.kernel == kernel, "kernel spec table entry must match enum value");
+		NAB_ASSERT(spec.wgsl_bytes != nullptr, "kernel spec WGSL source must be non-null");
+		return spec;
+	}
+
+	static WGPUBindGroupLayout create_params_layout(wgpudev::Device& device) {
+		wgpudev::validate_invariants(device);
 
 		WGPUBindGroupLayoutEntry uniform = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
 		uniform.binding = 0;
 		uniform.visibility = WGPUShaderStage_Compute;
 		uniform.buffer.type = WGPUBufferBindingType_Uniform;
-		uniform.buffer.hasDynamicOffset = true;
-		uniform.buffer.minBindingSize = 16;
-		WGPUBindGroupLayoutDescriptor uniform_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-		uniform_desc.entryCount = 1;
-		uniform_desc.entries = &uniform;
-		params_layout_ = wgpuDeviceCreateBindGroupLayout(dev_.device, &uniform_desc);
+		uniform.buffer.hasDynamicOffset = WGPU_TRUE;
+		uniform.buffer.minBindingSize = kStepParamsBytes;
+		WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		descriptor.entryCount = 1;
+		descriptor.entries = &uniform;
+		const WGPUBindGroupLayout layout = wgpuDeviceCreateBindGroupLayout(device.device, &descriptor);
+		if (layout == nullptr) { throw std::runtime_error("wgpuDeviceCreateBindGroupLayout failed"); }
 
-		std::map<SlotLayout, std::pair<WGPUBindGroupLayout, WGPUPipelineLayout>> layouts;
-		auto layout_for = [&](const SlotLayout& slots) {
-			auto& pair = layouts[slots];
-			if(pair.first) return pair;
-			WGPUBindGroupLayoutEntry entries[compute::kSlots];
-			uint32_t count = 0;
-			for(uint32_t i = 0; i < compute::kSlots; ++i) {
-				if(slots[i] == Access::None) continue;
-				entries[count] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-				entries[count].binding = i;
-				entries[count].visibility = WGPUShaderStage_Compute;
-				entries[count].buffer.type = slots[i] == Access::Read ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
-				++count;
-			}
-			WGPUBindGroupLayoutDescriptor storage_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-			storage_desc.entryCount = count;
-			storage_desc.entries = entries;
-			pair.first = wgpuDeviceCreateBindGroupLayout(dev_.device, &storage_desc);
-			WGPUBindGroupLayout bgls[2] = {pair.first, params_layout_};
-			WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-			pl_desc.bindGroupLayoutCount = 2;
-			pl_desc.bindGroupLayouts = bgls;
-			pair.second = wgpuDeviceCreatePipelineLayout(dev_.device, &pl_desc);
-			owned_bgls_.push_back(pair.first);
-			owned_layouts_.push_back(pair.second);
-			return pair;
-		};
+		NAB_ASSERT(layout != nullptr, "created params bind group layout must be non-null");
+		return layout;
+	}
 
-		for(auto k: plan_.kernels) {
-			auto [bgl, pl] = layout_for(kernel_slots(k));
-			WGPUShaderModule module = create_shader(dev_, kernel_wgsl(k));
-			WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-			desc.layout = pl;
-			desc.compute.module = module;
-			pipelines_[(int)k] = wgpuDeviceCreateComputePipeline(dev_.device, &desc);
-			wgpuShaderModuleRelease(module);
-			if(!pipelines_[(int)k]) throw std::runtime_error("wgpuDeviceCreateComputePipeline failed");
+	static LayoutBundle get_or_create_layout_bundle(Compute& state, std::map<SlotLayout, LayoutBundle>& layout_cache, const SlotLayout& slots) {
+		NAB_ASSERT(state.device != nullptr, "compute state must reference a live device");
+		NAB_ASSERT(state.params_layout != nullptr, "compute params layout must exist before storage layouts");
+
+		LayoutBundle& bundle = layout_cache[slots];
+		if (bundle.bind_group_layout != nullptr) { return bundle; }
+		std::array<WGPUBindGroupLayoutEntry, compute::kSlots> entries { };
+		uint32_t count = 0;
+		for (uint32_t i = 0; i < compute::kSlots; ++i) {
+			if (slots[i] == SlotAccess::NONE) { continue; }
+			entries[count] = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+			entries[count].binding = i;
+			entries[count].visibility = WGPUShaderStage_Compute;
+			entries[count].buffer.type = slots[i] == SlotAccess::READ ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
+			++count;
 		}
+		WGPUBindGroupLayoutDescriptor storage_descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+		storage_descriptor.entryCount = count;
+		storage_descriptor.entries = entries.data();
+		bundle.bind_group_layout = wgpuDeviceCreateBindGroupLayout(state.device->device, &storage_descriptor);
+		if (bundle.bind_group_layout == nullptr) { throw std::runtime_error("wgpuDeviceCreateBindGroupLayout failed"); }
+		state.owned_bind_group_layouts.push_back(bundle.bind_group_layout);
 
-		// Parameters: one 16-byte block per step at the uniform offset alignment
-		stride_ = align_up(16, dev_.limits.minUniformBufferOffsetAlignment);
-		std::vector<uint8_t> params_data(stride_ * plan_.steps.size());
-		for(size_t i = 0; i < plan_.steps.size(); ++i) std::memcpy(params_data.data() + i * stride_, plan_.steps[i].params.data(), 16);
-		params_ = create_buffer(dev_, params_data.size(), WGPUBufferUsage_Uniform, params_data.data());
-		WGPUBindGroupEntry params_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-		params_entry.binding = 0;
-		params_entry.buffer = params_;
-		params_entry.size = 16;
-		WGPUBindGroupDescriptor params_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-		params_desc.layout = params_layout_;
-		params_desc.entryCount = 1;
-		params_desc.entries = &params_entry;
-		params_group_ = wgpuDeviceCreateBindGroup(dev_.device, &params_desc);
+		const std::array<WGPUBindGroupLayout, 2> group_layouts = { bundle.bind_group_layout, state.params_layout };
+		WGPUPipelineLayoutDescriptor pipeline_descriptor = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+		pipeline_descriptor.bindGroupLayoutCount = group_layouts.size();
+		pipeline_descriptor.bindGroupLayouts = group_layouts.data();
+		bundle.pipeline_layout = wgpuDeviceCreatePipelineLayout(state.device->device, &pipeline_descriptor);
+		if (bundle.pipeline_layout == nullptr) { throw std::runtime_error("wgpuDeviceCreatePipelineLayout failed"); }
+		state.owned_pipeline_layouts.push_back(bundle.pipeline_layout);
 
-		std::map<std::pair<SlotLayout, std::array<int, compute::kSlots>>, WGPUBindGroup> groups;
-		for(auto& s: plan_.steps) {
-			const SlotLayout access = kernel_slots(s.kernel);
-			auto& group = groups[{access, s.slots}];
-			if(!group) {
-				WGPUBindGroupEntry entries[compute::kSlots];
+		NAB_ASSERT(bundle.bind_group_layout != nullptr, "cached storage bind group layout must be non-null");
+		NAB_ASSERT(bundle.pipeline_layout != nullptr, "cached compute pipeline layout must be non-null");
+		return bundle;
+	}
+
+	static void create_compute_pipelines(Compute& state, std::map<SlotLayout, LayoutBundle>& layout_cache) {
+		NAB_ASSERT(state.device != nullptr, "compute state must reference a live device");
+		NAB_ASSERT(!state.plan.kernels.empty(), "compute plan must include at least one kernel");
+
+		for (const compute::Kernel kernel : state.plan.kernels) {
+			const KernelSpec& spec = kernel_spec(kernel);
+			const LayoutBundle bundle = get_or_create_layout_bundle(state, layout_cache, spec.slots);
+			const WGPUStringView wgsl { reinterpret_cast<const char*>(spec.wgsl_bytes), spec.wgsl_length };
+			const WGPUShaderModule shader_module = create_shader(*state.device, wgsl);
+			NAB_DEFER(wgpuShaderModuleRelease(shader_module));
+
+			WGPUComputePipelineDescriptor descriptor = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+			descriptor.layout = bundle.pipeline_layout;
+			descriptor.compute.module = shader_module;
+			const WGPUComputePipeline pipeline = wgpuDeviceCreateComputePipeline(state.device->device, &descriptor);
+			if (pipeline == nullptr) { throw std::runtime_error("wgpuDeviceCreateComputePipeline failed"); }
+			state.pipelines[static_cast<size_t>(kernel)] = pipeline;
+		}
+	}
+
+	static void create_params_resources(Compute& state) {
+		NAB_ASSERT(state.device != nullptr, "compute state must reference a live device");
+		NAB_ASSERT(state.params_layout != nullptr, "params bind group layout must exist before buffer creation");
+		NAB_ASSERT(!state.plan.steps.empty(), "compute plan must contain at least one dispatch step");
+
+		// Pack one 16-byte parameter block per step at the minimum uniform offset alignment.
+		state.params_stride_bytes = align_up(kStepParamsBytes, state.device->limits.minUniformBufferOffsetAlignment);
+		std::vector<uint8_t> params_data(state.params_stride_bytes * state.plan.steps.size());
+		for (size_t i = 0; i < state.plan.steps.size(); ++i) { std::memcpy(params_data.data() + (i * state.params_stride_bytes), state.plan.steps[i].params.data(), kStepParamsBytes); }
+		state.params_buffer = create_buffer(*state.device, params_data.size(), WGPUBufferUsage_Uniform, params_data.data());
+
+		WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+		entry.binding = 0;
+		entry.buffer = state.params_buffer;
+		entry.size = kStepParamsBytes;
+		WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+		descriptor.layout = state.params_layout;
+		descriptor.entryCount = 1;
+		descriptor.entries = &entry;
+		state.params_bind_group = wgpuDeviceCreateBindGroup(state.device->device, &descriptor);
+		if (state.params_bind_group == nullptr) { throw std::runtime_error("wgpuDeviceCreateBindGroup failed"); }
+
+		NAB_ASSERT(state.params_buffer != nullptr, "created params buffer must be non-null");
+		NAB_ASSERT(state.params_bind_group != nullptr, "created params bind group must be non-null");
+	}
+
+	static void create_step_bind_groups(Compute& state, const std::map<SlotLayout, LayoutBundle>& layout_cache) {
+		NAB_ASSERT(state.device != nullptr, "compute state must reference a live device");
+		NAB_ASSERT(!state.plan.steps.empty(), "compute plan must contain at least one step");
+
+		std::map<BindGroupKey, WGPUBindGroup> group_cache;
+		state.step_bind_groups.reserve(state.plan.steps.size());
+		for (const compute::Step& step : state.plan.steps) {
+			const SlotLayout access = kernel_spec(step.kernel).slots;
+			WGPUBindGroup& bind_group = group_cache[{ access, step.slots }];
+			if (bind_group == nullptr) {
+				std::array<WGPUBindGroupEntry, compute::kSlots> entries { };
 				uint32_t count = 0;
-				for(uint32_t i = 0; i < compute::kSlots; ++i) {
-					if(access[i] == Access::None) continue;
+				for (uint32_t i = 0; i < compute::kSlots; ++i) {
+					if (access[i] == SlotAccess::NONE) { continue; }
+					const int buffer_index = step.slots[i];
+					NAB_ASSERT(buffer_index >= 0, "active compute step slot must reference a valid buffer");
 					entries[count] = WGPU_BIND_GROUP_ENTRY_INIT;
 					entries[count].binding = i;
-					entries[count].buffer = buffers_[s.slots[i]];
+					entries[count].buffer = state.buffers[static_cast<size_t>(buffer_index)];
 					++count;
 				}
-				WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-				desc.layout = layouts.at(access).first;
-				desc.entryCount = count;
-				desc.entries = entries;
-				group = wgpuDeviceCreateBindGroup(dev_.device, &desc);
-				owned_groups_.push_back(group);
+				WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+				descriptor.layout = layout_cache.at(access).bind_group_layout;
+				descriptor.entryCount = count;
+				descriptor.entries = entries.data();
+				bind_group = wgpuDeviceCreateBindGroup(state.device->device, &descriptor);
+				if (bind_group == nullptr) { throw std::runtime_error("wgpuDeviceCreateBindGroup failed"); }
+				state.owned_bind_groups.push_back(bind_group);
 			}
-			step_groups_.push_back(group);
+			state.step_bind_groups.push_back(bind_group);
 		}
-		wgpudev::check_errors(dev_);
+
+		NAB_ASSERT(state.step_bind_groups.size() == state.plan.steps.size(), "every compute step must have a bind group");
 	}
 
-	~Compute() override {
-		wait_idle(dev_);
-		for(auto g: owned_groups_) wgpuBindGroupRelease(g);
-		if(params_group_) wgpuBindGroupRelease(params_group_);
-		for(auto p: pipelines_)
-			if(p) wgpuComputePipelineRelease(p);
-		for(auto l: owned_layouts_) wgpuPipelineLayoutRelease(l);
-		for(auto l: owned_bgls_) wgpuBindGroupLayoutRelease(l);
-		wgpuBindGroupLayoutRelease(params_layout_);
-		wgpuBufferRelease(params_);
-		for(auto b: buffers_) wgpuBufferRelease(b);
-	}
-
-	FrameResult frame(uint64_t index) override {
-		FrameResult result;
-		frames_.acquire(index, result.gpu);
-		auto t0 = std::chrono::steady_clock::now();
-
-		WGPUCommandEncoder encoder = frames_.begin();
-		WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, nullptr);
-		WGPUComputePipeline bound_pipeline = nullptr;
-		WGPUBindGroup bound_group = nullptr;
-		for(size_t i = 0; i < plan_.steps.size(); ++i) {
-			const auto& s = plan_.steps[i];
-			WGPUComputePipeline p = pipelines_[(int)s.kernel];
-			if(p != bound_pipeline) {
-				wgpuComputePassEncoderSetPipeline(pass, p);
-				bound_pipeline = p;
-			}
-			if(step_groups_[i] != bound_group) {
-				wgpuComputePassEncoderSetBindGroup(pass, 0, step_groups_[i], 0, nullptr);
-				bound_group = step_groups_[i];
-			}
-			uint32_t offset = (uint32_t)(i * stride_);
-			wgpuComputePassEncoderSetBindGroup(pass, 1, params_group_, 1, &offset);
-			wgpuComputePassEncoderDispatchWorkgroups(pass, s.groups_x, s.groups_y, 1);
+	static void release_compute(Compute& state) {
+		if (state.device != nullptr) { wait_idle(*state.device); }
+		destroy_frames(state.frames);
+		for (const WGPUBindGroup group : state.owned_bind_groups) { wgpuBindGroupRelease(group); }
+		state.owned_bind_groups.clear();
+		state.step_bind_groups.clear();
+		if (state.params_bind_group != nullptr) {
+			wgpuBindGroupRelease(state.params_bind_group);
+			state.params_bind_group = nullptr;
 		}
-		wgpuComputePassEncoderEnd(pass);
-		wgpuComputePassEncoderRelease(pass);
-		frames_.submit();
+		for (WGPUComputePipeline& pipeline : state.pipelines) {
+			if (pipeline != nullptr) {
+				wgpuComputePipelineRelease(pipeline);
+				pipeline = nullptr;
+			}
+		}
+		for (const WGPUPipelineLayout layout : state.owned_pipeline_layouts) { wgpuPipelineLayoutRelease(layout); }
+		state.owned_pipeline_layouts.clear();
+		for (const WGPUBindGroupLayout layout : state.owned_bind_group_layouts) { wgpuBindGroupLayoutRelease(layout); }
+		state.owned_bind_group_layouts.clear();
+		if (state.params_layout != nullptr) {
+			wgpuBindGroupLayoutRelease(state.params_layout);
+			state.params_layout = nullptr;
+		}
+		if (state.params_buffer != nullptr) {
+			wgpuBufferRelease(state.params_buffer);
+			state.params_buffer = nullptr;
+		}
+		for (const WGPUBuffer buffer : state.buffers) { wgpuBufferRelease(buffer); }
+		state.buffers.clear();
 
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-		frames_.submitted();
-		return result;
+		NAB_ASSERT(state.buffers.empty(), "released compute buffer list must be empty");
+		NAB_ASSERT(state.params_layout == nullptr, "released compute params layout must be null");
 	}
 
-	std::vector<GpuSample> drain() override { return frames_.drain(); }
-
-	nab::Image readback() override {
-		auto bytes = read_buffer(dev_, buffers_[plan_.result], plan_.result_bytes);
-		return words_image(bytes.data(), bytes.size());
+	static void validate_invariants(const Compute& state) {
+		NAB_ASSERT(state.device != nullptr, "compute state must reference a live device");
+		wgpudev::validate_invariants(*state.device);
+		dawn::validate_invariants(state.frames);
+		NAB_ASSERT(state.buffers.size() == state.plan.buffers.size(), "allocated buffer count must match compute plan");
+		NAB_ASSERT(state.step_bind_groups.size() == state.plan.steps.size(), "step bind group count must match compute plan");
+		NAB_ASSERT(state.params_layout != nullptr, "compute params layout must be allocated");
+		NAB_ASSERT(state.params_buffer != nullptr, "compute params buffer must be allocated");
+		NAB_ASSERT(state.params_bind_group != nullptr, "compute params bind group must be allocated");
+		NAB_ASSERT(state.params_stride_bytes >= kStepParamsBytes, "params stride must cover one parameter block");
+		NAB_ASSERT(state.plan.result >= 0, "compute result buffer index must be non-negative");
+		NAB_ASSERT(static_cast<size_t>(state.plan.result) < state.buffers.size(), "compute result buffer index must be within buffer array");
 	}
 
-private:
-	wgpudev::Device& dev_;
-	compute::Plan plan_;
-	Frames frames_;
-	std::vector<WGPUBuffer> buffers_;
-	WGPUBindGroupLayout params_layout_ = nullptr;
-	std::vector<WGPUBindGroupLayout> owned_bgls_;
-	std::vector<WGPUPipelineLayout> owned_layouts_;
-	std::array<WGPUComputePipeline, compute::kKernelCount> pipelines_{};
-	WGPUBuffer params_ = nullptr;
-	uint64_t stride_ = 256;
-	WGPUBindGroup params_group_ = nullptr;
-	std::vector<WGPUBindGroup> owned_groups_, step_groups_;
-};
-
-}  // namespace
-
-std::unique_ptr<Test> create_compute(wgpudev::Device& device, const std::string& test, const Params& params) {
-	return std::make_unique<Compute>(device, test, params);
-}
-
-}  // namespace nab::dawn
+} // namespace nab::dawn

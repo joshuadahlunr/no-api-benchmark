@@ -1,13 +1,5 @@
-# Raw Vulkan baseline. Uses the same volk, VMA and vk-bootstrap targets no-api pins, so the two
-# Vulkan paths differ only in what sits between the application and the driver.
-#
-# Built twice from the same sources:
-#   nab-vulkan-1.4  the baseline every figure is relative to (NAB_VK14): a Vulkan 1.4 device with
-#                   maintenance5 inline shader modules, bindless texture arrays bound once, and
-#                   buffer device addresses in push constants for both graphics (drawcalls,
-#                   binding_changes, sponza, bistro) and compute (zero descriptor sets).
-#   nab-vulkan      idiomatic Vulkan 1.3: a 1.3 device with descriptor sets per texture / material
-#                   and per-kernel storage descriptor sets (read-only inputs marked NonWritable).
+# Build raw Vulkan baselines using no-api's pinned volk, VMA, and vk-bootstrap targets.
+# Target nab-vulkan-1.4 uses bindless BDA; nab-vulkan uses Vulkan 1.3 descriptors.
 set(nab_vulkan_sources
 	backend.cpp
 	binding_changes.cpp
@@ -25,17 +17,25 @@ nab_add_backend(vulkan ${nab_vulkan_sources})
 nab_add_backend(vulkan-1.4 ${nab_vulkan_sources})
 target_compile_definitions(nab-vulkan-1.4 PRIVATE NAB_VK14=1)
 
+# Mark vendored VMA headers as system includes so nab_enable_warnings only checks own code.
+if(TARGET VulkanMemoryAllocator)
+	get_target_property(vma_includes VulkanMemoryAllocator INTERFACE_INCLUDE_DIRECTORIES)
+	if(vma_includes)
+		set_target_properties(VulkanMemoryAllocator PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${vma_includes}")
+	endif()
+endif()
+
 foreach(target nab-vulkan nab-vulkan-1.4)
 	target_link_libraries(${target} PRIVATE
 		nab-vkdevice
 		volk::volk
 		GPUOpen::VulkanMemoryAllocator
 	)
-	# volk supplies every Vulkan entry point; nothing may link against the loader's prototypes
+	# Load all Vulkan entry points through volk instead of the system loader.
 	target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=1)
 endforeach()
 
-# Shaders compile once, for nab-vulkan; nab-vulkan-1.4 shares the generated headers
+# Compile shaders once for nab-vulkan and share the generated headers with nab-vulkan-1.4.
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsPush     STAGE vertex   SYMBOL drawcalls_vs_push)
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsInstance STAGE vertex   SYMBOL drawcalls_vs_instance)
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY fsMain     STAGE fragment SYMBOL drawcalls_fs)
@@ -68,7 +68,7 @@ foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlo
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel}Bda STAGE compute SYMBOL kernel_${kernel}Bda)
 endforeach()
-# NAB_VK14 entry points
+# Compile Vulkan 1.4 bindless and BDA entry points.
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsPointer         STAGE vertex   SYMBOL drawcalls_vs_pointer)
 nab_slang_spirv(nab-vulkan SOURCE shaders/drawcalls.slang ENTRY vsInstancePointer STAGE vertex   SYMBOL drawcalls_vs_instance_pointer)
 nab_slang_spirv(nab-vulkan SOURCE shaders/binding_changes.slang ENTRY vsBindless STAGE vertex   SYMBOL binding_changes_vs_bindless)

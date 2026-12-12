@@ -1,10 +1,7 @@
-// no-api compute tests: dispatch_chain and the kernels, from the shared dispatch list in
-// nab/tests/compute_plan.h, shared by no-api/Vulkan and no-api/WebGPU.
-//
-// Written the way no-api's samples compute: buffers are MEMORY_GPU allocations, each dispatch gets
-// a root pointer to a small struct of buffer pointers and parameters (written once at setup, in
-// MEMORY_DEFAULT), and a stage-only gpuBarrier wherever a dispatch depends on the one before it.
-// There is nothing else to bind.
+/// Compute benchmarks for no-api (dispatch_chain, kernels, cornell, and gpt2), built from nab/tests/compute_plan.h and shared by no-api/Vulkan and no-api/WebGPU.
+///
+/// Buffers live in MEMORY_GPU and each dispatch reads a root pointer to its buffer pointers and parameters.
+/// Stage-only gpuBarrier calls separate dependent dispatches without extra binding state.
 
 #include "common.h"
 
@@ -15,106 +12,220 @@
 #include <kernels_noapi_src.h>
 #include <nab_common_src.h>
 
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <format>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace nab::noapi {
 
-namespace {
+	namespace {
 
-// Must match KernelRoot in shaders/kernels_noapi.slang
-struct KernelRoot {
-	gpu* slots[compute::kSlots];
-	uint32_t params[4];
-};
-static_assert(sizeof(KernelRoot) == 48);
+		// Must match KernelRoot in shaders/kernels_noapi.slang.
+		struct KernelRoot {
+			gpu* slots[compute::kSlots];
+			uint32_t params[4];
+		};
+		static_assert(sizeof(KernelRoot) == 48);
 
-class Compute final : public Test {
-public:
-	Compute(Context& ctx, const std::string& test, const Params& params) : ctx_(ctx), q_(ctx.queue), plan_(compute::plan(test, params)), frames_(ctx) {
-		UploadBatch batch(q_);
-		for(auto& b: plan_.buffers) buffers_.push_back(batch.add_buffer(b.init.empty() ? nullptr : b.init.data(), b.bytes));
+		struct Compute final : Test {
+			Context& context;
+			GpuQueue* queue = nullptr;
+			compute::Plan plan;
+			Frames frames;
+			std::vector<gpu*> buffers;
+			gpu* roots = nullptr;
+			std::array<GpuPipeline*, compute::kKernelCount> pipelines { };
 
-		std::vector<KernelRoot> roots(plan_.steps.size());
-		for(size_t i = 0; i < plan_.steps.size(); ++i) {
-			const auto& s = plan_.steps[i];
-			for(uint32_t k = 0; k < compute::kSlots; ++k) roots[i].slots[k] = s.slots[k] >= 0 ? buffers_[s.slots[k]] : nullptr;
-			for(uint32_t k = 0; k < 4; ++k) roots[i].params[k] = s.params[k];
+			Compute(Context& owner_context, const std::string& test, const Params& params);
+			~Compute() override;
+
+			FrameResult frame(uint64_t index) override;
+			std::vector<GpuSample> drain() override;
+			Image readback() override;
+		};
+
+	} // namespace
+
+	static void upload_plan_buffers(Compute& state);
+	static void compile_plan_pipelines(Compute& state);
+	[[nodiscard]] static const char* kernel_io_type(compute::Kernel kernel);
+	static void release_compute_resources(Compute& state);
+	static void validate_invariants(const Compute& state);
+
+	std::unique_ptr<Test> create_compute(Context& context, const std::string& test, const Params& params) {
+		validate_invariants(context);
+		NAB_ASSERT(!test.empty(), "compute test name must be non-empty");
+
+		auto instance = std::make_unique<Compute>(context, test, params);
+
+		NAB_ASSERT(instance != nullptr, "created compute test must be non-null");
+		return instance;
+	}
+
+	Compute::Compute(Context& owner_context, const std::string& test, const Params& params) : context(owner_context), queue(owner_context.queue), plan(compute::plan(test, params)), frames(owner_context) {
+		validate_invariants(context);
+		NAB_ASSERT(!plan.steps.empty(), "compute plan must contain at least one step");
+		NAB_ASSERT(!plan.kernels.empty(), "compute plan must name at least one kernel");
+
+		bool committed = false;
+		NAB_DEFER(if (!committed) { release_compute_resources(*this); });
+
+		upload_plan_buffers(*this);
+		compile_plan_pipelines(*this);
+		check_errors(context);
+		committed = true;
+
+		validate_invariants(*this);
+	}
+
+	Compute::~Compute() {
+		validate_invariants(*this);
+
+		release_compute_resources(*this);
+	}
+
+	FrameResult Compute::frame(uint64_t index) {
+		validate_invariants(*this);
+
+		FrameResult result;
+		result.gpu = acquire_frame(frames, index);
+		const auto start_time = std::chrono::steady_clock::now();
+
+		GpuCommandBuffer* command_buffer = begin_frame(frames);
+		// Synchronize against the previous frame writing the same buffers.
+		gpuBarrier(command_buffer, STAGE_COMPUTE, STAGE_COMPUTE);
+		const GpuPipeline* bound = nullptr;
+		for (size_t i = 0; i < plan.steps.size(); ++i) {
+			const compute::Step& step = plan.steps[i];
+			if (step.barrier_before) { gpuBarrier(command_buffer, STAGE_COMPUTE, STAGE_COMPUTE); }
+			const GpuPipeline* pipeline = pipelines[static_cast<size_t>(step.kernel)];
+			if (pipeline != bound) {
+				gpuSetPipeline(command_buffer, pipeline);
+				bound = pipeline;
+			}
+			gpuDispatch(command_buffer, roots + i * sizeof(KernelRoot), { step.groups_x, step.groups_y, 1 });
 		}
-		roots_ = batch.add_buffer(roots.data(), roots.size() * sizeof(KernelRoot));
-		batch.flush();
+		submit_frame(frames);
+
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+		mark_frame_submitted(frames);
+
+		NAB_ASSERT(result.cpu_ns >= 0.0, "measured CPU frame time must be non-negative");
+		return result;
+	}
+
+	std::vector<GpuSample> Compute::drain() {
+		validate_invariants(*this);
+
+		return drain_frames(frames);
+	}
+
+	Image Compute::readback() {
+		validate_invariants(*this);
+
+		const auto result_index = static_cast<size_t>(plan.result);
+		const std::vector<uint8_t> bytes = read_memory(context, buffers[result_index], plan.result_bytes);
+
+		NAB_ASSERT(bytes.size() == plan.result_bytes, "compute readback size must match plan result bytes");
+		return words_image(bytes.data(), bytes.size());
+	}
+
+	// --- helpers ---
+
+	static void upload_plan_buffers(Compute& state) {
+		NAB_ASSERT(state.queue != nullptr, "compute queue must be non-null");
+		NAB_ASSERT(!state.plan.buffers.empty(), "compute plan must declare at least one buffer");
+		NAB_ASSERT(!state.plan.steps.empty(), "compute plan must declare at least one step");
+
+		UploadBatch batch { .queue = state.queue };
+		state.buffers.reserve(state.plan.buffers.size());
+		for (const compute::Buffer& buffer : state.plan.buffers) {
+			const void* init_data = buffer.init.empty() ? nullptr : buffer.init.data();
+			state.buffers.push_back(batch_add_buffer(batch, init_data, buffer.bytes));
+		}
+
+		std::vector<KernelRoot> host_roots(state.plan.steps.size());
+		for (size_t i = 0; i < state.plan.steps.size(); ++i) {
+			const compute::Step& step = state.plan.steps[i];
+			for (uint32_t k = 0; k < compute::kSlots; ++k) { host_roots[i].slots[k] = step.slots[k] >= 0 ? state.buffers[static_cast<size_t>(step.slots[k])] : nullptr; }
+			for (uint32_t k = 0; k < 4; ++k) { host_roots[i].params[k] = step.params[k]; }
+		}
+		state.roots = batch_add_buffer(batch, host_roots.data(), host_roots.size() * sizeof(KernelRoot));
+		batch_flush(batch);
+
+		NAB_ASSERT(state.buffers.size() == state.plan.buffers.size(), "uploaded buffer count must match compute plan");
+		NAB_ASSERT(state.roots != nullptr, "uploaded kernel roots buffer must be non-null");
+	}
+
+	static void compile_plan_pipelines(Compute& state) {
+		NAB_ASSERT(state.queue != nullptr, "compute queue must be non-null");
+		NAB_ASSERT(!state.plan.kernels.empty(), "compute plan must list at least one kernel");
 
 		add_module("nab_common", embedded(nab_common_src));
 		add_module("kernels_common", embedded(kernels_common_src));
 		add_module("kernels_noapi", embedded(kernels_noapi_src));
-		for(auto k: plan_.kernels) {
-			const bool gpt = k >= compute::Kernel::GptEmbed && k <= compute::Kernel::GptLogits;
-			const char* io = k == compute::Kernel::PathTrace ? "RootPathTraceIO" : gpt ? "RootGptIO" : "RootIO";
-			auto source = std::format(
-				"import noapi;\nimport kernels_noapi;\n[shader(\"compute\")] [numthreads({})]\n"
-				"void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {{ {} io = {}(); {}Kernel(io, t, g); }}\n",
-				compute::is_2d(k) ? "16, 16, 1" : "256, 1, 1", io, io, compute::entry_name(k));
-			pipelines_[(int)k] = gpuCreateComputePipeline(q_, slang_bytes(source));
-			if(!pipelines_[(int)k]) throw std::runtime_error(std::string("gpuCreateComputePipeline failed for ") + compute::entry_name(k));
+		for (const compute::Kernel kernel : state.plan.kernels) {
+			const char* workgroup_size = compute::is_2d(kernel) ? "16, 16, 1" : "256, 1, 1";
+			const char* io_type = kernel_io_type(kernel);
+			const std::string source = std::format("import noapi;\nimport kernels_noapi;\n[shader(\"compute\")] [numthreads({})]\n"
+												   "void main(uint3 t : SV_GroupThreadID, uint3 g : SV_GroupID) {{ {} io = {}(); {}Kernel(io, t, g); }}\n",
+				workgroup_size, io_type, io_type, compute::entry_name(kernel));
+			const auto slot = static_cast<size_t>(kernel);
+			state.pipelines[slot] = gpuCreateComputePipeline(state.queue, slang_bytes(source));
+			if (state.pipelines[slot] == nullptr) { throw std::runtime_error(std::string("gpuCreateComputePipeline failed for ") + compute::entry_name(kernel)); }
 		}
-		check_errors(ctx_);
+
+		for (const compute::Kernel kernel : state.plan.kernels) { NAB_ASSERT(state.pipelines[static_cast<size_t>(kernel)] != nullptr, "every kernel in compute plan must have a compiled pipeline"); }
 	}
 
-	~Compute() override {
-		gpuWaitIdleEXT(q_);
-		for(auto p: pipelines_)
-			if(p) gpuFreePipeline(q_, p);
-		for(gpu* b: buffers_) gpuFree(q_, b);
-		if(roots_) gpuFree(q_, roots_);
+	static const char* kernel_io_type(compute::Kernel kernel) {
+		NAB_ASSERT(static_cast<uint32_t>(kernel) < compute::kKernelCount, "kernel enum value out of range");
+
+		if (kernel == compute::Kernel::PathTrace) { return "RootPathTraceIO"; }
+		const bool is_gpt = kernel >= compute::Kernel::GptEmbed && kernel <= compute::Kernel::GptLogits;
+		const char* io_type = is_gpt ? "RootGptIO" : "RootIO";
+
+		NAB_ASSERT(io_type != nullptr, "kernel IO type name must be non-null");
+		return io_type;
 	}
 
-	FrameResult frame(uint64_t index) override {
-		FrameResult result;
-		frames_.acquire(index, result.gpu);
-		auto t0 = std::chrono::steady_clock::now();
+	static void release_compute_resources(Compute& state) {
+		NAB_ASSERT(state.queue != nullptr, "compute queue must be non-null during teardown");
 
-		GpuCommandBuffer* cmd = frames_.begin();
-		gpuBarrier(cmd, STAGE_COMPUTE, STAGE_COMPUTE);  // against the previous frame, which wrote the same buffers
-		const GpuPipeline* bound = nullptr;
-		for(size_t i = 0; i < plan_.steps.size(); ++i) {
-			const auto& s = plan_.steps[i];
-			if(s.barrier_before) gpuBarrier(cmd, STAGE_COMPUTE, STAGE_COMPUTE);
-			const GpuPipeline* p = pipelines_[(int)s.kernel];
-			if(p != bound) {
-				gpuSetPipeline(cmd, p);
-				bound = p;
+		gpuWaitIdleEXT(state.queue);
+		for (GpuPipeline*& pipeline : state.pipelines) {
+			if (pipeline != nullptr) {
+				gpuFreePipeline(state.queue, pipeline);
+				pipeline = nullptr;
 			}
-			gpuDispatch(cmd, roots_ + i * sizeof(KernelRoot), {s.groups_x, s.groups_y, 1});
 		}
-		frames_.submit();
+		for (gpu* buffer : state.buffers) {
+			if (buffer != nullptr) { gpuFree(state.queue, buffer); }
+		}
+		state.buffers.clear();
+		if (state.roots != nullptr) {
+			gpuFree(state.queue, state.roots);
+			state.roots = nullptr;
+		}
 
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-		frames_.submitted();
-		return result;
+		NAB_ASSERT(state.buffers.empty(), "released compute buffer list must be empty");
+		NAB_ASSERT(state.roots == nullptr, "released compute roots pointer must be null");
 	}
 
-	std::vector<GpuSample> drain() override { return frames_.drain(); }
-
-	nab::Image readback() override {
-		auto bytes = read_memory(ctx_, buffers_[plan_.result], plan_.result_bytes);
-		return words_image(bytes.data(), bytes.size());
+	static void validate_invariants(const Compute& state) {
+		noapi::validate_invariants(state.context);
+		noapi::validate_invariants(state.frames);
+		NAB_ASSERT(state.queue == state.context.queue, "compute queue must match context queue");
+		NAB_ASSERT(state.buffers.size() == state.plan.buffers.size(), "buffer count must match compute plan");
+		NAB_ASSERT(state.roots != nullptr, "kernel roots buffer must be allocated");
+		NAB_ASSERT(state.plan.result >= 0, "compute plan result buffer index must be non-negative");
+		NAB_ASSERT(static_cast<size_t>(state.plan.result) < state.buffers.size(), "compute plan result buffer index out of range");
 	}
 
-private:
-	Context& ctx_;
-	GpuQueue* q_;
-	compute::Plan plan_;
-	Frames frames_;
-	std::vector<gpu*> buffers_;
-	gpu* roots_ = nullptr;
-	std::array<GpuPipeline*, compute::kKernelCount> pipelines_{};
-};
-
-}  // namespace
-
-std::unique_ptr<Test> create_compute(Context& ctx, const std::string& test, const Params& params) {
-	return std::make_unique<Compute>(ctx, test, params);
-}
-
-}  // namespace nab::noapi
+} // namespace nab::noapi

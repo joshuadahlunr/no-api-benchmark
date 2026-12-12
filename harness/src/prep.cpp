@@ -1,13 +1,13 @@
-// Host helper used by web/run.py for pure JS/TS browser backends:
-//   nab-prep scene --which sponza|bistro [--param K=V ...] --out FILE
-//   nab-prep plan --test cornell|gpt2|... [--param K=V ...] --out FILE
-//   nab-prep verify --test NAME [--param K=V ...] --width W --height H --rgba FILE
-//                   [--reference FILE] [--dump-image FILE] [--no-verify] [--tier3]
-//
-// Exposes the exact C++ scene loader, compute planner, and image/buffer verifiers so
-// pure JS/TS browser bundles upload byte-identical scene/model arrays and pass the same
-// correctness gates without shipping WASM/asset-parser bloat inside the measured web bundle.
+/// Host helper used by web/run.py for pure JS/TS browser backends.
+///
+/// Subcommands:
+///   nab-prep scene --which sponza|bistro [--param K=V ...] --out FILE
+///   nab-prep plan --test cornell|gpt2|... [--param K=V ...] --out FILE
+///   nab-prep verify --test NAME [--param K=V ...] --width W --height H --rgba FILE [--reference FILE] [--dump-image FILE] [--no-verify] [--tier3]
+///
+/// Exposes the exact C++ scene loader, compute planner, and image/buffer verifiers so browser bundles upload byte-identical arrays and pass the same correctness gates without shipping WASM parsers inside the measured web bundle.
 
+#include <nab/assert.h>
 #include <nab/harness.h>
 #include <nab/ktx2.h>
 #include <nab/tests/bistro.h>
@@ -17,303 +17,508 @@
 #include "json.h"
 #include "verify.h"
 
+#include <stb_image.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
-#include <stb_image.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
 
-struct BinaryOut {
-	std::ofstream f;
+	struct PrepOptions {
+		std::string mode;
+		std::string which;
+		std::string test;
+		std::string output_path;
+		std::string rgba_path;
+		std::string reference_path;
+		std::string dump_image_path;
+		nab::Params params;
+		uint32_t width = 0;
+		uint32_t height = 0;
+		bool verify_output = true;
+		bool tier3 = false;
+	};
 
-	explicit BinaryOut(const std::string& path) : f(path, std::ios::binary) {
-		if(!f) throw std::runtime_error("cannot open output " + path);
-	}
+	struct BinaryWriter { std::ofstream stream; };
 
-	void u32(uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
-	void i32(int32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); }
-	void f32(float v) { f.write(reinterpret_cast<const char*>(&v), 4); }
+	struct LumaStats {
+		double mean = 0.0;
+		double stddev = 0.0;
+	};
 
-	void raw_aligned(const void* data, size_t bytes) {
-		if(bytes) f.write(reinterpret_cast<const char*>(data), (std::streamsize)bytes);
-		size_t pad = (4 - (bytes & 3)) & 3;
-		if(pad) {
-			static const char zeros[4] = {0, 0, 0, 0};
-			f.write(zeros, (std::streamsize)pad);
-		}
-	}
+	struct Tier3Comparison {
+		double correlation = 0.0;
+		double psnr_db = 0.0;
+	};
 
-	void blob(const void* data, size_t bytes) {
-		u32((uint32_t)bytes);
-		raw_aligned(data, bytes);
-	}
-};
+} // namespace
 
-void cmd_scene(const std::string& which_name, const nab::Params& params, const std::string& out_path) {
-	auto which = which_name == "bistro" ? nab::sponza::RasterScene::bistro : nab::sponza::RasterScene::sponza;
-	auto cfg = nab::sponza::parse(params, which);
-	if(which == nab::sponza::RasterScene::bistro) (void)nab::bistro::parse_variant(params);
-	auto loaded = nab::sponza::load(which, cfg);
-	auto cdraws = nab::bistro::cull_draws(loaded.scene);
-
-	BinaryOut out(out_path);
-	// 16 u32 header = 64 bytes
-	out.u32(0x5342414Eu);  // "NABS"
-	out.u32(cfg.width);
-	out.u32(cfg.height);
-	out.u32(cfg.shadow_size);
-	out.u32(cfg.samples);
-	out.u32(loaded.scene.opaque_draws);
-	out.u32((uint32_t)loaded.scene.vertices.size());
-	out.u32((uint32_t)loaded.scene.indices.size());
-	out.u32((uint32_t)loaded.scene.materials.size());
-	out.u32((uint32_t)loaded.scene.draws.size());
-	out.u32((uint32_t)loaded.scene.textures.size());
-	out.u32(loaded.sky.width);
-	out.u32(loaded.sky.height);
-	out.u32(loaded.sky.vk_format);
-	out.u32((uint32_t)loaded.sky.levels.size());
-	out.u32(0);
-
-	out.raw_aligned(&loaded.constants, sizeof(loaded.constants));  // 512 bytes
-	out.raw_aligned(loaded.scene.vertices.data(), loaded.scene.vertices.size() * sizeof(nab::scene::Vertex));
-	out.raw_aligned(loaded.scene.indices.data(), loaded.scene.indices.size() * sizeof(uint32_t));
-	out.raw_aligned(loaded.scene.materials.data(), loaded.scene.materials.size() * sizeof(nab::scene::Material));
-
-	for(const auto& d: loaded.scene.draws) {
-		out.u32(d.first_index);
-		out.u32(d.index_count);
-		out.i32(d.vertex_offset);
-		out.u32(d.material);
-		for(int k = 0; k < 3; ++k) out.f32(d.bmin[k]);
-		for(int k = 0; k < 3; ++k) out.f32(d.bmax[k]);
-	}
-	out.raw_aligned(cdraws.data(), cdraws.size() * sizeof(nab::bistro::CullDraw));
-
-	for(const auto& tex: loaded.scene.textures) {
-		out.u32(tex.width);
-		out.u32(tex.height);
-		out.u32(tex.srgb ? 1u : 0u);
-		out.u32(tex.vk_format);
-		if(!tex.compressed()) {
-			out.u32(0);  // block_width=0 signals uncompressed RGBA8 mip 0
-			out.u32(0);
-			out.u32(4);
-			out.u32(1);
-			out.blob(tex.rgba.data(), tex.rgba.size());
-		} else {
-			auto info = nab::ktx2::format_info(tex.vk_format);
-			out.u32(info.block_width);
-			out.u32(info.block_height);
-			out.u32(info.block_bytes);
-			out.u32((uint32_t)tex.levels.size());
-			for(const auto& lvl: tex.levels) out.blob(lvl.data(), lvl.size());
-		}
-	}
-
-	for(const auto& lvl: loaded.sky.levels) out.blob(lvl.data(), lvl.size());
-	out.f.flush();
-	if(!out.f) throw std::runtime_error("failed writing " + out_path);
-}
-
-void cmd_plan(const std::string& test, const nab::Params& params, const std::string& out_path) {
-	auto p = nab::compute::plan(test, params);
-	BinaryOut out(out_path);
-	out.u32(0x5042414Eu);  // "NABP"
-	out.i32(p.result);
-	out.u32((uint32_t)p.result_bytes);
-	out.u32((uint32_t)p.kernels.size());
-	out.u32((uint32_t)p.buffers.size());
-	out.u32((uint32_t)p.steps.size());
-
-	for(auto k: p.kernels) out.u32((uint32_t)k);
-	for(const auto& b: p.buffers) {
-		out.u32((uint32_t)b.bytes);
-		out.u32((uint32_t)b.init.size());
-		out.raw_aligned(b.init.data(), b.init.size() * sizeof(uint32_t));
-	}
-	for(const auto& s: p.steps) {
-		out.u32((uint32_t)s.kernel);
-		for(int k = 0; k < 4; ++k) out.i32(s.slots[k]);
-		for(int k = 0; k < 4; ++k) out.u32(s.params[k]);
-		out.u32(s.groups_x);
-		out.u32(s.groups_y);
-		out.u32(s.barrier_before ? 1u : 0u);
-	}
-	out.f.flush();
-	if(!out.f) throw std::runtime_error("failed writing " + out_path);
-}
-
-nab::VerifyResult verify_tier3_scene(const std::string& test, const nab::Params& params, const nab::Image& image, const nab::Image* ref_arg) {
-	const bool is_bistro = test == nab::bistro::kName;
-	auto cfg = nab::sponza::parse(params, is_bistro ? nab::sponza::RasterScene::bistro : nab::sponza::RasterScene::sponza);
-	if(is_bistro) (void)nab::bistro::parse_variant(params);
-	if(image.width != cfg.width || image.height != cfg.height)
-		return {false, std::format("render target is {}x{}, expected {}x{}", image.width, image.height, cfg.width, cfg.height)};
-
-	const size_t pixels = (size_t)image.width * image.height;
-	double sum = 0, sum_sq = 0;
-	for(size_t i = 0; i < pixels; ++i) {
-		double luma = 0.2126 * image.rgba[i * 4] + 0.7152 * image.rgba[i * 4 + 1] + 0.0722 * image.rgba[i * 4 + 2];
-		sum += luma;
-		sum_sq += luma * luma;
-	}
-	double mean = sum / (double)pixels;
-	double stddev = std::sqrt(std::max(0.0, sum_sq / (double)pixels - mean * mean));
-	if(mean < 10.0 || mean > 245.0 || stddev < 15.0)
-		return {false, std::format("Tier-3 scene render degenerate: mean luma {:.1f}, stddev {:.1f}", mean, stddev)};
-
-	nab::Image committed;
-	const nab::Image* ref = ref_arg;
-	if(!ref) {
-		const char* prefix = is_bistro ? "bistro" : "sponza";
-		std::string path = cfg.samples == 4 ? std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, prefix, cfg.height)
-			: std::format("{}/tests/reference/{}-{}-{}x.png", NAB_SOURCE_DIR, prefix, cfg.height, cfg.samples);
-		int w, h, n;
-		if(stbi_uc* px = stbi_load(path.c_str(), &w, &h, &n, 4)) {
-			committed = {(uint32_t)w, (uint32_t)h, std::vector<uint8_t>(px, px + (size_t)w * h * 4)};
-			stbi_image_free(px);
-			ref = &committed;
-		}
-	}
-	if(!ref || ref->width != image.width || ref->height != image.height)
-		return {true, std::format("Tier-3 scene render verified ({}x{}, mean luma {:.1f}, stddev {:.1f})", image.width, image.height, mean, stddev)};
-
-	// Coarse 32x18 block luminance correlation verifies camera alignment and directional lighting
-	constexpr uint32_t kGridX = 32, kGridY = 18;
-	std::vector<double> a_blocks(kGridX * kGridY, 0.0), b_blocks(kGridX * kGridY, 0.0), counts(kGridX * kGridY, 0.0);
-	double mse_sum = 0;
-	for(uint32_t y = 0; y < image.height; ++y) {
-		uint32_t by = std::min(kGridY - 1, y * kGridY / image.height);
-		for(uint32_t x = 0; x < image.width; ++x) {
-			uint32_t bx = std::min(kGridX - 1, x * kGridX / image.width);
-			size_t idx = ((size_t)y * image.width + x) * 4;
-			double la = 0.2126 * image.rgba[idx] + 0.7152 * image.rgba[idx + 1] + 0.0722 * image.rgba[idx + 2];
-			double lb = 0.2126 * ref->rgba[idx] + 0.7152 * ref->rgba[idx + 1] + 0.0722 * ref->rgba[idx + 2];
-			a_blocks[by * kGridX + bx] += la;
-			b_blocks[by * kGridX + bx] += lb;
-			counts[by * kGridX + bx] += 1.0;
-			for(int c = 0; c < 3; ++c) {
-				double d = double(image.rgba[idx + c]) - double(ref->rgba[idx + c]);
-				mse_sum += d * d;
-			}
-		}
-	}
-	double ma = 0, mb = 0;
-	for(size_t i = 0; i < a_blocks.size(); ++i) {
-		a_blocks[i] /= std::max(1.0, counts[i]);
-		b_blocks[i] /= std::max(1.0, counts[i]);
-		ma += a_blocks[i];
-		mb += b_blocks[i];
-	}
-	ma /= a_blocks.size();
-	mb /= b_blocks.size();
-	double num = 0, da = 0, db = 0;
-	for(size_t i = 0; i < a_blocks.size(); ++i) {
-		double xa = a_blocks[i] - ma, xb = b_blocks[i] - mb;
-		num += xa * xb;
-		da += xa * xa;
-		db += xb * xb;
-	}
-	double corr = (da > 0 && db > 0) ? num / std::sqrt(da * db) : 0.0;
-	double mse = mse_sum / (pixels * 3.0);
-	double psnr = mse == 0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
-	bool ok = corr >= 0.55;
-	return {ok, std::format("Tier-3 scene render: structure corr {:.2f} (needs 0.55), PSNR {:.1f} dB vs RHI shader, mean luma {:.1f}", corr, psnr, mean)};
-}
-
-}  // namespace
+static void validate_invariants(const BinaryWriter& writer);
+[[nodiscard]] static PrepOptions parse_prep_arguments(int argc, char** argv);
+static void write_scene_bundle(const std::string& scene_name, const nab::Params& params, const std::string& output_path);
+static void write_scene_header(BinaryWriter& writer, const nab::sponza::Config& config, const nab::sponza::Loaded& loaded);
+static void write_scene_textures(BinaryWriter& writer, const std::vector<nab::scene::Texture>& textures);
+static void write_compute_plan(const std::string& test, const nab::Params& params, const std::string& output_path);
+static void run_verify_command(const PrepOptions& options);
+[[nodiscard]] static nab::VerifyResult verify_tier3_scene(const std::string& test, const nab::Params& params, const nab::Image& image, const nab::Image* reference_image);
+[[nodiscard]] static LumaStats compute_luma_stats(const nab::Image& image);
+[[nodiscard]] static std::optional<nab::Image> load_committed_reference(nab::sponza::RasterScene scene, const nab::sponza::Config& config);
+[[nodiscard]] static nab::Image load_png_image(const std::string& path);
+[[nodiscard]] static Tier3Comparison compare_tier3_structure(const nab::Image& image, const nab::Image& reference);
+[[nodiscard]] static BinaryWriter open_binary_writer(const std::string& output_path);
+template <typename Scalar> static void write_scalar(BinaryWriter& writer, Scalar value);
+static void write_aligned(BinaryWriter& writer, const void* data, size_t size_bytes);
+static void write_blob(BinaryWriter& writer, const void* data, size_t size_bytes);
+static void flush_binary_writer(BinaryWriter& writer, const std::string& output_path);
 
 int main(int argc, char** argv) {
+	NAB_ASSERT(argc >= 1, "argc must include the program name");
+	NAB_ASSERT(argv != nullptr, "argv must be non-null");
+
 	try {
-		if(argc < 2) throw std::invalid_argument("usage: nab-prep <scene|plan|verify> ...");
-		std::string mode = argv[1];
-		std::string which, test, out_path, rgba_path, ref_path, dump_path;
-		uint32_t width = 0, height = 0;
-		bool do_verify = true, tier3 = false;
-		nab::Params params;
-
-		for(int i = 2; i < argc; ++i) {
-			std::string a = argv[i];
-			auto next = [&]() -> std::string {
-				if(i + 1 >= argc) throw std::invalid_argument(a + " needs a value");
-				return argv[++i];
-			};
-			if(a == "--which") which = next();
-			else if(a == "--test") test = next();
-			else if(a == "--out") out_path = next();
-			else if(a == "--rgba") rgba_path = next();
-			else if(a == "--reference") ref_path = next();
-			else if(a == "--dump-image") dump_path = next();
-			else if(a == "--width") width = (uint32_t)std::stoul(next());
-			else if(a == "--height") height = (uint32_t)std::stoul(next());
-			else if(a == "--no-verify") do_verify = false;
-			else if(a == "--tier3") tier3 = true;
-			else if(a == "--param") {
-				auto kv = next();
-				auto eq = kv.find('=');
-				if(eq == std::string::npos || eq == 0) throw std::invalid_argument("--param wants KEY=VALUE");
-				params.values[kv.substr(0, eq)] = kv.substr(eq + 1);
-			} else {
-				throw std::invalid_argument("unknown argument " + a);
-			}
-		}
-
-		if(mode == "scene") {
-			if(which.empty() || out_path.empty()) throw std::invalid_argument("scene requires --which and --out");
-			cmd_scene(which, params, out_path);
+		const PrepOptions options = parse_prep_arguments(argc, argv);
+		if (options.mode == "scene") {
+			if (options.which.empty() || options.output_path.empty()) { throw std::invalid_argument("scene requires --which and --out"); }
+			write_scene_bundle(options.which, options.params, options.output_path);
 			return 0;
 		}
-		if(mode == "plan") {
-			if(test.empty() || out_path.empty()) throw std::invalid_argument("plan requires --test and --out");
-			cmd_plan(test, params, out_path);
+		if (options.mode == "plan") {
+			if (options.test.empty() || options.output_path.empty()) { throw std::invalid_argument("plan requires --test and --out"); }
+			write_compute_plan(options.test, options.params, options.output_path);
 			return 0;
 		}
-		if(mode == "verify") {
-			if(test.empty() || rgba_path.empty()) throw std::invalid_argument("verify requires --test and --rgba");
-			std::ifstream f(rgba_path, std::ios::binary);
-			if(!f) throw std::runtime_error("cannot read " + rgba_path);
-			std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-			if(bytes.size() != (size_t)width * height * 4)
-				throw std::runtime_error(std::format("rgba byte count {} != {}x{}x4", bytes.size(), width, height));
-			nab::Image image{width, height, std::move(bytes)};
-			if(!dump_path.empty())
-				stbi_write_png(dump_path.c_str(), (int)image.width, (int)image.height, 4, image.rgba.data(), (int)image.width * 4);
-
-			nab::VerifyResult vr{false, ""};
-			if(do_verify) {
-				nab::Image ref;
-				if(!ref_path.empty()) {
-					int w, h, n;
-					stbi_uc* px = stbi_load(ref_path.c_str(), &w, &h, &n, 4);
-					if(!px) throw std::runtime_error("cannot read --reference " + ref_path);
-					ref = {(uint32_t)w, (uint32_t)h, std::vector<uint8_t>(px, px + (size_t)w * h * 4)};
-					stbi_image_free(px);
-				}
-				const nab::Image* ref_ptr = ref_path.empty() ? nullptr : &ref;
-				vr = (tier3 && (test == nab::sponza::kName || test == nab::bistro::kName))
-					? verify_tier3_scene(test, params, image, ref_ptr)
-					: nab::verify(test, params, image, ref_ptr);
-			}
-			nab::JsonWriter j;
-			j.begin_object().field("ok", vr.ok).field("detail", vr.detail).end_object();
-			std::cout << j.str() << '\n';
+		if (options.mode == "verify") {
+			if (options.test.empty() || options.rgba_path.empty()) { throw std::invalid_argument("verify requires --test and --rgba"); }
+			run_verify_command(options);
 			return 0;
 		}
-		throw std::invalid_argument("unknown mode " + mode);
-	} catch(const std::exception& e) {
-		std::fprintf(stderr, "nab-prep error: %s\n", e.what());
+		throw std::invalid_argument("unknown mode " + options.mode);
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "nab-prep error: %s\n", error.what());
 		return 1;
 	}
+}
+
+// --- helpers ---
+
+static void validate_invariants(const BinaryWriter& writer) { NAB_ASSERT(writer.stream.is_open(), "binary writer stream must be open"); }
+
+static PrepOptions parse_prep_arguments(int argc, char** argv) {
+	NAB_ASSERT(argc >= 1, "argc must include the program name");
+	NAB_ASSERT(argv != nullptr, "argv must be non-null");
+
+	if (argc < 2) { throw std::invalid_argument("usage: nab-prep <scene|plan|verify> ..."); }
+	PrepOptions options;
+	options.mode = argv[1];
+	for (int i = 2; i < argc; ++i) {
+		const std::string argument = argv[i];
+		const auto next_value = [&]() -> std::string {
+			if (i + 1 >= argc) { throw std::invalid_argument(argument + " needs a value"); }
+			return argv[++i];
+		};
+		if (argument == "--which") {
+			options.which = next_value();
+		} else if (argument == "--test") {
+			options.test = next_value();
+		} else if (argument == "--out") {
+			options.output_path = next_value();
+		} else if (argument == "--rgba") {
+			options.rgba_path = next_value();
+		} else if (argument == "--reference") {
+			options.reference_path = next_value();
+		} else if (argument == "--dump-image") {
+			options.dump_image_path = next_value();
+		} else if (argument == "--width") {
+			options.width = static_cast<uint32_t>(std::stoul(next_value()));
+		} else if (argument == "--height") {
+			options.height = static_cast<uint32_t>(std::stoul(next_value()));
+		} else if (argument == "--no-verify") {
+			options.verify_output = false;
+		} else if (argument == "--tier3") {
+			options.tier3 = true;
+		} else if (argument == "--param") {
+			const std::string pair = next_value();
+			const size_t equals = pair.find('=');
+			if (equals == std::string::npos || equals == 0) { throw std::invalid_argument("--param wants KEY=VALUE"); }
+			options.params.values[pair.substr(0, equals)] = pair.substr(equals + 1);
+		} else {
+			throw std::invalid_argument("unknown argument " + argument);
+		}
+	}
+
+	NAB_ASSERT(!options.mode.empty(), "subcommand mode must be non-empty");
+	return options;
+}
+
+static void write_scene_bundle(const std::string& scene_name, const nab::Params& params, const std::string& output_path) {
+	NAB_ASSERT(!scene_name.empty(), "scene name must be non-empty");
+	NAB_ASSERT(!output_path.empty(), "scene output path must be non-empty");
+
+	const nab::sponza::RasterScene which = scene_name == "bistro" ? nab::sponza::RasterScene::bistro : nab::sponza::RasterScene::sponza;
+	const nab::sponza::Config config = nab::sponza::parse(params, which);
+	if (which == nab::sponza::RasterScene::bistro) { (void)nab::bistro::parse_variant(params); }
+	const nab::sponza::Loaded loaded = nab::sponza::load(which, config);
+	const std::vector<nab::bistro::CullDraw> cull_draws = nab::bistro::cull_draws(loaded.scene);
+	NAB_ASSERT(cull_draws.size() == loaded.scene.draws.size(), "cull draw count must match scene draw count");
+
+	BinaryWriter writer = open_binary_writer(output_path);
+	write_scene_header(writer, config, loaded);
+	write_aligned(writer, &loaded.constants, sizeof(loaded.constants)); // 512 bytes
+	write_aligned(writer, loaded.scene.vertices.data(), loaded.scene.vertices.size() * sizeof(nab::scene::Vertex));
+	write_aligned(writer, loaded.scene.indices.data(), loaded.scene.indices.size() * sizeof(uint32_t));
+	write_aligned(writer, loaded.scene.materials.data(), loaded.scene.materials.size() * sizeof(nab::scene::Material));
+
+	for (const nab::scene::Draw& draw : loaded.scene.draws) {
+		write_scalar<uint32_t>(writer, draw.first_index);
+		write_scalar<uint32_t>(writer, draw.index_count);
+		write_scalar<int32_t>(writer, draw.vertex_offset);
+		write_scalar<uint32_t>(writer, draw.material);
+		for (int k = 0; k < 3; ++k) { write_scalar<float>(writer, draw.bmin[k]); }
+		for (int k = 0; k < 3; ++k) { write_scalar<float>(writer, draw.bmax[k]); }
+	}
+	write_aligned(writer, cull_draws.data(), cull_draws.size() * sizeof(nab::bistro::CullDraw));
+	write_scene_textures(writer, loaded.scene.textures);
+	for (const std::vector<uint8_t>& level : loaded.sky.levels) { write_blob(writer, level.data(), level.size()); }
+	flush_binary_writer(writer, output_path);
+}
+
+static void write_scene_header(BinaryWriter& writer, const nab::sponza::Config& config, const nab::sponza::Loaded& loaded) {
+	NAB_ASSERT(writer.stream.is_open(), "binary writer must be open");
+	NAB_ASSERT(config.width > 0, "scene width must be positive");
+	NAB_ASSERT(config.height > 0, "scene height must be positive");
+
+	// 16 uint32 header fields totaling 64 bytes.
+	write_scalar<uint32_t>(writer, 0x5342414Eu); // "NABS"
+	write_scalar<uint32_t>(writer, config.width);
+	write_scalar<uint32_t>(writer, config.height);
+	write_scalar<uint32_t>(writer, config.shadow_size);
+	write_scalar<uint32_t>(writer, config.samples);
+	write_scalar<uint32_t>(writer, loaded.scene.opaque_draws);
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.scene.vertices.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.scene.indices.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.scene.materials.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.scene.draws.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.scene.textures.size()));
+	write_scalar<uint32_t>(writer, loaded.sky.width);
+	write_scalar<uint32_t>(writer, loaded.sky.height);
+	write_scalar<uint32_t>(writer, loaded.sky.vk_format);
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(loaded.sky.levels.size()));
+	write_scalar<uint32_t>(writer, 0);
+}
+
+static void write_scene_textures(BinaryWriter& writer, const std::vector<nab::scene::Texture>& textures) {
+	NAB_ASSERT(writer.stream.is_open(), "binary writer must be open");
+	NAB_ASSERT(!textures.empty(), "scene must contain at least default textures");
+
+	for (const nab::scene::Texture& texture : textures) {
+		NAB_ASSERT(texture.width > 0, "scene texture width must be positive");
+		NAB_ASSERT(texture.height > 0, "scene texture height must be positive");
+
+		write_scalar<uint32_t>(writer, texture.width);
+		write_scalar<uint32_t>(writer, texture.height);
+		write_scalar<uint32_t>(writer, texture.srgb ? 1u : 0u);
+		write_scalar<uint32_t>(writer, texture.vk_format);
+		if (!texture.compressed()) {
+			write_scalar<uint32_t>(writer, 0); // block_width=0 signals uncompressed RGBA8 mip 0
+			write_scalar<uint32_t>(writer, 0);
+			write_scalar<uint32_t>(writer, 4);
+			write_scalar<uint32_t>(writer, 1);
+			write_blob(writer, texture.rgba.data(), texture.rgba.size());
+		} else {
+			const nab::ktx2::FormatInfo info = nab::ktx2::format_info(texture.vk_format);
+			write_scalar<uint32_t>(writer, info.block_width);
+			write_scalar<uint32_t>(writer, info.block_height);
+			write_scalar<uint32_t>(writer, info.block_bytes);
+			write_scalar<uint32_t>(writer, static_cast<uint32_t>(texture.levels.size()));
+			for (const std::vector<uint8_t>& level : texture.levels) { write_blob(writer, level.data(), level.size()); }
+		}
+	}
+}
+
+static void write_compute_plan(const std::string& test, const nab::Params& params, const std::string& output_path) {
+	NAB_ASSERT(!test.empty(), "compute test name must be non-empty");
+	NAB_ASSERT(!output_path.empty(), "compute plan output path must be non-empty");
+
+	const nab::compute::Plan plan = nab::compute::plan(test, params);
+	NAB_ASSERT(!plan.steps.empty(), "compute plan must contain at least one step");
+
+	BinaryWriter writer = open_binary_writer(output_path);
+	write_scalar<uint32_t>(writer, 0x5042414Eu); // "NABP"
+	write_scalar<int32_t>(writer, plan.result);
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(plan.result_bytes));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(plan.kernels.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(plan.buffers.size()));
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(plan.steps.size()));
+
+	for (const nab::compute::Kernel kernel : plan.kernels) { write_scalar<uint32_t>(writer, static_cast<uint32_t>(kernel)); }
+	for (const nab::compute::Buffer& buffer : plan.buffers) {
+		write_scalar<uint32_t>(writer, static_cast<uint32_t>(buffer.bytes));
+		write_scalar<uint32_t>(writer, static_cast<uint32_t>(buffer.init.size()));
+		write_aligned(writer, buffer.init.data(), buffer.init.size() * sizeof(uint32_t));
+	}
+	for (const nab::compute::Step& step : plan.steps) {
+		write_scalar<uint32_t>(writer, static_cast<uint32_t>(step.kernel));
+		for (int k = 0; k < 4; ++k) { write_scalar<int32_t>(writer, step.slots[k]); }
+		for (int k = 0; k < 4; ++k) { write_scalar<uint32_t>(writer, step.params[k]); }
+		write_scalar<uint32_t>(writer, step.groups_x);
+		write_scalar<uint32_t>(writer, step.groups_y);
+		write_scalar<uint32_t>(writer, step.barrier_before ? 1u : 0u);
+	}
+	flush_binary_writer(writer, output_path);
+}
+
+static void run_verify_command(const PrepOptions& options) {
+	NAB_ASSERT(!options.test.empty(), "verify command requires a test name");
+	NAB_ASSERT(!options.rgba_path.empty(), "verify command requires an RGBA input path");
+
+	std::ifstream input(options.rgba_path, std::ios::binary);
+	if (!input) { throw std::runtime_error("cannot read " + options.rgba_path); }
+	std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+	const size_t expected_bytes = static_cast<size_t>(options.width) * options.height * 4;
+	if (bytes.size() != expected_bytes) { throw std::runtime_error(std::format("rgba byte count {} != {}x{}x4", bytes.size(), options.width, options.height)); }
+	const nab::Image image { options.width, options.height, std::move(bytes) };
+	if (!options.dump_image_path.empty()) {
+		const int wrote = stbi_write_png(options.dump_image_path.c_str(), static_cast<int>(image.width), static_cast<int>(image.height), 4, image.rgba.data(), static_cast<int>(image.width * 4));
+		if (wrote == 0) { throw std::runtime_error("cannot write --dump-image " + options.dump_image_path); }
+	}
+
+	nab::VerifyResult result { false, "" };
+	if (options.verify_output) {
+		nab::Image reference;
+		const nab::Image* reference_image = nullptr;
+		if (!options.reference_path.empty()) {
+			reference = load_png_image(options.reference_path);
+			reference_image = &reference;
+		}
+		const bool is_raster_scene = options.test == nab::sponza::kName || options.test == nab::bistro::kName;
+		if (options.tier3 && is_raster_scene) {
+			result = verify_tier3_scene(options.test, options.params, image, reference_image);
+		} else {
+			result = nab::verify(options.test, options.params, image, reference_image);
+		}
+	}
+
+	nab::JsonWriter writer;
+	nab::json_begin_object(writer);
+	nab::json_field(writer, "ok", result.ok);
+	nab::json_field(writer, "detail", result.detail);
+	nab::json_end_object(writer);
+
+	NAB_ASSERT(writer.scopes.empty(), "verify JSON must close every opened scope");
+	std::cout << writer.output << '\n';
+}
+
+static nab::VerifyResult verify_tier3_scene(const std::string& test, const nab::Params& params, const nab::Image& image, const nab::Image* reference_image) {
+	NAB_ASSERT(!test.empty(), "Tier-3 verification requires a test name");
+	NAB_ASSERT(image.rgba.size() == static_cast<size_t>(image.width) * image.height * 4, "image bytes must match RGBA8 dimensions");
+
+	const bool is_bistro = test == nab::bistro::kName;
+	const nab::sponza::RasterScene scene = is_bistro ? nab::sponza::RasterScene::bistro : nab::sponza::RasterScene::sponza;
+	const nab::sponza::Config config = nab::sponza::parse(params, scene);
+	if (is_bistro) { (void)nab::bistro::parse_variant(params); }
+	if (image.width != config.width || image.height != config.height) { return { false, std::format("render target is {}x{}, expected {}x{}", image.width, image.height, config.width, config.height) }; }
+
+	const LumaStats luma = compute_luma_stats(image);
+	if (luma.mean < 10.0 || luma.mean > 245.0 || luma.stddev < 15.0) { return { false, std::format("Tier-3 scene render degenerate: mean luma {:.1f}, stddev {:.1f}", luma.mean, luma.stddev) }; }
+
+	std::optional<nab::Image> committed;
+	const nab::Image* reference = reference_image;
+	if (reference == nullptr) {
+		committed = load_committed_reference(scene, config);
+		if (committed.has_value()) { reference = &(*committed); }
+	}
+	if (reference == nullptr || reference->width != image.width || reference->height != image.height) { return { true, std::format("Tier-3 scene render verified ({}x{}, mean luma {:.1f}, stddev {:.1f})", image.width, image.height, luma.mean, luma.stddev) }; }
+
+	const Tier3Comparison comparison = compare_tier3_structure(image, *reference);
+	const bool passed = comparison.correlation >= 0.55;
+	return { passed, std::format("Tier-3 scene render: structure corr {:.2f} (needs 0.55), PSNR {:.1f} dB vs RHI shader, mean luma {:.1f}", comparison.correlation, comparison.psnr_db, luma.mean) };
+}
+
+static LumaStats compute_luma_stats(const nab::Image& image) {
+	NAB_ASSERT(image.width > 0, "image width must be positive");
+	NAB_ASSERT(image.height > 0, "image height must be positive");
+	NAB_ASSERT(image.rgba.size() == static_cast<size_t>(image.width) * image.height * 4, "image bytes must match RGBA8 dimensions");
+
+	const size_t pixels = static_cast<size_t>(image.width) * image.height;
+	double sum = 0.0;
+	double sum_squares = 0.0;
+	for (size_t i = 0; i < pixels; ++i) {
+		const size_t base = i * 4;
+		const double luma = 0.2126 * image.rgba[base] + 0.7152 * image.rgba[base + 1] + 0.0722 * image.rgba[base + 2];
+		sum += luma;
+		sum_squares += luma * luma;
+	}
+	const double mean = sum / static_cast<double>(pixels);
+	const double stddev = std::sqrt(std::max(0.0, sum_squares / static_cast<double>(pixels) - mean * mean));
+
+	NAB_ASSERT(stddev >= 0.0, "luminance standard deviation must be non-negative");
+	return { mean, stddev };
+}
+
+static std::optional<nab::Image> load_committed_reference(nab::sponza::RasterScene scene, const nab::sponza::Config& config) {
+	NAB_ASSERT(config.height > 0, "scene height must be positive");
+	NAB_ASSERT(config.samples > 0, "scene sample count must be positive");
+
+	const char* prefix = scene == nab::sponza::RasterScene::bistro ? "bistro" : "sponza";
+	const std::string path = config.samples == 4 ? std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, prefix, config.height) : std::format("{}/tests/reference/{}-{}-{}x.png", NAB_SOURCE_DIR, prefix, config.height, config.samples);
+	int width = 0;
+	int height = 0;
+	int channels = 0;
+	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
+	if (pixels == nullptr || width <= 0 || height <= 0) {
+		if (pixels != nullptr) { stbi_image_free(pixels); }
+		return std::nullopt;
+	}
+	NAB_DEFER(stbi_image_free(pixels));
+
+	const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+	return nab::Image { static_cast<uint32_t>(width), static_cast<uint32_t>(height), std::vector<uint8_t>(pixels, pixels + byte_count) };
+}
+
+static nab::Image load_png_image(const std::string& path) {
+	NAB_ASSERT(!path.empty(), "reference PNG path must be non-empty");
+
+	int width = 0;
+	int height = 0;
+	int channels = 0;
+	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
+	if (pixels == nullptr || width <= 0 || height <= 0) {
+		if (pixels != nullptr) { stbi_image_free(pixels); }
+		throw std::runtime_error("cannot read --reference " + path);
+	}
+	NAB_DEFER(stbi_image_free(pixels));
+
+	const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+	nab::Image image { static_cast<uint32_t>(width), static_cast<uint32_t>(height), std::vector<uint8_t>(pixels, pixels + byte_count) };
+
+	NAB_ASSERT(image.rgba.size() == byte_count, "loaded reference image byte count must match dimensions");
+	return image;
+}
+
+static Tier3Comparison compare_tier3_structure(const nab::Image& image, const nab::Image& reference) {
+	NAB_ASSERT(image.width > 0, "image width must be positive");
+	NAB_ASSERT(image.height > 0, "image height must be positive");
+	NAB_ASSERT(image.width == reference.width, "image and reference widths must match");
+	NAB_ASSERT(image.height == reference.height, "image and reference heights must match");
+
+	// Coarse 32x18 block luminance correlation verifies camera alignment and directional lighting.
+	constexpr uint32_t kGridX = 32;
+	constexpr uint32_t kGridY = 18;
+	constexpr size_t kBlockCount = static_cast<size_t>(kGridX) * kGridY;
+	std::vector<double> image_blocks(kBlockCount, 0.0);
+	std::vector<double> reference_blocks(kBlockCount, 0.0);
+	std::vector<double> block_counts(kBlockCount, 0.0);
+	double mse_sum = 0.0;
+	for (uint32_t row = 0; row < image.height; ++row) {
+		const uint32_t block_y = std::min(kGridY - 1, row * kGridY / image.height);
+		for (uint32_t col = 0; col < image.width; ++col) {
+			const uint32_t block_x = std::min(kGridX - 1, col * kGridX / image.width);
+			const size_t pixel_offset = (static_cast<size_t>(row) * image.width + col) * 4;
+			const double image_luma = 0.2126 * image.rgba[pixel_offset] + 0.7152 * image.rgba[pixel_offset + 1] + 0.0722 * image.rgba[pixel_offset + 2];
+			const double reference_luma = 0.2126 * reference.rgba[pixel_offset] + 0.7152 * reference.rgba[pixel_offset + 1] + 0.0722 * reference.rgba[pixel_offset + 2];
+			const size_t block_index = static_cast<size_t>(block_y) * kGridX + block_x;
+			image_blocks[block_index] += image_luma;
+			reference_blocks[block_index] += reference_luma;
+			block_counts[block_index] += 1.0;
+			for (int channel = 0; channel < 3; ++channel) {
+				const double delta = static_cast<double>(image.rgba[pixel_offset + channel]) - static_cast<double>(reference.rgba[pixel_offset + channel]);
+				mse_sum += delta * delta;
+			}
+		}
+	}
+
+	double mean_image = 0.0;
+	double mean_reference = 0.0;
+	for (size_t i = 0; i < kBlockCount; ++i) {
+		image_blocks[i] /= std::max(1.0, block_counts[i]);
+		reference_blocks[i] /= std::max(1.0, block_counts[i]);
+		mean_image += image_blocks[i];
+		mean_reference += reference_blocks[i];
+	}
+	mean_image /= static_cast<double>(kBlockCount);
+	mean_reference /= static_cast<double>(kBlockCount);
+
+	double covariance = 0.0;
+	double variance_image = 0.0;
+	double variance_reference = 0.0;
+	for (size_t i = 0; i < kBlockCount; ++i) {
+		const double centered_image = image_blocks[i] - mean_image;
+		const double centered_reference = reference_blocks[i] - mean_reference;
+		covariance += centered_image * centered_reference;
+		variance_image += centered_image * centered_image;
+		variance_reference += centered_reference * centered_reference;
+	}
+	const bool has_variance = variance_image > 0.0 && variance_reference > 0.0;
+	const double correlation = has_variance ? (covariance / std::sqrt(variance_image * variance_reference)) : 0.0;
+	const double pixels = static_cast<double>(static_cast<size_t>(image.width) * image.height);
+	const double mse = mse_sum / (pixels * 3.0);
+	const double psnr_db = mse == 0.0 ? 99.0 : 10.0 * std::log10(255.0 * 255.0 / mse);
+
+	NAB_ASSERT(correlation >= -1.0001, "correlation must be at least -1");
+	NAB_ASSERT(correlation <= 1.0001, "correlation must be at most 1");
+	return { correlation, psnr_db };
+}
+
+static BinaryWriter open_binary_writer(const std::string& output_path) {
+	NAB_ASSERT(!output_path.empty(), "binary output path must be non-empty");
+
+	BinaryWriter writer { std::ofstream(output_path, std::ios::binary) };
+	if (!writer.stream) { throw std::runtime_error("cannot open output " + output_path); }
+
+	validate_invariants(writer);
+	return writer;
+}
+
+template <typename Scalar> static void write_scalar(BinaryWriter& writer, Scalar value) {
+	static_assert(std::is_trivially_copyable_v<Scalar>);
+	static_assert(sizeof(Scalar) == 4);
+	validate_invariants(writer);
+
+	writer.stream.write(reinterpret_cast<const char*>(&value), sizeof(Scalar));
+}
+
+static void write_aligned(BinaryWriter& writer, const void* data, size_t size_bytes) {
+	validate_invariants(writer);
+	NAB_ASSERT(size_bytes == 0 || data != nullptr, "non-empty aligned write requires valid data");
+
+	if (size_bytes > 0) { writer.stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size_bytes)); }
+	const size_t padding_bytes = (4 - (size_bytes & 3)) & 3;
+	NAB_ASSERT(padding_bytes < 4, "alignment padding must be under 4 bytes");
+	if (padding_bytes > 0) {
+		static const char kZeros[4] = { 0, 0, 0, 0 };
+		writer.stream.write(kZeros, static_cast<std::streamsize>(padding_bytes));
+	}
+}
+
+static void write_blob(BinaryWriter& writer, const void* data, size_t size_bytes) {
+	validate_invariants(writer);
+	NAB_ASSERT(size_bytes <= std::numeric_limits<uint32_t>::max(), "blob size must fit in uint32_t");
+
+	write_scalar<uint32_t>(writer, static_cast<uint32_t>(size_bytes));
+	write_aligned(writer, data, size_bytes);
+}
+
+static void flush_binary_writer(BinaryWriter& writer, const std::string& output_path) {
+	validate_invariants(writer);
+	NAB_ASSERT(!output_path.empty(), "binary output path must be non-empty");
+
+	writer.stream.flush();
+	if (!writer.stream) { throw std::runtime_error("failed writing " + output_path); }
 }

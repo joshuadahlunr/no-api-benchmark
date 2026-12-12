@@ -1,5 +1,6 @@
 #pragma once
-// Every test definition, for the backends' dispatch on test name
+// Every test definition, for backend dispatch on test name.
+
 #include <nab/tests/binding_changes.h>
 #include <nab/tests/bistro.h>
 #include <nab/tests/compute_plan.h>
@@ -16,10 +17,24 @@
 
 namespace nab {
 
-inline std::vector<std::string> all_tests() {
-	return {drawcalls::kName, dispatch_chain::kName, binding_changes::kName, create_destroy::kName, transfer::kName,
-		postprocess::kName, pipeline_create::kName, kernels::kReduce, kernels::kScan, kernels::kSort, kernels::kSgemm,
-		cornell::kName, sponza::kName, bistro::kName, gpt2::kName};
-}
+	[[nodiscard]] inline std::vector<std::string> all_tests() {
+		return {
+			drawcalls::kName,
+			dispatch_chain::kName,
+			binding_changes::kName,
+			create_destroy::kName,
+			transfer::kName,
+			postprocess::kName,
+			pipeline_create::kName,
+			kernels::kReduce,
+			kernels::kScan,
+			kernels::kSort,
+			kernels::kSgemm,
+			cornell::kName,
+			sponza::kName,
+			bistro::kName,
+			gpt2::kName,
+		};
+	}
 
-}  // namespace nab
+} // namespace nab

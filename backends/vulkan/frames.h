@@ -1,52 +1,53 @@
 #pragma once
-// The per-frame boilerplate every raw Vulkan test shares: a command pool, command buffer, fence and
-// timestamp pair per frame in flight. Same scheme as drawcalls.cpp: the pool is reset whole each
-// frame, and the two timestamps (ALL_COMMANDS, so the interval is this frame alone) bracket the work.
+/// Per-frame command pool, command buffer, fence, and timestamp query pair shared by raw Vulkan tests.
+///
+/// Each frame in flight resets its command pool as a whole and brackets its recorded work with two ALL_COMMANDS timestamps so the interval measures that frame alone.
 
 #include "context.h"
 
 #include <array>
+#include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace nab::vk {
 
-class Frames {
-public:
-	static constexpr uint32_t kInFlight = 2;
+	enum class TimestampMode : uint8_t {
+		DISABLED,
+		ENABLED,
+	};
 
-	explicit Frames(Context& ctx, bool timestamps = true);
-	~Frames();
-	Frames(const Frames&) = delete;
-	Frames& operator=(const Frames&) = delete;
-
-	// Outside the timed region: waits for the slot frame `index` uses, collecting its GPU time
-	void acquire(uint64_t index, std::vector<GpuSample>& out);
-	// Inside it: resets the slot, begins its command buffer and writes the first timestamp
-	VkCommandBuffer begin();
-	// Second timestamp, end, submit with the slot's fence
-	void submit();
-	// Waits for every frame in flight, oldest first
-	std::vector<GpuSample> drain();
-
-private:
-	struct Slot {
+	struct FrameSlot {
 		VkCommandPool pool = VK_NULL_HANDLE;
-		VkCommandBuffer cmd = VK_NULL_HANDLE;
+		VkCommandBuffer command_buffer = VK_NULL_HANDLE;
 		VkFence fence = VK_NULL_HANDLE;
 		VkQueryPool queries = VK_NULL_HANDLE;
-		bool pending = false;
 		uint64_t frame = 0;
+		bool pending = false;
 	};
-	void collect(Slot& slot, std::vector<GpuSample>& out);
 
-	Context& ctx_;
-	bool timestamps_;
-	std::array<Slot, kInFlight> slots_{};
-	Slot* current_ = nullptr;
-};
+	struct Frames {
+		static constexpr uint32_t kInFlight = 2;
 
-// The memory barrier between two compute dispatches where the second reads or overwrites what the
-// first wrote
-void compute_barrier(VkCommandBuffer cmd);
+		Context* context = nullptr;
+		std::array<FrameSlot, kInFlight> slots { };
+		FrameSlot* current = nullptr;
+		TimestampMode timestamp_mode = TimestampMode::ENABLED;
+	};
 
-}  // namespace nab::vk
+	[[nodiscard]] Frames create_frames(Context& context, TimestampMode timestamp_mode = TimestampMode::ENABLED);
+	void destroy_frames(Frames& frames);
+	// Runs outside the timed region to wait on the slot for index and return any completed GPU sample.
+	[[nodiscard]] std::optional<GpuSample> acquire_frame(Frames& frames, uint64_t index);
+	// Resets the active slot, begins its command buffer, and records the opening timestamp.
+	[[nodiscard]] VkCommandBuffer begin_frame(Frames& frames);
+	// Records the closing timestamp, ends the command buffer, and submits it with the slot fence.
+	void submit_frame(Frames& frames);
+	// Waits for every in-flight frame from oldest to newest and returns their GPU samples.
+	[[nodiscard]] std::vector<GpuSample> drain_frames(Frames& frames);
+	void validate_invariants(const Frames& frames);
+
+	// Emits a compute-to-compute storage memory barrier between dependent dispatches.
+	void compute_barrier(VkCommandBuffer command_buffer);
+
+} // namespace nab::vk

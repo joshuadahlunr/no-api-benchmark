@@ -1,10 +1,12 @@
 #pragma once
-// Helpers the no-api tests share (setup and verification only, plus Frames, which is the per-frame
-// command buffer and submission every no-api program has). Built into both no-api backends.
+/// Shared helpers for the no-api tests, covering setup, readback, batched staging uploads, and per-frame command submission.
+/// Built into both no-api/Vulkan and no-api/WebGPU against each backend's noapi_backend.h.
 
 #include "noapi_backend.h"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -12,125 +14,133 @@
 
 namespace nab::noapi {
 
-template<size_t N>
-std::string_view embedded(const unsigned char (&text)[N]) { return {reinterpret_cast<const char*>(text), N}; }
+	template <size_t N> [[nodiscard]] std::string_view embedded(const unsigned char (&text)[N]) { return { reinterpret_cast<const char*>(text), N }; }
 
-inline GpuByteSpan slang_bytes(std::string_view source) { return string_to_bytes(source); }
+	[[nodiscard]] inline GpuByteSpan slang_bytes(std::string_view source) {
+		// wrapper: bridges std::string_view to no-api's GpuByteSpan at shader compile callsites
+		return string_to_bytes(source);
+	}
 
-// The ablation build of this executable (NAB_NOAPI_ABLATIONS, see backends/noapi/tests.cmake):
-// gpuCreateQueue picks it up, so this runs first. Returns the backend name's suffix, empty when none.
-std::string apply_ablations();
-// Records the queue's ablations in the results and checks they are the ones this build asked for
-void record_ablations(GpuQueue* q, nab::DeviceInfo& info);
+	/// Applies the build's NAB_NOAPI_ABLATIONS flags before queue creation.
+	/// Returns the backend name suffix, or an empty string when ablations are inactive.
+	[[nodiscard]] std::string apply_ablations();
+	/// Records the queue's active ablation flags in device info and verifies they match this build.
+	void record_ablations(GpuQueue* queue, DeviceInfo& info);
 
-// Registers a Slang module the tests' shaders import, from an embedded source
-void add_module(const char* name, std::string_view source);
+	// Registers an embedded Slang module imported by test shaders.
+	void add_module(const char* name, std::string_view source);
 
-uint64_t submit_checked(GpuQueue* q, GpuCommandBuffer* cmd);
-void wait(GpuQueue* q, uint64_t submission);
+	[[nodiscard]] uint64_t submit_checked(GpuQueue* queue, GpuCommandBuffer* command_buffer);
+	void wait(GpuQueue* queue, uint64_t submission);
 
-// Allocates a texture descriptor heap padded to ctx.min_heap_bytes() so Vulkan binds it in place
-// instead of falling back to an emulated per-frame snapshot copy.
-GpuTextureDescriptor* alloc_descriptor_heap(Context& ctx, size_t count);
+	/// Allocates a texture descriptor heap padded to min_heap_bytes(context).
+	/// Padding lets Vulkan bind the heap in place instead of snapshotting per frame.
+	[[nodiscard]] GpuTextureDescriptor* alloc_descriptor_heap(Context& context, size_t count);
 
-// MEMORY_DEFAULT copy of `data`, synced for the GPU. Returns the device pointer; the host pointer goes
-// into `owned` for gpuFree.
-gpu* upload_default(GpuQueue* q, const void* data, size_t bytes, std::vector<void*>& owned);
-// MEMORY_GPU allocation filled through a MEMORY_DEFAULT staging copy (or left uninitialized when
-// data is null); waits for the copy
-gpu* upload_gpu(GpuQueue* q, const void* data, size_t bytes);
-// Copies `bytes` of any GPU memory to the CPU through MEMORY_READBACK; waits
-std::vector<uint8_t> read_memory(Context& ctx, gpu* src, size_t bytes);
+	/// Copies data into a MEMORY_DEFAULT allocation synced for GPU reads.
+	/// Appends the host pointer to owned for cleanup and returns the device pointer.
+	[[nodiscard]] gpu* upload_default(GpuQueue* queue, const void* data, size_t bytes, std::vector<void*>& owned);
+	/// Allocates MEMORY_GPU memory and optionally fills it via a synchronous MEMORY_DEFAULT staging copy.
+	/// Passing a null data pointer leaves the allocation uninitialized.
+	[[nodiscard]] gpu* upload_gpu(GpuQueue* queue, const void* data, size_t bytes);
+	// Copies bytes of GPU memory back to the CPU through MEMORY_READBACK synchronously.
+	[[nodiscard]] std::vector<uint8_t> read_memory(Context& context, gpu* source, size_t bytes);
 
-struct Texture {
-	GpuTexture* texture = nullptr;
-	gpu* memory = nullptr;
-	uint32_t width = 0, height = 0;
-};
-Texture create_texture(GpuQueue* q, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage);
-void free_texture(GpuQueue* q, Texture& t);
-// RGBA8 through gpuCopyToTexture from a staging copy; waits
-void upload_texture(GpuQueue* q, const Texture& t, const void* rgba);
-nab::Image read_texture(Context& ctx, const Texture& t);
+	struct Texture {
+		GpuTexture* texture = nullptr;
+		gpu* memory = nullptr;
+		uint32_t width = 0;
+		uint32_t height = 0;
+	};
 
-// Batches static MEMORY_GPU buffer and texture uploads into ~64 MiB staging chunks (one submit per chunk)
-class UploadBatch {
-public:
-	explicit UploadBatch(GpuQueue* q, size_t chunk_bytes = 64ull << 20) : q_(q), chunk_bytes_(chunk_bytes) {}
+	[[nodiscard]] Texture create_texture(GpuQueue* queue, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage);
+	void free_texture(GpuQueue* queue, Texture& texture);
+	// Uploads tightly packed RGBA8 pixels synchronously via staging and gpuCopyToTexture.
+	void upload_texture(GpuQueue* queue, const Texture& texture, const void* rgba);
+	[[nodiscard]] Image read_texture(Context& context, const Texture& texture);
+	void validate_invariants(const Texture& texture);
 
-	gpu* add_buffer(const void* data, size_t bytes);
-	void add_texture(const Texture& t, uint32_t mip, const void* data, size_t bytes, bool gen_mips = false);
-	void flush();
+	enum class MipMode {
+		PRESERVE,
+		GENERATE,
+	};
 
-private:
 	struct BufferCopy {
-		gpu* dst;
-		const void* src;
-		size_t bytes;
+		gpu* destination = nullptr;
+		const void* source = nullptr;
+		size_t bytes = 0;
 	};
+
 	struct TextureCopy {
-		Texture tex;
-		uint32_t mip;
-		const void* src;
-		size_t bytes;
-		bool gen_mips;
+		Texture texture;
+		const void* source = nullptr;
+		size_t bytes = 0;
+		uint32_t mip = 0;
+		MipMode mip_mode = MipMode::PRESERVE;
 	};
-	void flush_chunk(size_t b0, size_t b1, size_t t0, size_t t1, size_t staging_bytes);
 
-	GpuQueue* q_;
-	size_t chunk_bytes_;
-	std::vector<BufferCopy> buffers_;
-	std::vector<TextureCopy> textures_;
-};
+	/// Batches static MEMORY_GPU buffer and texture uploads into staging chunks with one submit per chunk.
+	struct UploadBatch {
+		static constexpr size_t kDefaultChunkBytes = 64ull << 20;
 
-// The nearest, clamped sampler the tests that sample use; the shaders ask for the same description
-inline constexpr GpuSamplerDesc kNearest{
-	.address_mode_u = ADDRESS_MODE_CLAMP,
-	.address_mode_v = ADDRESS_MODE_CLAMP,
-	.address_mode_w = ADDRESS_MODE_CLAMP,
-	.mag_filter = FILTER_NEAREST,
-	.min_filter = FILTER_NEAREST,
-	.mip_filter = FILTER_NEAREST,
-};
+		GpuQueue* queue = nullptr;
+		size_t chunk_bytes = kDefaultChunkBytes;
+		std::vector<BufferCopy> buffers;
+		std::vector<TextureCopy> textures;
+	};
 
-// Per-frame command buffer, submission and timing, two frames in flight (drawcalls.cpp's scheme)
-class Frames {
-public:
-	static constexpr uint32_t kInFlight = 2;
+	[[nodiscard]] gpu* batch_add_buffer(UploadBatch& batch, const void* data, size_t bytes);
+	void batch_add_texture(UploadBatch& batch, const Texture& texture, uint32_t mip, const void* data, size_t bytes, MipMode mip_mode = MipMode::PRESERVE);
+	void batch_flush(UploadBatch& batch);
+	void validate_invariants(const UploadBatch& batch);
 
-	explicit Frames(Context& ctx);
-	~Frames();
-	Frames(const Frames&) = delete;
-	Frames& operator=(const Frames&) = delete;
+	// Nearest clamped sampler matching the description requested by sampling test shaders.
+	inline constexpr GpuSamplerDesc kNearest {
+		.address_mode_u = ADDRESS_MODE_CLAMP,
+		.address_mode_v = ADDRESS_MODE_CLAMP,
+		.address_mode_w = ADDRESS_MODE_CLAMP,
+		.mag_filter = FILTER_NEAREST,
+		.min_filter = FILTER_NEAREST,
+		.mip_filter = FILTER_NEAREST,
+	};
 
-	void acquire(uint64_t index, std::vector<GpuSample>& out);  // untimed
-	GpuCommandBuffer* begin();                                  // timed: gpuStartCommandRecording + timestamp
-	void submit();                                              // timed: timestamp + gpuSubmit
-	void submitted();                                           // untimed
-	std::vector<GpuSample> drain();
-
-private:
-	struct Slot {
+	struct FrameSlot {
 		std::unique_ptr<FrameTimer> timer;
 		uint64_t submission = 0;
-		bool pending = false;
 		uint64_t frame = 0;
+		bool pending = false;
 	};
-	void collect(Slot& s, std::vector<GpuSample>& out);
 
-	Context& ctx_;
-	std::array<Slot, kInFlight> slots_;
-	Slot* current_ = nullptr;
-	GpuCommandBuffer* cmd_ = nullptr;
-};
+	/// Per-frame command buffer, submission, and timestamp ring with two frames in flight.
+	struct Frames {
+		static constexpr uint32_t kInFlight = 2;
 
-std::unique_ptr<Test> create_compute(Context& ctx, const std::string& test, const Params& params);
-std::unique_ptr<Test> create_binding_changes(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_create_destroy(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_transfer(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_postprocess(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_pipeline_create(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_sponza(Context& ctx, const Params& params);
-std::unique_ptr<Test> create_bistro(Context& ctx, const Params& params);
+		Context& context;
+		std::array<FrameSlot, kInFlight> slots;
+		FrameSlot* current = nullptr;
+		GpuCommandBuffer* command_buffer = nullptr;
 
-}  // namespace nab::noapi
+		explicit Frames(Context& owner_context);
+		~Frames();
+		Frames(const Frames&) = delete;
+		Frames& operator=(const Frames&) = delete;
+	};
+
+	[[nodiscard]] std::vector<GpuSample> acquire_frame(Frames& frames, uint64_t index);
+	[[nodiscard]] GpuCommandBuffer* begin_frame(Frames& frames);
+	void submit_frame(Frames& frames);
+	void mark_frame_submitted(Frames& frames);
+	[[nodiscard]] std::vector<GpuSample> drain_frames(Frames& frames);
+	void validate_invariants(const Frames& frames);
+
+	[[nodiscard]] std::unique_ptr<Test> create_drawcalls(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_compute(Context& context, const std::string& test, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_binding_changes(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_create_destroy(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_transfer(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_postprocess(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_pipeline_create(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_sponza(Context& context, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_bistro(Context& context, const Params& params);
+
+} // namespace nab::noapi

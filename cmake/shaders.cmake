@@ -1,126 +1,110 @@
-# Offline Slang -> SPIR-V compilation for backends that take precompiled shaders.
-#
-# The options mirror what no-api passes to Slang at runtime (slang_compiler.hpp): the spirv_1_5
-# profile, maximal optimization (-O3), and an inverted Y so clip space matches WebGPU's.
-# Keeping them identical means shader codegen is not a variable between no-api and the baselines.
+# Offline Slang-to-SPIR-V and WGSL compilation matching no-api's runtime Slang options.
+# Uniform profile, -O3 optimization, and Y inversion keep shader codegen identical across frameworks.
 
 set(NAB_SHADER_COMMON_DIR "${CMAKE_CURRENT_LIST_DIR}/../shaders/common")
 get_filename_component(NAB_SHADER_COMMON_DIR "${NAB_SHADER_COMMON_DIR}" ABSOLUTE)
 set(NAB_EMBED_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/embed.cmake")
 
-# nab_slang_spirv(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier> [NO_INVERT_Y])
-#
-# Compiles one entry point to SPIR-V and embeds it in <SYMBOL>.h as
-#   alignas(4) static const unsigned char <SYMBOL>[];
-# NO_INVERT_Y is for frameworks that flip Y themselves with a negative viewport (LightweightVK), where
-# inverting it in the shader as well would turn every image upside down.
+# Compile one Slang entry point to SPIR-V and embed it in `<SYMBOL>.h`.
+# Pass `NO_INVERT_Y` for frameworks that flip Y via a negative viewport.
 function(nab_slang_spirv target)
-	cmake_parse_arguments(A "NO_INVERT_Y" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	cmake_parse_arguments(ARG "NO_INVERT_Y" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
 	set(invert_y -fvk-invert-y)
-	if(A_NO_INVERT_Y)
+	if(ARG_NO_INVERT_Y)
 		set(invert_y "")
 	endif()
-	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
-	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-	set(spv "${out_dir}/${A_SYMBOL}.spv")
-	set(hdr "${out_dir}/${A_SYMBOL}.h")
+	get_filename_component(source_path "${ARG_SOURCE}" ABSOLUTE)
+	set(output_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+	set(spirv_path "${output_directory}/${ARG_SYMBOL}.spv")
+	set(header_path "${output_directory}/${ARG_SYMBOL}.h")
 	file(GLOB common_sources CONFIGURE_DEPENDS "${NAB_SHADER_COMMON_DIR}/*.slang")
 	add_custom_command(
-		OUTPUT "${spv}" "${hdr}"
-		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-		COMMAND "${NAB_SLANGC}" "${src}"
+		OUTPUT "${spirv_path}" "${header_path}"
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_directory}"
+		COMMAND "${NAB_SLANGC}" "${source_path}"
 			-target spirv -profile spirv_1_5 -O3 ${invert_y}
-			-entry "${A_ENTRY}" -stage "${A_STAGE}"
+			-entry "${ARG_ENTRY}" -stage "${ARG_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
-			-warnings-disable 39001  # explicit binding overlap: kernels.slang aliases a slot as two buffer types on purpose
-			-o "${spv}"
-		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spv} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
-		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"
-		COMMENT "slangc ${A_ENTRY} (${A_STAGE}) -> ${A_SYMBOL}.spv"
+			-warnings-disable 39001  # allow intentional binding overlap in kernels.slang
+			-o "${spirv_path}"
+		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spirv_path} -DOUTPUT=${header_path} -DSYMBOL=${ARG_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
+		DEPENDS "${source_path}" ${common_sources} "${NAB_EMBED_SCRIPT}"
+		COMMENT "slangc ${ARG_ENTRY} (${ARG_STAGE}) -> ${ARG_SYMBOL}.spv"
 		VERBATIM
 	)
-	target_sources(${target} PRIVATE "${hdr}")
-	target_include_directories(${target} PRIVATE "${out_dir}")
+	target_sources(${target} PRIVATE "${header_path}")
+	target_include_directories(${target} PRIVATE "${output_directory}")
 endfunction()
 
-# nab_slang_wgsl(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier>)
-#
-# Compiles one entry point to WGSL, the way no-api's WebGPU backend compiles Slang at runtime
-# (profile glsl_450, -O3), and embeds the text in <SYMBOL>.h like nab_embed_text.
+# Compile one Slang entry point to WGSL with `glsl_450` and `-O3`, then embed it in `<SYMBOL>.h`.
 function(nab_slang_wgsl target)
-	cmake_parse_arguments(A "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
-	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
-	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-	set(wgsl "${out_dir}/${A_SYMBOL}.wgsl")
-	set(hdr "${out_dir}/${A_SYMBOL}.h")
+	cmake_parse_arguments(ARG "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	get_filename_component(source_path "${ARG_SOURCE}" ABSOLUTE)
+	set(output_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+	set(wgsl_path "${output_directory}/${ARG_SYMBOL}.wgsl")
+	set(header_path "${output_directory}/${ARG_SYMBOL}.h")
 	file(GLOB common_sources CONFIGURE_DEPENDS "${NAB_SHADER_COMMON_DIR}/*.slang")
 	add_custom_command(
-		OUTPUT "${wgsl}" "${hdr}"
-		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-		COMMAND "${NAB_SLANGC}" "${src}"
+		OUTPUT "${wgsl_path}" "${header_path}"
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_directory}"
+		COMMAND "${NAB_SLANGC}" "${source_path}"
 			-target wgsl -profile glsl_450 -O3
-			-entry "${A_ENTRY}" -stage "${A_STAGE}"
+			-entry "${ARG_ENTRY}" -stage "${ARG_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
 			-warnings-disable 39001
-			-o "${wgsl}"
-		COMMAND "${CMAKE_COMMAND}" -DINPUT=${wgsl} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
-		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"
-		COMMENT "slangc ${A_ENTRY} (${A_STAGE}) -> ${A_SYMBOL}.wgsl"
+			-o "${wgsl_path}"
+		COMMAND "${CMAKE_COMMAND}" -DINPUT=${wgsl_path} -DOUTPUT=${header_path} -DSYMBOL=${ARG_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
+		DEPENDS "${source_path}" ${common_sources} "${NAB_EMBED_SCRIPT}"
+		COMMENT "slangc ${ARG_ENTRY} (${ARG_STAGE}) -> ${ARG_SYMBOL}.wgsl"
 		VERBATIM
 	)
-	target_sources(${target} PRIVATE "${hdr}")
-	target_include_directories(${target} PRIVATE "${out_dir}")
+	target_sources(${target} PRIVATE "${header_path}")
+	target_include_directories(${target} PRIVATE "${output_directory}")
 endfunction()
 
-# nab_slang_spirv_nga(<target> SOURCE <file.slang> ENTRY <entry> STAGE <stage> SYMBOL <identifier>)
-#
-# Compiles one entry point for sebbbi/NoGraphicsAPI's Vulkan 1.4 descriptor-heap ABI
-# (see third_party/NoGraphicsAPI/docs/slang.md), with the same -O3 and Y-inversion as raw Vulkan.
+# Compile one Slang entry point for NoGraphicsAPI's Vulkan 1.4 descriptor-heap ABI with `-O3` and Y inversion.
 function(nab_slang_spirv_nga target)
-	cmake_parse_arguments(A "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
-	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
-	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-	set(spv "${out_dir}/${A_SYMBOL}.spv")
-	set(hdr "${out_dir}/${A_SYMBOL}.h")
+	cmake_parse_arguments(ARG "" "SOURCE;ENTRY;STAGE;SYMBOL" "" ${ARGN})
+	get_filename_component(source_path "${ARG_SOURCE}" ABSOLUTE)
+	set(output_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+	set(spirv_path "${output_directory}/${ARG_SYMBOL}.spv")
+	set(header_path "${output_directory}/${ARG_SYMBOL}.h")
 	file(GLOB common_sources CONFIGURE_DEPENDS "${NAB_SHADER_COMMON_DIR}/*.slang")
 	add_custom_command(
-		OUTPUT "${spv}" "${hdr}"
-		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-		COMMAND "${NAB_SLANGC}" "${src}"
+		OUTPUT "${spirv_path}" "${header_path}"
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_directory}"
+		COMMAND "${NAB_SLANGC}" "${source_path}"
 			-target spirv -profile spirv_1_5 -O3 -emit-spirv-directly
 			-fvk-use-entrypoint-name -fvk-use-c-layout -matrix-layout-row-major
 			-capability spvDescriptorHeapEXT -fvk-invert-y
-			-entry "${A_ENTRY}" -stage "${A_STAGE}"
+			-entry "${ARG_ENTRY}" -stage "${ARG_STAGE}"
 			-I "${NAB_SHADER_COMMON_DIR}"
 			-I "${PROJECT_SOURCE_DIR}/third_party/NoGraphicsAPI/include"
 			-warnings-disable 39001
-			-o "${spv}"
-		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spv} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
-		DEPENDS "${src}" ${common_sources} "${NAB_EMBED_SCRIPT}"
-		COMMENT "slangc (nga) ${A_ENTRY} (${A_STAGE}) -> ${A_SYMBOL}.spv"
+			-o "${spirv_path}"
+		COMMAND "${CMAKE_COMMAND}" -DINPUT=${spirv_path} -DOUTPUT=${header_path} -DSYMBOL=${ARG_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
+		DEPENDS "${source_path}" ${common_sources} "${NAB_EMBED_SCRIPT}"
+		COMMENT "slangc (nga) ${ARG_ENTRY} (${ARG_STAGE}) -> ${ARG_SYMBOL}.spv"
 		VERBATIM
 	)
-	target_sources(${target} PRIVATE "${hdr}")
-	target_include_directories(${target} PRIVATE "${out_dir}")
+	target_sources(${target} PRIVATE "${header_path}")
+	target_include_directories(${target} PRIVATE "${output_directory}")
 endfunction()
 
-# nab_embed_text(<target> SOURCE <file> SYMBOL <identifier>)
-#
-# Embeds a source file as-is (for frameworks that compile shaders at runtime) in <SYMBOL>.h as
-#   alignas(4) static const unsigned char <SYMBOL>[];  -- not null terminated, use sizeof
+# Embed a shader source file verbatim into `<SYMBOL>.h` as a byte array without null termination.
 function(nab_embed_text target)
-	cmake_parse_arguments(A "" "SOURCE;SYMBOL" "" ${ARGN})
-	get_filename_component(src "${A_SOURCE}" ABSOLUTE)
-	set(out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-	set(hdr "${out_dir}/${A_SYMBOL}.h")
+	cmake_parse_arguments(ARG "" "SOURCE;SYMBOL" "" ${ARGN})
+	get_filename_component(source_path "${ARG_SOURCE}" ABSOLUTE)
+	set(output_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+	set(header_path "${output_directory}/${ARG_SYMBOL}.h")
 	add_custom_command(
-		OUTPUT "${hdr}"
-		COMMAND "${CMAKE_COMMAND}" -E make_directory "${out_dir}"
-		COMMAND "${CMAKE_COMMAND}" -DINPUT=${src} -DOUTPUT=${hdr} -DSYMBOL=${A_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
-		DEPENDS "${src}" "${NAB_EMBED_SCRIPT}"
-		COMMENT "embed ${A_SYMBOL}"
+		OUTPUT "${header_path}"
+		COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_directory}"
+		COMMAND "${CMAKE_COMMAND}" -DINPUT=${source_path} -DOUTPUT=${header_path} -DSYMBOL=${ARG_SYMBOL} -P "${NAB_EMBED_SCRIPT}"
+		DEPENDS "${source_path}" "${NAB_EMBED_SCRIPT}"
+		COMMENT "embed ${ARG_SYMBOL}"
 		VERBATIM
 	)
-	target_sources(${target} PRIVATE "${hdr}")
-	target_include_directories(${target} PRIVATE "${out_dir}")
+	target_sources(${target} PRIVATE "${header_path}")
+	target_include_directories(${target} PRIVATE "${output_directory}")
 endfunction()

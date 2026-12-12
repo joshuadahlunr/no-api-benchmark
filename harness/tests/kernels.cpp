@@ -1,117 +1,175 @@
 #include <nab/tests/kernels.h>
 
-#include "../src/verify.h"
+#include "verify.h"
 
 #include <algorithm>
+#include <bit>
 #include <format>
 #include <stdexcept>
 
 namespace nab {
 
-namespace kernels {
+	static void validate_invariants(const kernels::Config& config);
+	static VerifyResult verify_sgemm(const kernels::Config& config, const std::vector<uint32_t>& actual_words);
+	static std::vector<uint32_t> expected_integer_result(const kernels::Config& config);
 
-bool is_kernel(const std::string& test) {
-	return test == kReduce || test == kScan || test == kSort || test == kSgemm;
-}
+	namespace kernels {
 
-Config parse(const std::string& test, const Params& params) {
-	Config c;
-	c.kernel = test;
-	if(test == kReduce) {
-		c.n = (uint32_t)param_range(params, "n", 1 << 20, 1, (int64_t)kReduceTile * 65535);
-		if(ceil_div(c.n, kReduceTile) > 256 * 64)
-			throw std::invalid_argument("reduce: n / kReduceTile partials must fit the final pass");
-	} else if(test == kScan) {
-		c.n = (uint32_t)param_range(params, "n", 1 << 20, 1, (int64_t)kScanBlock * kScanBlock);
-	} else if(test == kSort) {
-		c.n = (uint32_t)param_range(params, "n", 1 << 18, kSortTile, 1 << 24);
-		if(c.n % kSortTile) throw std::invalid_argument("sort: n must be a multiple of 256");
-	} else if(test == kSgemm) {
-		c.n = (uint32_t)param_range(params, "n", 512, kSgemmTile, 4096);
-		if(c.n % kSgemmTile) throw std::invalid_argument("sgemm: n must be a multiple of 16");
-	} else {
-		throw std::invalid_argument("not a kernel test: " + test);
-	}
-	return c;
-}
+		bool is_kernel(const std::string& test) {
+			NAB_ASSERT(!test.empty(), "test name must not be empty");
 
-std::vector<uint32_t> make_input(const Config& c) {
-	std::vector<uint32_t> out(c.n);
-	for(uint32_t i = 0; i < c.n; ++i) {
-		uint32_t h = hash32(i ^ 0x13570000u);
-		// Small values for the sums, so a scan's prefix sums stay meaningful; full 32-bit keys to sort
-		out[i] = c.kernel == kSort ? h : (h & 0xffu);
-	}
-	return out;
-}
+			return test == kReduce || test == kScan || test == kSort || test == kSgemm;
+		}
 
-std::vector<float> make_matrix(const Config& c, uint32_t which) {
-	std::vector<float> out((size_t)c.n * c.n);
-	for(size_t i = 0; i < out.size(); ++i)
-		out[i] = (float)((int)(hash32((uint32_t)i * 2 + which) % 5u) - 2);  // -2..2: sums stay exact
-	return out;
-}
+		Config parse(const std::string& test, const Params& params) {
+			NAB_ASSERT(!test.empty(), "test name must not be empty");
 
-uint32_t result_words(const Config& c) {
-	if(c.kernel == kReduce) return 1;
-	if(c.kernel == kSgemm) return c.n * c.n;
-	return c.n;
-}
-
-}  // namespace kernels
-
-VerifyResult verify_kernel(const std::string& test, const Params& params, const Image& image) {
-	auto c = kernels::parse(test, params);
-	auto got = image_words(image);
-	if(got.size() != kernels::result_words(c))
-		return {false, std::format("result has {} words, expected {}", got.size(), kernels::result_words(c))};
-
-	if(c.kernel == kernels::kSgemm) {
-		// Every 7th row: a full check is n^3 on the CPU, and a wrong kernel is wrong everywhere
-		auto a = kernels::make_matrix(c, 0), b = kernels::make_matrix(c, 1);
-		const uint32_t n = c.n;
-		uint64_t wrong = 0, checked = 0;
-		std::string first;
-		std::vector<float> row(n);
-		for(uint32_t r = 0; r < n; r += 7) {
-			std::fill(row.begin(), row.end(), 0.0f);
-			for(uint32_t k = 0; k < n; ++k) {
-				float av = a[(size_t)r * n + k];
-				const float* brow = &b[(size_t)k * n];
-				for(uint32_t col = 0; col < n; ++col) row[col] += av * brow[col];
+			Config config;
+			config.kernel = test;
+			if (test == kReduce) {
+				config.n = static_cast<uint32_t>(param_range(params, "n", 1 << 20, 1, static_cast<int64_t>(kReduceTile) * 65535));
+				if (ceil_div(config.n, kReduceTile) > 256 * 64) { throw std::invalid_argument("reduce: n / kReduceTile partials must fit the final pass"); }
+			} else if (test == kScan) {
+				config.n = static_cast<uint32_t>(param_range(params, "n", 1 << 20, 1, static_cast<int64_t>(kScanBlock) * kScanBlock));
+			} else if (test == kSort) {
+				config.n = static_cast<uint32_t>(param_range(params, "n", 1 << 18, kSortTile, 1 << 24));
+				if (config.n % kSortTile != 0) { throw std::invalid_argument("sort: n must be a multiple of 256"); }
+			} else if (test == kSgemm) {
+				config.n = static_cast<uint32_t>(param_range(params, "n", 512, kSgemmTile, 4096));
+				if (config.n % kSgemmTile != 0) { throw std::invalid_argument("sgemm: n must be a multiple of 16"); }
+			} else {
+				throw std::invalid_argument("not a kernel test: " + test);
 			}
-			for(uint32_t col = 0; col < n; ++col) {
-				float g;
-				std::memcpy(&g, &got[(size_t)r * n + col], 4);
-				++checked;
-				if(g != row[col] && wrong++ == 0) first = std::format("first at ({}, {}): got {}, expected {}", r, col, g, row[col]);
+
+			validate_invariants(config);
+			return config;
+		}
+
+		std::vector<uint32_t> make_input(const Config& config) {
+			validate_invariants(config);
+
+			std::vector<uint32_t> values(config.n);
+			for (uint32_t i = 0; i < config.n; ++i) {
+				const uint32_t hashed = hash32(i ^ 0x13570000u);
+				// Small values keep prefix sums meaningful while sort uses full 32-bit keys.
+				values[i] = config.kernel == kSort ? hashed : (hashed & 0xffu);
+			}
+
+			NAB_ASSERT(values.size() == config.n, "input length must match configured element count");
+			return values;
+		}
+
+		std::vector<float> make_matrix(const Config& config, uint32_t which) {
+			validate_invariants(config);
+			NAB_ASSERT(config.kernel == kSgemm, "matrix generation applies only to sgemm");
+			NAB_ASSERT(which <= 1, "matrix selector must be 0 or 1");
+
+			std::vector<float> matrix(static_cast<size_t>(config.n) * config.n);
+			for (size_t i = 0; i < matrix.size(); ++i) {
+				const int entry = static_cast<int>(hash32(static_cast<uint32_t>(i) * 2 + which) % 5u) - 2; // -2..2: sums stay exact
+				matrix[i] = static_cast<float>(entry);
+			}
+
+			NAB_ASSERT(matrix.size() == static_cast<size_t>(config.n) * config.n, "matrix size must equal n squared");
+			return matrix;
+		}
+
+		uint32_t result_words(const Config& config) {
+			validate_invariants(config);
+
+			if (config.kernel == kReduce) { return 1; }
+			if (config.kernel == kSgemm) { return config.n * config.n; }
+			return config.n;
+		}
+
+	} // namespace kernels
+
+	VerifyResult verify_kernel(const std::string& test, const Params& params, const Image& image) {
+		NAB_ASSERT(!test.empty(), "test name must not be empty");
+
+		const kernels::Config config = kernels::parse(test, params);
+		const std::vector<uint32_t> actual_words = image_words(image);
+		const uint32_t expected_count = kernels::result_words(config);
+		if (actual_words.size() != expected_count) { return { false, std::format("result has {} words, expected {}", actual_words.size(), expected_count) }; }
+
+		if (config.kernel == kernels::kSgemm) { return verify_sgemm(config, actual_words); }
+
+		const std::vector<uint32_t> expected = expected_integer_result(config);
+		NAB_ASSERT(expected.size() == actual_words.size(), "reference word count must match result word count");
+		uint64_t mismatches = 0;
+		std::string first_mismatch;
+		for (size_t i = 0; i < expected.size(); ++i) {
+			if (actual_words[i] != expected[i]) {
+				if (mismatches == 0) { first_mismatch = std::format("first at {}: got {}, expected {}", i, actual_words[i], expected[i]); }
+				++mismatches;
 			}
 		}
-		if(wrong) return {false, std::format("{} of {} checked elements wrong; {}", wrong, checked, first)};
-		return {true, std::format("{} elements (every 7th row) match", checked)};
+		if (mismatches > 0) { return { false, std::format("{} of {} words wrong; {}", mismatches, expected.size(), first_mismatch) }; }
+		return { true, std::format("all {} words match", expected.size()) };
 	}
 
-	auto input = kernels::make_input(c);
-	std::vector<uint32_t> expected;
-	if(c.kernel == kernels::kReduce) {
-		uint32_t sum = 0;
-		for(uint32_t v: input) sum += v;
-		expected = {sum};
-	} else if(c.kernel == kernels::kScan) {
-		expected.resize(c.n);
-		uint32_t sum = 0;
-		for(uint32_t i = 0; i < c.n; ++i) { expected[i] = sum; sum += input[i]; }
-	} else {
-		expected = input;
+	// --- helpers ---
+
+	static void validate_invariants(const kernels::Config& config) {
+		NAB_ASSERT(kernels::is_kernel(config.kernel), "kernel name must be a known kernel test");
+		NAB_ASSERT(config.n > 0, "kernel element count must be positive");
+	}
+
+	static VerifyResult verify_sgemm(const kernels::Config& config, const std::vector<uint32_t>& actual_words) {
+		validate_invariants(config);
+		NAB_ASSERT(actual_words.size() == static_cast<size_t>(config.n) * config.n, "sgemm word count must equal n squared");
+
+		// Check every 7th row so CPU verification stays fast while catching any kernel error.
+		const std::vector<float> matrix_a = kernels::make_matrix(config, 0);
+		const std::vector<float> matrix_b = kernels::make_matrix(config, 1);
+		const uint32_t dimension = config.n;
+		uint64_t mismatches = 0;
+		uint64_t checked = 0;
+		std::string first_mismatch;
+		std::vector<float> row_values(dimension);
+		for (uint32_t row = 0; row < dimension; row += 7) {
+			std::fill(row_values.begin(), row_values.end(), 0.0f);
+			for (uint32_t k = 0; k < dimension; ++k) {
+				const float a_value = matrix_a[static_cast<size_t>(row) * dimension + k];
+				const float* b_row = &matrix_b[static_cast<size_t>(k) * dimension];
+				for (uint32_t column = 0; column < dimension; ++column) { row_values[column] += a_value * b_row[column]; }
+			}
+			for (uint32_t column = 0; column < dimension; ++column) {
+				const float actual = std::bit_cast<float>(actual_words[static_cast<size_t>(row) * dimension + column]);
+				++checked;
+				if (actual != row_values[column]) {
+					if (mismatches == 0) { first_mismatch = std::format("first at ({}, {}): got {}, expected {}", row, column, actual, row_values[column]); }
+					++mismatches;
+				}
+			}
+		}
+		if (mismatches > 0) { return { false, std::format("{} of {} checked elements wrong; {}", mismatches, checked, first_mismatch) }; }
+		return { true, std::format("{} elements (every 7th row) match", checked) };
+	}
+
+	static std::vector<uint32_t> expected_integer_result(const kernels::Config& config) {
+		validate_invariants(config);
+
+		const std::vector<uint32_t> input = kernels::make_input(config);
+		if (config.kernel == kernels::kReduce) {
+			uint32_t sum = 0;
+			for (const uint32_t value : input) { sum += value; }
+			return { sum };
+		}
+		if (config.kernel == kernels::kScan) {
+			std::vector<uint32_t> expected(config.n);
+			uint32_t sum = 0;
+			for (uint32_t i = 0; i < config.n; ++i) {
+				expected[i] = sum;
+				sum += input[i];
+			}
+			return expected;
+		}
+		std::vector<uint32_t> expected = input;
 		std::sort(expected.begin(), expected.end());
-	}
-	uint64_t wrong = 0;
-	std::string first;
-	for(size_t i = 0; i < expected.size(); ++i)
-		if(got[i] != expected[i] && wrong++ == 0)
-			first = std::format("first at {}: got {}, expected {}", i, got[i], expected[i]);
-	if(wrong) return {false, std::format("{} of {} words wrong; {}", wrong, expected.size(), first)};
-	return {true, std::format("all {} words match", expected.size())};
-}
 
-}  // namespace nab
+		NAB_ASSERT(expected.size() == config.n, "sorted output length must equal input length");
+		return expected;
+	}
+
+} // namespace nab

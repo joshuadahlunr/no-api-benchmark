@@ -1,21 +1,18 @@
 #pragma once
-// Instance, adapter and device creation shared by every backend that runs on WebGPU (raw Dawn,
-// no-api/WebGPU). Like vk_device.h for Vulkan: both rows get the same adapter, limits, features and
-// toggles, so they differ only in what sits between the application and Dawn.
-//
-// The device is what no-api's gpuSetupDefaultWebGPUEXT creates (the adapter's own limits, no-api's
-// optional features where the adapter has them), plus two things only measurement needs:
-//   timestamp-query        required: GPU time comes from timestamp queries
-//   allow_unsafe_apis      lets a timestamp be written on the command encoder, between passes, which
-//                          is where the Vulkan backends write theirs; no-api opens its render pass
-//                          itself, so pass timestampWrites can't be used on both rows alike
-//   timestamp_quantization off, or Dawn rounds every timestamp to a coarse grid
-
-#include <webgpu/webgpu.h>
+/// Instance, adapter, and device creation shared by every backend running on WebGPU (raw Dawn and no-api/WebGPU).
+/// Both backends receive the same adapter, limits, features, and toggles so measurements differ only in API overhead.
+///
+/// The device mirrors no-api's gpuSetupDefaultWebGPUEXT (adapter limits and supported optional features) plus measurement settings:
+/// - timestamp-query (required because GPU time comes from timestamp queries)
+/// - allow_unsafe_apis (allows command-encoder timestamps between passes, matching the Vulkan backends)
+/// - timestamp_quantization disabled (prevents Dawn from rounding timestamps to a coarse grid)
 
 #include <nab/harness.h>
 
+#include <webgpu/webgpu.h>
+
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,67 +21,67 @@
 
 namespace nab::wgpudev {
 
-// Errors Dawn reports outside any call (validation, device loss). The tests fail their run on any
-// of them in readback(), so an invalid frame can't pass verification by accident.
-struct ErrorLog {
-	std::atomic<uint64_t> count{0};
-	std::mutex mutex;
-	std::string first;
-};
+	/// Asynchronous errors reported by Dawn outside direct API calls, such as validation failures or device loss.
+	/// Tests inspect this log in readback() so an invalid frame cannot pass verification.
+	struct ErrorLog {
+		std::atomic<uint64_t> count { 0 };
+		std::mutex mutex;
+		std::string first;
+	};
 
-// In-memory pipeline/shader blob cache for native Dawn (WGPUDawnCacheDeviceDescriptor), matching
-// the cache Chrome attaches to Dawn in the browser. Without it, native Dawn's BlobCache is a no-op
-// and warm pipeline creation recompiles WGSL through Tint on every call.
-struct BlobCache {
-	std::mutex mutex;
-	std::unordered_map<std::string, std::vector<uint8_t>> entries;
-};
+	/// In-memory pipeline and shader blob cache for native Dawn (WGPUDawnCacheDeviceDescriptor).
+	/// Matches Chrome's cache so warm pipeline creation does not recompile WGSL through Tint on every call.
+	struct BlobCache {
+		std::mutex mutex;
+		std::unordered_map<std::string, std::vector<uint8_t>> entries;
+	};
 
-struct Device {
-	WGPUInstance instance = nullptr;
-	WGPUAdapter adapter = nullptr;
-	WGPUDevice device = nullptr;
-	WGPUQueue queue = nullptr;
-	WGPULimits limits{};
-	std::unique_ptr<ErrorLog> errors;
-	std::unique_ptr<BlobCache> cache;
-	DeviceInfo info;
-};
+	struct Device {
+		WGPUInstance instance = nullptr;
+		WGPUAdapter adapter = nullptr;
+		WGPUDevice device = nullptr;
+		WGPUQueue queue = nullptr;
+		WGPULimits limits { };
+		std::unique_ptr<ErrorLog> errors;
+		std::unique_ptr<BlobCache> cache;
+		DeviceInfo info;
+	};
 
-// Dawn on its Vulkan backend, high-performance adapter. options.device, when given, has to match
-// that adapter's name: Dawn's C API offers no way to enumerate and pick among adapters.
-// options.validation turns on the Vulkan validation layer underneath Dawn (Dawn's own WebGPU
-// validation is always on: it is part of the API being measured).
-Device create_device(const BackendOptions& options);
-void destroy_device(Device& device);
+	/// Creates a high-performance WebGPU device on Dawn's native backend or the browser adapter under Emscripten.
+	/// When options.device is non-empty, it must match the chosen adapter name because Dawn's C API cannot enumerate adapters.
+	/// Setting options.validation enables the underlying Vulkan validation layer while WebGPU validation always stays active.
+	[[nodiscard]] Device create_device(const BackendOptions& options);
+	void destroy_device(Device& device);
 
-// Throws if Dawn has reported an error since the device was created
-void check_errors(const Device& device);
+	/// Throws if Dawn has reported any asynchronous error since device creation.
+	void check_errors(const Device& device);
 
-// Blocks until the future completes
-void wait(const Device& device, WGPUFuture future);
+	/// Blocks until the given WebGPU future completes.
+	void wait(const Device& device, WGPUFuture future);
 
-// Two timestamps around one frame's work, written on the command encoder, resolved and copied to a
-// mappable buffer in the same command buffer. One per frame in flight.
-class FrameTimestamps {
-public:
-	explicit FrameTimestamps(const Device& device);
-	~FrameTimestamps();
-	FrameTimestamps(const FrameTimestamps&) = delete;
-	FrameTimestamps& operator=(const FrameTimestamps&) = delete;
+	void validate_invariants(const Device& device);
 
-	void begin(WGPUCommandEncoder encoder);     // before the frame's first pass
-	void end(WGPUCommandEncoder encoder);       // after its last pass: timestamp, resolve, copy
-	void submitted();                           // after the submit: starts mapping the results
-	double read_ns();                           // waits for the mapping, so for the frame's GPU work
+	/// Two GPU timestamps written on the command encoder, resolved, and copied to a mappable buffer per frame.
+	/// Allocate one instance per frame in flight.
+	struct FrameTimestamps {
+		const Device& device;
+		WGPUQuerySet queries = nullptr;
+		WGPUBuffer resolve_buffer = nullptr;
+		WGPUBuffer readback_buffer = nullptr;
+		WGPUFuture map_future { };
+		WGPUMapAsyncStatus map_status = WGPUMapAsyncStatus_Error;
 
-private:
-	const Device& device_;
-	WGPUQuerySet queries_ = nullptr;
-	WGPUBuffer resolve_ = nullptr;
-	WGPUBuffer readback_ = nullptr;
-	WGPUFuture map_{};
-	WGPUMapAsyncStatus map_status_ = WGPUMapAsyncStatus_Error;
-};
+		explicit FrameTimestamps(const Device& owner_device);
+		~FrameTimestamps();
+		FrameTimestamps(const FrameTimestamps&) = delete;
+		FrameTimestamps& operator=(const FrameTimestamps&) = delete;
 
-}  // namespace nab::wgpudev
+		void begin(WGPUCommandEncoder encoder); // before the frame's first pass
+		void end(WGPUCommandEncoder encoder); // after its last pass: timestamp, resolve, copy
+		void submitted(); // after submit: starts mapping the results
+		[[nodiscard]] double read_ns(); // waits for mapping and returns elapsed GPU time
+	};
+
+	void validate_invariants(const FrameTimestamps& timestamps);
+
+} // namespace nab::wgpudev

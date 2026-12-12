@@ -1,5 +1,4 @@
-# Raw WebGPU baseline on Dawn: the same Dawn build no-api's WebGPU backend links, so the two WebGPU
-# rows differ only in what sits between the application and Dawn.
+# Build the raw WebGPU baseline against the same Dawn library that no-api links.
 nab_add_backend(webgpu-dawn
 	backend.cpp
 	compute.cpp

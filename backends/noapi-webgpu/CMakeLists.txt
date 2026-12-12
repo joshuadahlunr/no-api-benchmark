@@ -1,21 +1,18 @@
-# no-api on its WebGPU backend (Dawn). Shaders are Slang source that no-api compiles to WGSL at
-# runtime with the same pinned Slang release the raw Dawn baseline compiles with offline.
+# Build no-api on WebGPU, embedding Slang sources compiled to WGSL at runtime with the pinned Slang release.
 include(${PROJECT_SOURCE_DIR}/backends/noapi/tests.cmake)
 
-# nab_noapi_webgpu_backend(<suffix> <ablations>)
-# Adds nab-noapi-webgpu<suffix>, the backend with no-api's <ablations> applied (see no-api's ablations.h),
-# or as shipped when both are empty.
+# Define nab-noapi-webgpu<suffix> with optional no-api ablations from ablations.h.
 function(nab_noapi_webgpu_backend suffix ablations)
 	set(target nab-noapi-webgpu${suffix})
 	nab_add_backend(noapi-webgpu${suffix} ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/backend.cpp)
 	nab_noapi_tests(${target})
-	# The no-api tests are shared with the other no-api backend; they include noapi_backend.h from here
+	# Expose this directory's noapi_backend.h to the shared no-api tests.
 	target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_FUNCTION_LIST_DIR})
 	target_link_libraries(${target} PRIVATE
 		noapi-webgpu
 		nab-wgpudevice
 	)
-	# no-api's headers want C++26 (<expected>, <print>, #elifdef)
+	# Require C++26 for no-api headers.
 	set_target_properties(${target} PROPERTIES CXX_STANDARD 26)
 	if(ablations)
 		target_compile_definitions(${target} PRIVATE NAB_NOAPI_ABLATIONS=${ablations} NAB_NOAPI_SUFFIX="${suffix}")

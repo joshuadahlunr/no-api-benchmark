@@ -1,7 +1,7 @@
-// LightweightVK compute tests: dispatch_chain and the kernels, run from the shared dispatch list in
-// nab/tests/compute_plan.h. The way lvk's compute samples work: a pipeline per kernel, the buffers as
-// device addresses in a push constant block with the parameters, and Dependencies naming the buffers a
-// dispatch reads where it depends on the dispatch before (lvk turns that into buffer barriers).
+/// LightweightVK compute tests covering dispatch_chain and the kernel workloads from nab/tests/compute_plan.h.
+///
+/// Each kernel compiles into a compute pipeline whose buffers pass as device addresses in a push constant block alongside dispatch parameters.
+/// Barriers between dependent dispatches use explicit compute-to-compute cmdBarrier calls.
 
 #include "tests.h"
 
@@ -10,6 +10,13 @@
 
 #include <kernel_chainDependent.h>
 #include <kernel_chainIndependent.h>
+#include <kernel_gptAttention.h>
+#include <kernel_gptEmbed.h>
+#include <kernel_gptLayerNorm.h>
+#include <kernel_gptLogits.h>
+#include <kernel_gptMatmul.h>
+#include <kernel_gptMatvec.h>
+#include <kernel_pathTrace.h>
 #include <kernel_reduceFinal.h>
 #include <kernel_reducePartial.h>
 #include <kernel_scanAdd.h>
@@ -17,129 +24,214 @@
 #include <kernel_scanBlockInPlace.h>
 #include <kernel_scanSums.h>
 #include <kernel_sgemm.h>
-#include <kernel_pathTrace.h>
-#include <kernel_gptEmbed.h>
-#include <kernel_gptLayerNorm.h>
-#include <kernel_gptMatmul.h>
-#include <kernel_gptMatvec.h>
-#include <kernel_gptAttention.h>
-#include <kernel_gptLogits.h>
 #include <kernel_sortHistogram.h>
 #include <kernel_sortScatter.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace nab::lvkb {
 
-namespace {
+	namespace {
 
-struct Spirv {
-	const unsigned char* data;
-	size_t size;
-};
+		struct SpirvBlob {
+			const unsigned char* data = nullptr;
+			size_t size_bytes = 0;
+		};
 
-Spirv kernel_spirv(compute::Kernel k) {
-	using K = compute::Kernel;
-	switch(k) {
-	case K::ChainDependent: return {kernel_chainDependent, sizeof kernel_chainDependent};
-	case K::ChainIndependent: return {kernel_chainIndependent, sizeof kernel_chainIndependent};
-	case K::ReducePartial: return {kernel_reducePartial, sizeof kernel_reducePartial};
-	case K::ReduceFinal: return {kernel_reduceFinal, sizeof kernel_reduceFinal};
-	case K::ScanBlock: return {kernel_scanBlock, sizeof kernel_scanBlock};
-	case K::ScanBlockInPlace: return {kernel_scanBlockInPlace, sizeof kernel_scanBlockInPlace};
-	case K::ScanSums: return {kernel_scanSums, sizeof kernel_scanSums};
-	case K::ScanAdd: return {kernel_scanAdd, sizeof kernel_scanAdd};
-	case K::SortHistogram: return {kernel_sortHistogram, sizeof kernel_sortHistogram};
-	case K::SortScatter: return {kernel_sortScatter, sizeof kernel_sortScatter};
-	case K::Sgemm: return {kernel_sgemm, sizeof kernel_sgemm};
-	case K::PathTrace: return {kernel_pathTrace, sizeof kernel_pathTrace};
-	case K::GptEmbed: return {kernel_gptEmbed, sizeof kernel_gptEmbed};
-	case K::GptLayerNorm: return {kernel_gptLayerNorm, sizeof kernel_gptLayerNorm};
-	case K::GptMatmul: return {kernel_gptMatmul, sizeof kernel_gptMatmul};
-	case K::GptMatvec: return {kernel_gptMatvec, sizeof kernel_gptMatvec};
-	case K::GptAttention: return {kernel_gptAttention, sizeof kernel_gptAttention};
-	case K::GptLogits: return {kernel_gptLogits, sizeof kernel_gptLogits};
+		struct KernelPush {
+			uint64_t slots[compute::kSlots];
+			uint32_t params[4];
+		};
+		static_assert(sizeof(KernelPush) == 48);
+
+		struct ComputeTest final : Test {
+			Context& context;
+			compute::Plan plan;
+			Frames frames;
+			std::vector<lvk::Holder<lvk::BufferHandle>> buffers;
+			std::array<lvk::Holder<lvk::ShaderModuleHandle>, compute::kKernelCount> modules;
+			std::array<lvk::Holder<lvk::ComputePipelineHandle>, compute::kKernelCount> pipelines;
+			std::vector<KernelPush> pushes;
+
+			ComputeTest(Context& owner_context, const std::string& test, const Params& params);
+
+			FrameResult frame(uint64_t index) override;
+			std::vector<GpuSample> drain() override;
+			nab::Image readback() override;
+		};
+
+	} // namespace
+
+	[[nodiscard]] static SpirvBlob kernel_spirv(compute::Kernel kernel);
+	static void validate_invariants(const ComputeTest& test);
+
+	std::unique_ptr<Test> create_compute(Context& context, const std::string& test, const Params& params) {
+		validate_invariants(context);
+		NAB_ASSERT(!test.empty(), "compute test name must be non-empty");
+
+		std::unique_ptr<Test> created = std::make_unique<ComputeTest>(context, test, params);
+
+		NAB_ASSERT(created != nullptr, "created compute test must be non-null");
+		return created;
 	}
-	throw std::logic_error("unknown kernel");
-}
 
-struct KernelPush {
-	uint64_t slots[compute::kSlots];
-	uint32_t params[4];
-};
+	ComputeTest::ComputeTest(Context& owner_context, const std::string& test, const Params& params) : context(owner_context), plan(compute::plan(test, params)), frames(owner_context) {
+		validate_invariants(context);
+		NAB_ASSERT(!plan.buffers.empty(), "compute plan must declare at least one buffer");
+		NAB_ASSERT(!plan.steps.empty(), "compute plan must declare at least one dispatch step");
 
-class Compute final : public Test {
-public:
-	Compute(Context& ctx, const std::string& test, const Params& params) : ctx_(ctx), plan_(compute::plan(test, params)), frames_(ctx) {
-		for(auto& b: plan_.buffers)
-			buffers_.push_back(ctx_.device_buffer(b.bytes, b.init.empty() ? nullptr : b.init.data()));
-		for(auto k: plan_.kernels) {
-			auto spirv = kernel_spirv(k);
-			modules_[(int)k] = ctx_.shader(spirv.data, spirv.size, lvk::Stage_Comp);
+		for (const compute::Buffer& buffer_spec : plan.buffers) {
+			const void* const initial_data = buffer_spec.init.empty() ? nullptr : buffer_spec.init.data();
+			buffers.push_back(create_device_buffer(context, buffer_spec.bytes, initial_data));
+		}
+		for (const compute::Kernel kernel : plan.kernels) {
+			const SpirvBlob spirv = kernel_spirv(kernel);
+			const auto kernel_index = static_cast<size_t>(kernel);
+			modules[kernel_index] = create_shader(context, spirv.data, spirv.size_bytes, lvk::Stage_Comp);
 			lvk::Result result;
-			pipelines_[(int)k] = ctx_.ctx->createComputePipeline({.smComp = modules_[(int)k]}, &result);
-			check(result, "createComputePipeline");
+			pipelines[kernel_index] = context.lvk_context->createComputePipeline({ .smComp = modules[kernel_index] }, &result);
+			check_result(result, "createComputePipeline");
 		}
-		for(auto& s: plan_.steps) {
-			KernelPush push{};
-			for(uint32_t i = 0; i < compute::kSlots; ++i)
-				if(s.slots[i] >= 0) push.slots[i] = ctx_.ctx->gpuAddress(buffers_[s.slots[i]]);
-			std::copy(s.params.begin(), s.params.end(), push.params);
-			pushes_.push_back(push);
+		pushes.reserve(plan.steps.size());
+		for (const compute::Step& step : plan.steps) {
+			KernelPush push { };
+			for (uint32_t i = 0; i < compute::kSlots; ++i) {
+				const int slot_buffer = step.slots[i];
+				if (slot_buffer >= 0) {
+					NAB_ASSERT(static_cast<size_t>(slot_buffer) < buffers.size(), "step buffer slot index out of range");
+					push.slots[i] = context.lvk_context->gpuAddress(buffers[static_cast<size_t>(slot_buffer)]);
+				}
+			}
+			std::copy(step.params.begin(), step.params.end(), push.params);
+			pushes.push_back(push);
 		}
+
+		validate_invariants(*this);
 	}
 
-	FrameResult frame(uint64_t index) override {
-		FrameResult result;
-		frames_.acquire(index, result.gpu);
-		auto t0 = std::chrono::steady_clock::now();
+	FrameResult ComputeTest::frame(uint64_t index) {
+		validate_invariants(*this);
 
-		auto& cmd = frames_.begin();
-		lvk::ComputePipelineHandle bound;
-		const lvk::Barrier compute_barrier{
+		FrameResult result;
+		if (const std::optional<GpuSample> sample = acquire_frame(frames, index)) { result.gpu.push_back(*sample); }
+		const auto start_time = std::chrono::steady_clock::now();
+
+		lvk::ICommandBuffer& command_buffer = begin_frame(frames);
+		lvk::ComputePipelineHandle bound_pipeline;
+		const lvk::Barrier compute_barrier {
 			.srcStages = lvk::PipelineStageBits_Compute,
 			.srcAccess = lvk::AccessBits_ShaderWrite,
 			.dstStages = lvk::PipelineStageBits_Compute,
 			.dstAccess = lvk::AccessBits_ShaderRead | lvk::AccessBits_ShaderWrite,
 		};
-		for(size_t i = 0; i < plan_.steps.size(); ++i) {
-			const auto& s = plan_.steps[i];
-			if(s.barrier_before || i == 0) cmd.cmdBarrier(compute_barrier);
-			lvk::ComputePipelineHandle p = pipelines_[(int)s.kernel];
-			if(p != bound) {
-				cmd.cmdBindComputePipeline(p);
-				bound = p;
+		for (size_t i = 0; i < plan.steps.size(); ++i) {
+			const compute::Step& step = plan.steps[i];
+			if (step.barrier_before || i == 0) { command_buffer.cmdBarrier(compute_barrier); }
+			const lvk::ComputePipelineHandle pipeline = pipelines[static_cast<size_t>(step.kernel)];
+			if (pipeline != bound_pipeline) {
+				command_buffer.cmdBindComputePipeline(pipeline);
+				bound_pipeline = pipeline;
 			}
-			cmd.cmdPushConstants(pushes_[i]);
-			cmd.cmdDispatch({s.groups_x, s.groups_y, 1});
+			command_buffer.cmdPushConstants(pushes[i]);
+			command_buffer.cmdDispatch({ step.groups_x, step.groups_y, 1 });
 		}
-		frames_.submit();
+		submit_frame(frames);
 
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+
+		NAB_ASSERT(result.cpu_ns >= 0.0, "measured CPU frame time must be non-negative");
+		validate_invariants(*this);
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override { return frames_.drain(); }
+	std::vector<GpuSample> ComputeTest::drain() {
+		validate_invariants(*this);
 
-	nab::Image readback() override {
-		auto bytes = ctx_.read_buffer(buffers_[plan_.result], plan_.result_bytes);
-		return words_image(bytes.data(), bytes.size());
+		std::vector<GpuSample> samples = drain_frames(frames);
+
+		validate_invariants(*this);
+		return samples;
 	}
 
-private:
-	Context& ctx_;
-	compute::Plan plan_;
-	Frames frames_;
-	std::vector<lvk::Holder<lvk::BufferHandle>> buffers_;
-	std::array<lvk::Holder<lvk::ShaderModuleHandle>, compute::kKernelCount> modules_;
-	std::array<lvk::Holder<lvk::ComputePipelineHandle>, compute::kKernelCount> pipelines_;
-	std::vector<KernelPush> pushes_;
-};
+	nab::Image ComputeTest::readback() {
+		validate_invariants(*this);
 
-}  // namespace
+		const std::vector<uint8_t> bytes = read_buffer(context, buffers[static_cast<size_t>(plan.result)], plan.result_bytes);
+		nab::Image image = words_image(bytes.data(), bytes.size());
 
-std::unique_ptr<Test> create_compute(Context& ctx, const std::string& test, const Params& params) {
-	return std::make_unique<Compute>(ctx, test, params);
-}
+		NAB_ASSERT(!image.rgba.empty(), "compute readback image must be non-empty");
+		return image;
+	}
 
-}  // namespace nab::lvkb
+	// --- helpers ---
+
+	static constexpr std::array<SpirvBlob, compute::kKernelCount> kKernelSpirv = { {
+		{ kernel_chainDependent, sizeof(kernel_chainDependent) },
+		{ kernel_chainIndependent, sizeof(kernel_chainIndependent) },
+		{ kernel_reducePartial, sizeof(kernel_reducePartial) },
+		{ kernel_reduceFinal, sizeof(kernel_reduceFinal) },
+		{ kernel_scanBlock, sizeof(kernel_scanBlock) },
+		{ kernel_scanBlockInPlace, sizeof(kernel_scanBlockInPlace) },
+		{ kernel_scanSums, sizeof(kernel_scanSums) },
+		{ kernel_scanAdd, sizeof(kernel_scanAdd) },
+		{ kernel_sortHistogram, sizeof(kernel_sortHistogram) },
+		{ kernel_sortScatter, sizeof(kernel_sortScatter) },
+		{ kernel_sgemm, sizeof(kernel_sgemm) },
+		{ kernel_pathTrace, sizeof(kernel_pathTrace) },
+		{ kernel_gptEmbed, sizeof(kernel_gptEmbed) },
+		{ kernel_gptLayerNorm, sizeof(kernel_gptLayerNorm) },
+		{ kernel_gptMatmul, sizeof(kernel_gptMatmul) },
+		{ kernel_gptMatvec, sizeof(kernel_gptMatvec) },
+		{ kernel_gptAttention, sizeof(kernel_gptAttention) },
+		{ kernel_gptLogits, sizeof(kernel_gptLogits) },
+	} };
+	static_assert(static_cast<size_t>(compute::Kernel::ChainDependent) == 0);
+	static_assert(static_cast<size_t>(compute::Kernel::ChainIndependent) == 1);
+	static_assert(static_cast<size_t>(compute::Kernel::ReducePartial) == 2);
+	static_assert(static_cast<size_t>(compute::Kernel::ReduceFinal) == 3);
+	static_assert(static_cast<size_t>(compute::Kernel::ScanBlock) == 4);
+	static_assert(static_cast<size_t>(compute::Kernel::ScanBlockInPlace) == 5);
+	static_assert(static_cast<size_t>(compute::Kernel::ScanSums) == 6);
+	static_assert(static_cast<size_t>(compute::Kernel::ScanAdd) == 7);
+	static_assert(static_cast<size_t>(compute::Kernel::SortHistogram) == 8);
+	static_assert(static_cast<size_t>(compute::Kernel::SortScatter) == 9);
+	static_assert(static_cast<size_t>(compute::Kernel::Sgemm) == 10);
+	static_assert(static_cast<size_t>(compute::Kernel::PathTrace) == 11);
+	static_assert(static_cast<size_t>(compute::Kernel::GptEmbed) == 12);
+	static_assert(static_cast<size_t>(compute::Kernel::GptLayerNorm) == 13);
+	static_assert(static_cast<size_t>(compute::Kernel::GptMatmul) == 14);
+	static_assert(static_cast<size_t>(compute::Kernel::GptMatvec) == 15);
+	static_assert(static_cast<size_t>(compute::Kernel::GptAttention) == 16);
+	static_assert(static_cast<size_t>(compute::Kernel::GptLogits) == 17);
+	static_assert(kKernelSpirv.size() == compute::kKernelCount);
+
+	static SpirvBlob kernel_spirv(compute::Kernel kernel) {
+		const auto kernel_index = static_cast<size_t>(kernel);
+		if (kernel_index >= kKernelSpirv.size()) { throw std::logic_error("unknown kernel"); }
+		const SpirvBlob blob = kKernelSpirv[kernel_index];
+
+		NAB_ASSERT(blob.data != nullptr, "kernel SPIR-V byte pointer must be non-null");
+		NAB_ASSERT(blob.size_bytes > 0, "kernel SPIR-V byte size must be positive");
+		return blob;
+	}
+
+	static void validate_invariants(const ComputeTest& test) {
+		lvkb::validate_invariants(test.frames);
+		NAB_ASSERT(test.buffers.size() == test.plan.buffers.size(), "allocated buffer count must match plan buffer count");
+		NAB_ASSERT(test.pushes.size() == test.plan.steps.size(), "push constant count must match plan step count");
+		NAB_ASSERT(test.plan.result >= 0, "compute plan result buffer index must be non-negative");
+		NAB_ASSERT(static_cast<size_t>(test.plan.result) < test.buffers.size(), "compute plan result buffer index must be in range");
+		NAB_ASSERT(test.plan.result_bytes > 0, "compute plan readback byte count must be positive");
+		for (const compute::Kernel kernel : test.plan.kernels) { NAB_ASSERT(test.pipelines[static_cast<size_t>(kernel)].valid(), "every kernel referenced by compute plan must have a compiled pipeline"); }
+	}
+
+} // namespace nab::lvkb

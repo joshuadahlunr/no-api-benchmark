@@ -1,84 +1,101 @@
 #pragma once
-// Raw WebGPU (Dawn) baseline: the tests, and the small set of helpers they share. Nothing in here
-// runs inside a measured frame except Frames::begin/submit, which is the per-frame encoder and
-// submission every WebGPU renderer has.
+/// Raw WebGPU (Dawn) baseline test factories and shared helpers.
+/// Only the per-frame encoder and timestamp functions run inside a measured frame.
 
 #include <wgpu_device.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace nab::dawn {
 
-std::unique_ptr<Test> create_drawcalls(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_compute(wgpudev::Device& device, const std::string& test, const Params& params);
-std::unique_ptr<Test> create_binding_changes(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_create_destroy(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_transfer(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_postprocess(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_pipeline_create(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_sponza(wgpudev::Device& device, const Params& params);
-std::unique_ptr<Test> create_bistro(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_drawcalls(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_compute(wgpudev::Device& device, const std::string& test, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_binding_changes(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_create_destroy(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_transfer(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_postprocess(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_pipeline_create(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_sponza(wgpudev::Device& device, const Params& params);
+	[[nodiscard]] std::unique_ptr<Test> create_bistro(wgpudev::Device& device, const Params& params);
 
-template<size_t N>
-WGPUStringView text(const unsigned char (&source)[N]) { return {reinterpret_cast<const char*>(source), N}; }
+	template <size_t Length> [[nodiscard]] inline WGPUStringView wgsl_text(const unsigned char (&source)[Length]) { return { reinterpret_cast<const char*>(source), Length }; }
 
-inline uint64_t align_up(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
+	[[nodiscard]] inline uint64_t align_up(uint64_t value, uint64_t alignment) {
+		NAB_ASSERT(alignment > 0, "alignment must be positive");
 
-// Buffer of `size` (rounded up to 4) with `usage | CopyDst`, filled with wgpuQueueWriteBuffer when data is given
-WGPUBuffer create_buffer(wgpudev::Device& d, uint64_t size, WGPUBufferUsage usage, const void* data = nullptr);
-// Copies the first `size` bytes of a buffer with CopySrc usage to the CPU; waits
-std::vector<uint8_t> read_buffer(wgpudev::Device& d, WGPUBuffer buffer, uint64_t size);
-// Waits until everything submitted so far has finished
-void wait_idle(wgpudev::Device& d);
-// Maps a MapRead buffer and copies `size` bytes out; waits
-void map_read(wgpudev::Device& d, WGPUBuffer buffer, void* out, uint64_t size);
+		const uint64_t aligned = ((value + alignment - 1) / alignment) * alignment;
 
-WGPUShaderModule create_shader(wgpudev::Device& d, WGPUStringView wgsl);
-WGPUSampler create_nearest_sampler(wgpudev::Device& d);
+		NAB_ASSERT(aligned >= value, "aligned value must not shrink");
+		NAB_ASSERT(aligned % alignment == 0, "aligned value must match alignment");
+		return aligned;
+	}
 
-struct Texture {
-	WGPUTexture texture = nullptr;
-	WGPUTextureView view = nullptr;
-	uint32_t width = 0, height = 0;
-};
-Texture create_texture(wgpudev::Device& d, uint32_t width, uint32_t height, WGPUTextureUsage usage);
-void destroy(Texture& t);
-void write_texture(wgpudev::Device& d, const Texture& t, const void* rgba);
-// RGBA8 texture with CopySrc usage to the CPU, rows tightly packed; waits
-nab::Image read_texture(wgpudev::Device& d, const Texture& t);
+	// Creates a buffer sized up to a 4-byte multiple with CopyDst and optional upload.
+	[[nodiscard]] WGPUBuffer create_buffer(wgpudev::Device& device, uint64_t size_bytes, WGPUBufferUsage usage, const void* initial_data = nullptr);
 
-// One RGBA8 render pass into `view`, cleared to transparent black
-WGPURenderPassEncoder begin_pass(WGPUCommandEncoder encoder, WGPUTextureView view);
+	// Copies the leading bytes of a CopySrc buffer back to the CPU and waits.
+	[[nodiscard]] std::vector<uint8_t> read_buffer(wgpudev::Device& device, WGPUBuffer buffer, uint64_t size_bytes);
 
-// The per-frame boilerplate: an encoder per frame and timestamps per frame in flight (drawcalls.cpp's scheme)
-class Frames {
-public:
-	static constexpr uint32_t kInFlight = 2;
+	// Blocks until all previously submitted queue work has completed.
+	void wait_idle(wgpudev::Device& device);
 
-	explicit Frames(wgpudev::Device& d);
-	~Frames();
-	Frames(const Frames&) = delete;
-	Frames& operator=(const Frames&) = delete;
+	// Maps a MapRead buffer, copies its bytes into destination, and unmaps it.
+	void map_read(wgpudev::Device& device, WGPUBuffer buffer, void* destination, uint64_t size_bytes);
 
-	void acquire(uint64_t index, std::vector<GpuSample>& out);  // untimed: collects the slot's last frame
-	WGPUCommandEncoder begin();                                 // timed: new encoder, first timestamp
-	void submit();                                              // timed: timestamps, finish, submit
-	void submitted();                                           // untimed: starts mapping the timestamps
-	std::vector<GpuSample> drain();
+	[[nodiscard]] WGPUShaderModule create_shader(wgpudev::Device& device, WGPUStringView code);
+	[[nodiscard]] WGPUSampler create_nearest_sampler(wgpudev::Device& device);
 
-private:
-	struct Slot {
-		std::unique_ptr<wgpudev::FrameTimestamps> timestamps;
-		bool pending = false;
-		uint64_t frame = 0;
+	struct Texture {
+		WGPUTexture texture = nullptr;
+		WGPUTextureView view = nullptr;
+		uint32_t width = 0;
+		uint32_t height = 0;
 	};
-	wgpudev::Device& dev_;
-	std::array<Slot, kInFlight> slots_;
-	Slot* current_ = nullptr;
-	WGPUCommandEncoder encoder_ = nullptr;
-};
 
-}  // namespace nab::dawn
+	void validate_invariants(const Texture& texture);
+	[[nodiscard]] Texture create_texture(wgpudev::Device& device, uint32_t width, uint32_t height, WGPUTextureUsage usage);
+	void destroy_texture(Texture& texture);
+	void write_texture(wgpudev::Device& device, const Texture& texture, const void* rgba);
+	// Reads an RGBA8 CopySrc texture back to tightly packed CPU rows and waits.
+	[[nodiscard]] nab::Image read_texture(wgpudev::Device& device, const Texture& texture);
+
+	// Begins a single RGBA8 render pass cleared to transparent black.
+	[[nodiscard]] WGPURenderPassEncoder begin_pass(WGPUCommandEncoder encoder, WGPUTextureView color_view);
+
+	struct FrameSlot {
+		std::unique_ptr<wgpudev::FrameTimestamps> timestamps;
+		uint64_t frame_index = 0;
+		bool pending = false;
+	};
+
+	/// Per-frame encoder and timestamp ring across two frames in flight.
+	/// Only begin_frame and submit_frame run inside the timed CPU window.
+	struct Frames {
+		static constexpr uint32_t kInFlight = 2;
+
+		wgpudev::Device* device = nullptr;
+		std::array<FrameSlot, kInFlight> slots { };
+		FrameSlot* current = nullptr;
+		WGPUCommandEncoder encoder = nullptr;
+	};
+
+	void validate_invariants(const Frames& frames);
+	[[nodiscard]] Frames create_frames(wgpudev::Device& device);
+	void destroy_frames(Frames& frames);
+	// Untimed: selects the next slot and returns its completed GPU timestamp if pending.
+	[[nodiscard]] std::optional<GpuSample> acquire_frame(Frames& frames, uint64_t frame_index);
+	// Timed: creates a fresh command encoder and writes the opening GPU timestamp.
+	[[nodiscard]] WGPUCommandEncoder begin_frame(Frames& frames);
+	// Timed: writes the closing timestamp, finishes the encoder, and submits the commands.
+	void submit_frame(Frames& frames);
+	// Untimed: starts asynchronous mapping of the submitted slot's timestamp buffer.
+	void mark_frame_submitted(Frames& frames);
+	[[nodiscard]] std::vector<GpuSample> drain_frames(Frames& frames);
+
+} // namespace nab::dawn

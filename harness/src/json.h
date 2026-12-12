@@ -1,5 +1,7 @@
 #pragma once
-// Minimal streaming JSON writer; just enough for the results format.
+// Minimal streaming JSON writer for the benchmark results format.
+
+#include <nab/assert.h>
 
 #include <cmath>
 #include <cstdint>
@@ -10,78 +12,211 @@
 
 namespace nab {
 
-class JsonWriter {
-public:
-	JsonWriter& begin_object() { value_prefix(); out_ += '{'; first_.push_back(true); return *this; }
-	JsonWriter& end_object() { first_.pop_back(); out_ += '}'; return *this; }
-	JsonWriter& begin_array() { value_prefix(); out_ += '['; first_.push_back(true); return *this; }
-	JsonWriter& end_array() { first_.pop_back(); out_ += ']'; return *this; }
+	enum class JsonContainer {
+		OBJECT,
+		ARRAY,
+	};
 
-	JsonWriter& key(std::string_view k) {
-		if(!first_.back()) out_ += ',';
-		first_.back() = false;
-		string(k);
-		out_ += ':';
-		after_key_ = true;
-		return *this;
-	}
+	struct JsonScope {
+		JsonContainer kind = JsonContainer::OBJECT;
+		bool first = true;
+	};
 
-	JsonWriter& value(std::string_view s) { value_prefix(); string(s); return *this; }
-	JsonWriter& value(const char* s) { return value(std::string_view(s)); }
-	JsonWriter& value(const std::string& s) { return value(std::string_view(s)); }
-	JsonWriter& value(bool b) { value_prefix(); out_ += b ? "true" : "false"; return *this; }
-	JsonWriter& value(int64_t i) { value_prefix(); out_ += std::to_string(i); return *this; }
-	JsonWriter& value(uint64_t i) { value_prefix(); out_ += std::to_string(i); return *this; }
-	JsonWriter& value(int i) { return value((int64_t)i); }
-	JsonWriter& value(uint32_t i) { return value((uint64_t)i); }
-	JsonWriter& value(double d) {
-		value_prefix();
-		if(std::isfinite(d)) out_ += std::format("{}", d);
-		else out_ += "null";
-		return *this;
-	}
-	JsonWriter& null() { value_prefix(); out_ += "null"; return *this; }
+	struct JsonWriter {
+		std::string output;
+		std::vector<JsonScope> scopes;
+		bool after_key = false;
+	};
 
-	template<typename T> JsonWriter& field(std::string_view k, const T& v) { key(k); return value(v); }
-
-	JsonWriter& array(std::string_view k, const std::vector<double>& values) {
-		key(k);
-		begin_array();
-		for(double v: values) value(v);
-		return end_array();
-	}
-
-	const std::string& str() const { return out_; }
-
-private:
-	void value_prefix() {
-		if(after_key_) { after_key_ = false; return; }
-		if(!first_.empty()) {
-			if(!first_.back()) out_ += ',';
-			first_.back() = false;
+	inline void validate_invariants(const JsonWriter& writer) {
+		if (writer.after_key) {
+			NAB_ASSERT(!writer.scopes.empty(), "pending key requires an enclosing JSON object");
+			NAB_ASSERT(writer.scopes.back().kind == JsonContainer::OBJECT, "pending key is only valid inside a JSON object");
+			NAB_ASSERT(!writer.scopes.back().first, "object scope must not be marked first after emitting a key");
 		}
 	}
 
-	void string(std::string_view s) {
-		out_ += '"';
-		for(char c: s) {
-			switch(c) {
-			case '"': out_ += "\\\""; break;
-			case '\\': out_ += "\\\\"; break;
-			case '\n': out_ += "\\n"; break;
-			case '\r': out_ += "\\r"; break;
-			case '\t': out_ += "\\t"; break;
-			default:
-				if((unsigned char)c < 0x20) out_ += std::format("\\u{:04x}", (unsigned)c);
-				else out_ += c;
+	inline void json_value_prefix(JsonWriter& writer) {
+		validate_invariants(writer);
+
+		if (writer.after_key) {
+			writer.after_key = false;
+			return;
+		}
+		if (!writer.scopes.empty()) {
+			NAB_ASSERT(writer.scopes.back().kind == JsonContainer::ARRAY, "object values require a preceding key");
+
+			if (!writer.scopes.back().first) { writer.output += ','; }
+			writer.scopes.back().first = false;
+		}
+	}
+
+	inline void json_append_string(JsonWriter& writer, std::string_view text) {
+		validate_invariants(writer);
+
+		writer.output += '"';
+		for (const char ch : text) {
+			// clang-format off
+			switch (ch) {
+			break; case '"':  writer.output += "\\\"";
+			break; case '\\': writer.output += "\\\\";
+			break; case '\n': writer.output += "\\n";
+			break; case '\r': writer.output += "\\r";
+			break; case '\t': writer.output += "\\t";
+			break; default: {
+				const auto byte = static_cast<unsigned char>(ch);
+				if (byte < 0x20) {
+					writer.output += std::format("\\u{:04x}", static_cast<unsigned int>(byte));
+				} else {
+					writer.output += ch;
+				}
 			}
+			}
+			// clang-format on
 		}
-		out_ += '"';
+		writer.output += '"';
 	}
 
-	std::string out_;
-	std::vector<bool> first_;
-	bool after_key_ = false;
-};
+	inline void json_begin_object(JsonWriter& writer) {
+		validate_invariants(writer);
 
-}  // namespace nab
+		json_value_prefix(writer);
+		writer.output += '{';
+		writer.scopes.push_back({ JsonContainer::OBJECT, true });
+
+		validate_invariants(writer);
+	}
+
+	inline void json_end_object(JsonWriter& writer) {
+		validate_invariants(writer);
+		NAB_ASSERT(!writer.scopes.empty(), "cannot close object without an open scope");
+		NAB_ASSERT(writer.scopes.back().kind == JsonContainer::OBJECT, "closing brace must match an open object");
+		NAB_ASSERT(!writer.after_key, "object cannot close immediately after a key");
+
+		writer.scopes.pop_back();
+		writer.output += '}';
+
+		validate_invariants(writer);
+	}
+
+	inline void json_begin_array(JsonWriter& writer) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		writer.output += '[';
+		writer.scopes.push_back({ JsonContainer::ARRAY, true });
+
+		validate_invariants(writer);
+	}
+
+	inline void json_end_array(JsonWriter& writer) {
+		validate_invariants(writer);
+		NAB_ASSERT(!writer.scopes.empty(), "cannot close array without an open scope");
+		NAB_ASSERT(writer.scopes.back().kind == JsonContainer::ARRAY, "closing bracket must match an open array");
+		NAB_ASSERT(!writer.after_key, "array cannot close while expecting a field value");
+
+		writer.scopes.pop_back();
+		writer.output += ']';
+
+		validate_invariants(writer);
+	}
+
+	inline void json_key(JsonWriter& writer, std::string_view key) {
+		validate_invariants(writer);
+		NAB_ASSERT(!writer.scopes.empty(), "JSON key requires an enclosing object");
+		NAB_ASSERT(writer.scopes.back().kind == JsonContainer::OBJECT, "JSON key is only valid inside an object");
+		NAB_ASSERT(!writer.after_key, "cannot emit consecutive JSON keys without a value");
+
+		if (!writer.scopes.back().first) { writer.output += ','; }
+		writer.scopes.back().first = false;
+		json_append_string(writer, key);
+		writer.output += ':';
+		writer.after_key = true;
+
+		validate_invariants(writer);
+	}
+
+	inline void json_value(JsonWriter& writer, std::string_view text) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		json_append_string(writer, text);
+
+		validate_invariants(writer);
+	}
+
+	inline void json_value(JsonWriter& writer, const char* text) {
+		NAB_ASSERT(text != nullptr, "JSON string pointer must be non-null");
+
+		json_value(writer, std::string_view(text));
+	}
+
+	inline void json_value(JsonWriter& writer, const std::string& text) { json_value(writer, std::string_view(text)); }
+
+	// wrapper: JSON boolean value overload required by template json_field.
+	inline void json_value(JsonWriter& writer, bool boolean_value) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		writer.output += boolean_value ? "true" : "false";
+
+		validate_invariants(writer);
+	}
+
+	inline void json_value(JsonWriter& writer, int64_t number) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		writer.output += std::to_string(number);
+
+		validate_invariants(writer);
+	}
+
+	inline void json_value(JsonWriter& writer, uint64_t number) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		writer.output += std::to_string(number);
+
+		validate_invariants(writer);
+	}
+
+	inline void json_value(JsonWriter& writer, int number) { json_value(writer, static_cast<int64_t>(number)); }
+
+	inline void json_value(JsonWriter& writer, uint32_t number) { json_value(writer, static_cast<uint64_t>(number)); }
+
+	inline void json_value(JsonWriter& writer, double number) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		if (std::isfinite(number)) {
+			writer.output += std::format("{}", number);
+		} else {
+			writer.output += "null";
+		}
+
+		validate_invariants(writer);
+	}
+
+	inline void json_null(JsonWriter& writer) {
+		validate_invariants(writer);
+
+		json_value_prefix(writer);
+		writer.output += "null";
+
+		validate_invariants(writer);
+	}
+
+	template <typename Value> inline void json_field(JsonWriter& writer, std::string_view key, const Value& value) {
+		json_key(writer, key);
+		json_value(writer, value);
+	}
+
+	inline void json_array(JsonWriter& writer, std::string_view key, const std::vector<double>& values) {
+		json_key(writer, key);
+		json_begin_array(writer);
+		for (const double entry : values) { json_value(writer, entry); }
+		json_end_array(writer);
+	}
+
+} // namespace nab

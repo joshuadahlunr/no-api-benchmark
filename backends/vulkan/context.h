@@ -1,111 +1,99 @@
 #pragma once
-// Raw Vulkan baseline: device setup and the small set of helpers the tests share.
-//
-// Setup mirrors no-api's (vk-bootstrap for instance and device, volk with device-level function
-// pointers, VMA for memory) so differences in the measured loops come from the APIs, not from
-// how the device was created. Nothing in here runs inside a measured frame.
-
-#include <volk.h>
-#include <vk_mem_alloc.h>
-
-#include <nab/harness.h>
+/// Raw Vulkan baseline: device setup and shared resource helpers used across Vulkan tests.
+///
+/// Setup mirrors no-api's (vk-bootstrap for instance and device, volk with device-level function pointers, VMA for memory) so measured differences come from the APIs rather than device creation.
+/// Nothing declared here runs inside a measured frame except buffer_address when queried at setup.
 
 #include "../common/vk_device.h"
+#include <nab/harness.h>
+
+#include <vk_mem_alloc.h>
+#include <volk.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace nab::vk {
 
-[[noreturn]] void fail(VkResult result, const char* what);
+	[[noreturn]] void fail(VkResult result, const char* operation);
 
-#define NAB_VK(expr)                                                \
-	do {                                                            \
-		VkResult nab_vk_result_ = (expr);                           \
-		if(nab_vk_result_ != VK_SUCCESS) ::nab::vk::fail(nab_vk_result_, #expr); \
-	} while(0)
+#define NAB_VK(expr) \
+	do { \
+		const VkResult nab_vk_result_ = (expr); \
+		if (nab_vk_result_ != VK_SUCCESS) { ::nab::vk::fail(nab_vk_result_, #expr); } \
+	} while (false)
 
-struct Buffer {
-	VkBuffer buffer = VK_NULL_HANDLE;
-	VmaAllocation allocation = nullptr;
-	void* mapped = nullptr;
-	VkDeviceSize size = 0;
-};
+	struct Buffer {
+		VkBuffer buffer = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+		void* mapped = nullptr;
+		VkDeviceSize size_bytes = 0;
+	};
 
-struct Image {
-	VkImage image = VK_NULL_HANDLE;
-	VmaAllocation allocation = nullptr;
-	VkImageView view = VK_NULL_HANDLE;
-	VkFormat format = VK_FORMAT_UNDEFINED;
-	uint32_t width = 0, height = 0;
-};
+	struct Image {
+		VkImage image = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+		VkImageView view = VK_NULL_HANDLE;
+		VkFormat format = VK_FORMAT_UNDEFINED;
+		uint32_t width = 0;
+		uint32_t height = 0;
+	};
 
-class Context {
-public:
-	explicit Context(const BackendOptions& options);
-	~Context();
-	Context(const Context&) = delete;
-	Context& operator=(const Context&) = delete;
+	struct Context {
+		vkdev::Device device_state;
+		DeviceInfo info;
+		VkPhysicalDeviceProperties properties { };
+		VkPhysicalDeviceFeatures features { }; // enabled subset rather than full device capabilities
+		VkInstance instance = VK_NULL_HANDLE;
+		VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+		VkDevice device = VK_NULL_HANDLE;
+		VkQueue queue = VK_NULL_HANDLE;
+		VmaAllocator allocator = nullptr;
+		VkCommandPool one_shot_pool = VK_NULL_HANDLE;
+		VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+		double timestamp_period_ns = 1.0;
+		uint64_t timestamp_mask = ~0ull;
+		uint32_t queue_family = 0;
+	};
 
-	VkInstance instance = VK_NULL_HANDLE;
-	VkPhysicalDevice physical_device = VK_NULL_HANDLE;
-	VkDevice device = VK_NULL_HANDLE;
-	VkQueue queue = VK_NULL_HANDLE;
-	uint32_t queue_family = 0;
-	VmaAllocator allocator = nullptr;
-	VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+	[[nodiscard]] Context create_context(const BackendOptions& options);
+	void destroy_context(Context& context);
+	void validate_invariants(const Context& context);
+	void validate_invariants(const Buffer& buffer);
+	void validate_invariants(const Image& image);
 
-	VkPhysicalDeviceProperties properties{};
-	VkPhysicalDeviceFeatures features{};  // what was enabled, not everything the device has
-	double timestamp_period_ns = 1.0;
-	uint64_t timestamp_mask = ~0ull;
+	// Creates a device-local buffer populated through a staging copy and waits for completion.
+	[[nodiscard]] Buffer upload_buffer(Context& context, const void* data, VkDeviceSize size_bytes, VkBufferUsageFlags usage);
+	// Creates a persistently mapped host-visible buffer written by the GPU and read by the CPU.
+	[[nodiscard]] Buffer readback_buffer(Context& context, VkDeviceSize size_bytes);
+	// Creates an uninitialized device-local buffer.
+	[[nodiscard]] Buffer device_buffer(Context& context, VkDeviceSize size_bytes, VkBufferUsageFlags usage);
+	// Creates a persistently mapped host-visible buffer for sequential CPU writes to the GPU.
+	[[nodiscard]] Buffer staging_buffer(Context& context, VkDeviceSize size_bytes);
+	// Copies the first size_bytes of a TRANSFER_SRC buffer to CPU memory and waits.
+	[[nodiscard]] std::vector<uint8_t> read_buffer(Context& context, const Buffer& buffer, VkDeviceSize size_bytes);
+	void destroy_buffer(Context& context, Buffer& buffer);
+	// Returns a buffer's GPU device address; requires VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT on nab-vulkan-1.4.
+	[[nodiscard]] VkDeviceAddress buffer_address(const Context& context, const Buffer& buffer);
 
-	DeviceInfo info;
+	[[nodiscard]] Image create_render_target(Context& context, uint32_t width, uint32_t height, VkFormat format);
+	// Creates a 2D optimal-tiling image and color view with the requested usage flags.
+	[[nodiscard]] Image create_image(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
+	// Uploads RGBA8 texels to a TRANSFER_DST image via staging, leaving it in final_layout.
+	void upload_image(Context& context, const Image& image, const void* rgba, VkImageLayout final_layout);
+	// Copies an RGBA8 TRANSFER_SRC image from layout into tightly packed CPU pixels.
+	[[nodiscard]] nab::Image read_image(Context& context, const Image& image, VkImageLayout layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+	[[nodiscard]] VkSampler create_nearest_sampler(Context& context);
+	void destroy_image(Context& context, Image& image);
 
-	// Device-local buffer filled through a staging copy; waits for the copy to finish
-	Buffer upload_buffer(const void* data, VkDeviceSize size, VkBufferUsageFlags usage);
-	// Host-visible, persistently mapped buffer the GPU writes and the CPU reads
-	Buffer readback_buffer(VkDeviceSize size);
-	// Uninitialized device-local buffer
-	Buffer device_buffer(VkDeviceSize size, VkBufferUsageFlags usage);
-	// Host-visible, persistently mapped buffer the CPU writes sequentially and the GPU reads (staging)
-	Buffer staging_buffer(VkDeviceSize size);
-	// Copies the first `size` bytes of a buffer (with TRANSFER_SRC usage) to the CPU; waits for the GPU
-	std::vector<uint8_t> read_buffer(const Buffer& buffer, VkDeviceSize size);
-	void destroy(Buffer& buffer);
-	// A buffer's device address; the buffer needs VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, which only
-	// nab-vulkan-1.4 enables (NAB_VK14)
-	VkDeviceAddress address(const Buffer& buffer) const;
+	[[nodiscard]] VkShaderModule create_shader(const Context& context, const unsigned char* spirv, size_t size_bytes);
+	/// Creates a compute pipeline from one SPIR-V module using entry point "main".
+	/// Optionally supplies one 32-bit specialization constant at constant_id 0.
+	[[nodiscard]] VkPipeline create_compute_pipeline(const Context& context, VkPipelineLayout layout, const unsigned char* spirv, size_t size_bytes, const uint32_t* specialization = nullptr);
 
-	Image create_render_target(uint32_t width, uint32_t height, VkFormat format);
-	// 2D image with a view, any usage
-	Image create_image(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
-	// Fills an RGBA8 image (with TRANSFER_DST usage) through a staging copy and leaves it in
-	// `final_layout`; waits for the copy
-	void upload_image(const Image& image, const void* rgba, VkImageLayout final_layout);
-	// Copies an RGBA8 image currently in `layout` (with TRANSFER_SRC usage) to the CPU
-	nab::Image read_image(const Image& image, VkImageLayout layout);
-	VkSampler create_nearest_sampler();
-	void destroy(Image& image);
+	// Records, submits, and waits on a one-shot primary command buffer.
+	void submit_and_wait(Context& context, const std::function<void(VkCommandBuffer)>& record);
 
-	// Copies a render target (in COLOR_ATTACHMENT_OPTIMAL) to tightly packed RGBA8 on the CPU
-	nab::Image read_image(const Image& image);
-
-	VkShaderModule create_shader(const unsigned char* spirv, size_t size);
-	// A compute pipeline from one SPIR-V module (entry point "main", as slangc names it), optionally
-	// with one 32-bit specialization constant at constant_id 0
-	VkPipeline create_compute_pipeline(VkPipelineLayout layout, const unsigned char* spirv, size_t size,
-		const uint32_t* specialization = nullptr);
-
-	// Records, submits and waits for a one-off command buffer
-	void submit_and_wait(const std::function<void(VkCommandBuffer)>& record);
-
-private:
-	vkdev::Device device_;
-	VkCommandPool one_shot_pool_ = VK_NULL_HANDLE;
-};
-
-}  // namespace nab::vk
+} // namespace nab::vk

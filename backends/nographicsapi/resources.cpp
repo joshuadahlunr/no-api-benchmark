@@ -1,213 +1,355 @@
-// NoGraphicsAPI create_destroy and transfer.
-//
-// create_destroy: the application-side suballocation NoGraphicsAPI leaves memory to, through its
-// utility library (as VMA is for raw Vulkan): a buffer is a HeapAllocator range of one gpu_only heap;
-// a texture is placed by a TextureAllocator in one TextureHeap (create_texture) with its sampled
-// descriptor written to a heap slot (what sampling it takes), then freed (destroy_texture). The heaps
-// are made once at setup. Nothing is submitted.
-// transfer: symmetric reusable staging heap (cpu_visible for upload, readback for readback) +
-// copy_memory + single barrier + wait, avoiding UploadQueue's extra pre-copy all_commands barrier and
-// semaphore queries (falling back to UploadQueue only when bytes exceeds 64 MiB).
+/// NoGraphicsAPI create_destroy and transfer benchmarks.
+///
+/// create_destroy measures application-side suballocation through NoGraphicsAPIUtility allocators over pre-allocated gpu_only and texture heaps, matching VMA on raw Vulkan without submitting commands.
+/// transfer uses a reusable staging heap with copy_memory, a single barrier, and a timeline wait to avoid UploadQueue's extra all_commands barrier, falling back to UploadQueue only above 64 MiB.
 
 #include "tests.h"
-
-#include <NoGraphicsAPIUtility/heap_allocator.hpp>
-#include <NoGraphicsAPIUtility/texture_allocator.hpp>
-#include <NoGraphicsAPIUtility/upload_queue.hpp>
 
 #include <nab/tests/common.h>
 #include <nab/tests/create_destroy.h>
 #include <nab/tests/transfer.h>
 
+#include <NoGraphicsAPIUtility/heap_allocator.hpp>
+#include <NoGraphicsAPIUtility/texture_allocator.hpp>
+#include <NoGraphicsAPIUtility/upload_queue.hpp>
+
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace nab::nga {
 
-namespace {
+	static constexpr uint64_t kDirectUploadMaxBytes = 64ull << 20;
 
-class CreateDestroy final : public Test {
-public:
-	CreateDestroy(Context& ctx, const Params& params) : ctx_(ctx), cfg_(create_destroy::parse(params)) {
-		allocations_.resize(cfg_.count);
-		textures_.resize(cfg_.count);
-		desc_ = {.extent = {cfg_.edge, cfg_.edge, 1}, .format = gpu::Format::rgba8_unorm,
-			.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_source | gpu::TextureUsage::transfer_destination};
-		// One heap each, room for every resource of a frame twice over, suballocated by the utility allocators
-		if(cfg_.texture) {
-			slot_ = ctx_.texture_slots.allocate(cfg_.count);
-			const uint64_t align = gpu::get_device_caps(ctx_.device).texture_heap_alignment;
-			const gpu::SizeAlign sa = gpu::get_texture_size_align(ctx_.device, desc_);
-			if(!sa.size) fail("get_texture_size_align");
-			const uint64_t size = (sa.size + align - 1) / align * align;
-			texture_heap_ = gpu::create_texture_heap(ctx_.device, 2 * cfg_.count * size);
-			if(!texture_heap_.owner) fail("create_texture_heap");
-			texture_allocator_ = std::make_unique<gpu::TextureAllocator>(ctx_.device, texture_heap_, cfg_.count);
+	struct CreateDestroy final : Test {
+		Context& context;
+		create_destroy::Config config { };
+		gpu::TextureDesc texture_descriptor { };
+		gpu::GpuHeap buffer_heap { };
+		gpu::TextureHeap texture_heap { };
+		std::unique_ptr<gpu::HeapAllocator> buffer_allocator;
+		std::unique_ptr<gpu::TextureAllocator> texture_allocator;
+		std::vector<gpu::HeapAllocation<gpu::byte>> allocations;
+		std::vector<gpu::PlacedTexture> textures;
+		uint32_t texture_slot = 0;
+		uint32_t texture_slot_count = 0;
+
+		explicit CreateDestroy(Context& owner_context) : context(owner_context) { }
+		~CreateDestroy() override;
+		FrameResult frame(uint64_t index) override;
+		std::vector<GpuSample> drain() override;
+		nab::Image readback() override;
+	};
+
+	struct Transfer final : Test {
+		Context& context;
+		transfer::Config config { };
+		std::vector<uint32_t> host_words;
+		HeapPool gpu_pool { };
+		gpu::GpuRange device_range { };
+		std::unique_ptr<gpu::UploadQueue> upload_queue;
+		gpu::GpuHeap staging_heap { };
+		gpu::CommandPool* command_pool = nullptr;
+
+		explicit Transfer(Context& owner_context) : context(owner_context) { }
+		~Transfer() override;
+		FrameResult frame(uint64_t index) override;
+		std::vector<GpuSample> drain() override;
+		nab::Image readback() override;
+	};
+
+	static void destroy_create_destroy(CreateDestroy& state);
+	static void validate_invariants(const CreateDestroy& state);
+	static void setup_create_destroy_textures(CreateDestroy& state);
+	static void setup_create_destroy_buffers(CreateDestroy& state);
+	static void destroy_transfer(Transfer& state);
+	static void validate_invariants(const Transfer& state);
+	static void record_direct_upload(Transfer& state);
+	static void record_direct_readback(Transfer& state);
+
+	std::unique_ptr<Test> create_create_destroy(Context& context, const Params& params) {
+		validate_invariants(context);
+
+		auto test = std::make_unique<CreateDestroy>(context);
+		test->config = create_destroy::parse(params);
+		test->allocations.resize(test->config.count);
+		test->textures.resize(test->config.count);
+		test->texture_descriptor = {
+			.extent = { test->config.edge, test->config.edge, 1 },
+			.format = gpu::Format::rgba8_unorm,
+			.usage = gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_source | gpu::TextureUsage::transfer_destination,
+		};
+		// Reserve one heap with room for twice a frame's resources, suballocated by utility allocators.
+		if (test->config.texture) {
+			setup_create_destroy_textures(*test);
 		} else {
-			heap_ = gpu::create_gpu_heap(ctx_.device, 2 * cfg_.count * cfg_.bytes, gpu::MemoryType::gpu_only);
-			if(!heap_.owner) fail("create_gpu_heap");
-			allocator_ = std::make_unique<gpu::HeapAllocator>(heap_.range, cfg_.count);
+			setup_create_destroy_buffers(*test);
 		}
 		check_errors("create_destroy setup");
+
+		validate_invariants(*test);
+		return test;
 	}
 
-	~CreateDestroy() override {
-		if(texture_allocator_)
-			for(auto& t: textures_)
-				if(t.texture) {
-					texture_allocator_->free(t);
-					t = {};
-				}
-		texture_allocator_.reset();
-		allocator_.reset();
-		if(texture_heap_.owner) gpu::destroy_texture_heap(texture_heap_);
-		if(heap_.owner) gpu::destroy_gpu_heap(heap_);
-		if(cfg_.texture) ctx_.texture_slots.release(slot_, cfg_.count);
-	}
+	CreateDestroy::~CreateDestroy() { destroy_create_destroy(*this); }
 
-	FrameResult frame(uint64_t) override {
+	FrameResult CreateDestroy::frame(uint64_t /*index*/) {
+		validate_invariants(*this);
+
 		FrameResult result;
-		auto t0 = std::chrono::steady_clock::now();
-		if(cfg_.texture) {
-			for(uint32_t i = 0; i < cfg_.count; ++i) {
-				textures_[i] = texture_allocator_->allocate(desc_);
-				if(!textures_[i].texture) fail("TextureAllocator::allocate");
-				gpu::write_texture_descriptor(ctx_.texture_heap, slot_ + i, textures_[i].texture, gpu::TextureDescriptorType::sampled);
+		const auto start_time = std::chrono::steady_clock::now();
+		if (config.texture) {
+			for (uint32_t i = 0; i < config.count; ++i) {
+				textures[i] = texture_allocator->allocate(texture_descriptor);
+				if (textures[i].texture == nullptr) { fail("TextureAllocator::allocate"); }
+				gpu::write_texture_descriptor(context.texture_heap, texture_slot + i, textures[i].texture, gpu::TextureDescriptorType::sampled);
 			}
-			for(auto& t: textures_) {
-				texture_allocator_->free(t);
-				t = {};
+			for (gpu::PlacedTexture& placed : textures) {
+				texture_allocator->free(placed);
+				placed = { };
 			}
 		} else {
-			for(auto& a: allocations_) {
-				a = allocator_->allocate(cfg_.bytes);
-				if(!a.range.size) fail("HeapAllocator::allocate");
+			for (gpu::HeapAllocation<gpu::byte>& allocation : allocations) {
+				allocation = buffer_allocator->allocate(config.bytes);
+				if (allocation.range.size == 0) { fail("HeapAllocator::allocate"); }
 			}
-			for(auto& a: allocations_) allocator_->free(a);
+			for (const gpu::HeapAllocation<gpu::byte>& allocation : allocations) { buffer_allocator->free(allocation); }
 		}
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+
+		NAB_ASSERT(result.cpu_ns >= 0.0, "measured create_destroy CPU time must be non-negative");
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override { return {}; }
+	std::vector<GpuSample> CreateDestroy::drain() {
+		validate_invariants(*this);
 
-	nab::Image readback() override {
-		auto data = create_destroy::pattern(cfg_);
-		std::vector<uint8_t> bytes((uint8_t*)data.data(), (uint8_t*)(data.data() + data.size()));
-		if(cfg_.texture) {
-			TexturePool pool(ctx_.device, 1);
-			gpu::Texture* t = pool.create(desc_);
-			ctx_.upload_texture(t, desc_, {&bytes, 1});
-			auto out = ctx_.read_texture(t, cfg_.edge, cfg_.edge);
-			return words_image(out.rgba.data(), out.rgba.size());
-		}
-		auto a = allocator_->allocate(cfg_.bytes);
-		ctx_.upload({a.range.gpu, cfg_.bytes}, bytes.data(), cfg_.bytes);
-		auto out = ctx_.read({a.range.gpu, cfg_.bytes});
-		allocator_->free(a);
-		return words_image(out.data(), out.size());
+		return { };
 	}
 
-private:
-	Context& ctx_;
-	create_destroy::Config cfg_;
-	gpu::TextureDesc desc_{};
-	uint32_t slot_ = 0;
-	gpu::GpuHeap heap_{};
-	gpu::TextureHeap texture_heap_{};
-	std::unique_ptr<gpu::HeapAllocator> allocator_;
-	std::unique_ptr<gpu::TextureAllocator> texture_allocator_;
-	std::vector<gpu::HeapAllocation<gpu::byte>> allocations_;
-	std::vector<gpu::PlacedTexture> textures_;
-};
+	nab::Image CreateDestroy::readback() {
+		validate_invariants(*this);
 
-class Transfer final : public Test {
-public:
-	static constexpr uint64_t kDirectUploadMax = 64ull << 20;
+		const std::vector<uint32_t> pattern_words = create_destroy::pattern(config);
+		std::vector<uint8_t> bytes(pattern_words.size() * sizeof(uint32_t));
+		std::memcpy(bytes.data(), pattern_words.data(), bytes.size());
+		if (config.texture) {
+			TexturePool pool = create_texture_pool(context.device, 1);
+			NAB_DEFER(destroy_texture_pool(pool));
+			gpu::Texture* const texture = create_pooled_texture(pool, texture_descriptor);
+			upload_texture(context, texture, texture_descriptor, { &bytes, 1 });
+			const nab::Image image = read_texture(context, texture, config.edge, config.edge);
+			return words_image(image.rgba.data(), image.rgba.size());
+		}
+		const gpu::HeapAllocation<gpu::byte> allocation = buffer_allocator->allocate(config.bytes);
+		if (allocation.range.size == 0) { fail("HeapAllocator::allocate"); }
+		NAB_DEFER(buffer_allocator->free(allocation));
+		upload_buffer(context, { allocation.range.gpu, config.bytes }, bytes.data(), config.bytes);
+		const std::vector<uint8_t> readback_bytes = read_buffer(context, { allocation.range.gpu, config.bytes });
 
-	Transfer(Context& ctx, const Params& params) : ctx_(ctx), cfg_(transfer::parse(params)), host_(transfer::pattern(cfg_)), gpu_(ctx.device, gpu::MemoryType::gpu_only, 1) {
-		auto r = gpu_.allocate(cfg_.bytes);
-		device_ = {r.gpu, cfg_.bytes};
-		if(cfg_.upload && cfg_.bytes > kDirectUploadMax) {
-			uploads_ = std::make_unique<gpu::UploadQueue>(ctx_.device, kDirectUploadMax);
-			if(!uploads_->valid()) fail("UploadQueue");
-		} else if(cfg_.upload) {
-			staging_ = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::cpu_visible);
-			if(!staging_.owner) fail("create_gpu_heap (staging)");
-			pool_ = check(gpu::create_command_pool(ctx_.device), "create_command_pool");
+		NAB_ASSERT(readback_bytes.size() == config.bytes, "create_destroy buffer readback size mismatch");
+		return words_image(readback_bytes.data(), readback_bytes.size());
+	}
+
+	std::unique_ptr<Test> create_transfer(Context& context, const Params& params) {
+		validate_invariants(context);
+
+		auto test = std::make_unique<Transfer>(context);
+		test->config = transfer::parse(params);
+		test->host_words = transfer::pattern(test->config);
+		test->gpu_pool = create_heap_pool(context.device, gpu::MemoryType::gpu_only, 1);
+
+		const gpu::GpuCpuRange<gpu::byte> allocated = allocate_heap(test->gpu_pool, test->config.bytes);
+		test->device_range = { allocated.gpu, test->config.bytes };
+		if (test->config.upload && test->config.bytes > kDirectUploadMaxBytes) {
+			test->upload_queue = std::make_unique<gpu::UploadQueue>(context.device, kDirectUploadMaxBytes);
+			if (!test->upload_queue->valid()) { fail("UploadQueue"); }
+		} else if (test->config.upload) {
+			test->staging_heap = gpu::create_gpu_heap(context.device, test->config.bytes, gpu::MemoryType::cpu_visible);
+			if (test->staging_heap.owner == nullptr) { fail("create_gpu_heap (staging)"); }
+			test->command_pool = check(gpu::create_command_pool(context.device), "create_command_pool");
 		} else {
-			ctx_.upload(device_, host_.data(), cfg_.bytes);
-			staging_ = gpu::create_gpu_heap(ctx_.device, cfg_.bytes, gpu::MemoryType::readback);
-			if(!staging_.owner) fail("create_gpu_heap (readback)");
-			pool_ = check(gpu::create_command_pool(ctx_.device), "create_command_pool");
-			std::fill(host_.begin(), host_.end(), 0u);
+			upload_buffer(context, test->device_range, test->host_words.data(), test->config.bytes);
+			test->staging_heap = gpu::create_gpu_heap(context.device, test->config.bytes, gpu::MemoryType::readback);
+			if (test->staging_heap.owner == nullptr) { fail("create_gpu_heap (readback)"); }
+			test->command_pool = check(gpu::create_command_pool(context.device), "create_command_pool");
+			std::fill(test->host_words.begin(), test->host_words.end(), 0u);
 		}
 		check_errors("transfer setup");
+
+		validate_invariants(*test);
+		return test;
 	}
 
-	~Transfer() override {
-		ctx_.finish();
-		if(uploads_) uploads_->destroy();
-		if(pool_) gpu::destroy_command_pool(pool_);
-		if(staging_.owner) gpu::destroy_gpu_heap(staging_);
-	}
+	Transfer::~Transfer() { destroy_transfer(*this); }
 
-	FrameResult frame(uint64_t) override {
+	FrameResult Transfer::frame(uint64_t /*index*/) {
+		validate_invariants(*this);
+
 		FrameResult result;
-		auto t0 = std::chrono::steady_clock::now();
-		if(uploads_) {
-			uploads_->upload_buffer(device_, {host_.data(), cfg_.bytes});
-			uploads_->wait();
-		} else if(cfg_.upload) {
-			std::memcpy(staging_.range.cpu, host_.data(), cfg_.bytes);
-			gpu::reset_command_pool(pool_);
-			gpu::CommandBuffer* c = check(gpu::begin_commands(pool_), "begin_commands");
-			gpu::copy_memory(c, {staging_.range.gpu, cfg_.bytes}, device_);
-			gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::all_commands,
-				gpu::Access::transfer_read | gpu::Access::shader_read);
-			gpu::end_commands(c);
-			ctx_.wait(ctx_.submit(c));
+		const auto start_time = std::chrono::steady_clock::now();
+		if (upload_queue != nullptr) {
+			upload_queue->upload_buffer(device_range, { host_words.data(), config.bytes });
+			upload_queue->wait();
+		} else if (config.upload) {
+			record_direct_upload(*this);
 		} else {
-			gpu::reset_command_pool(pool_);
-			gpu::CommandBuffer* c = check(gpu::begin_commands(pool_), "begin_commands");
-			gpu::copy_memory(c, device_, {staging_.range.gpu, cfg_.bytes});
-			gpu::barrier(c, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
-			gpu::end_commands(c);
-			ctx_.wait(ctx_.submit(c));
-			std::memcpy(host_.data(), staging_.range.cpu, cfg_.bytes);
+			record_direct_readback(*this);
 		}
-		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
+		result.cpu_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start_time).count();
+
+		NAB_ASSERT(result.cpu_ns >= 0.0, "measured transfer CPU time must be non-negative");
 		return result;
 	}
 
-	std::vector<GpuSample> drain() override { return {}; }
+	std::vector<GpuSample> Transfer::drain() {
+		validate_invariants(*this);
 
-	nab::Image readback() override {
-		if(!cfg_.upload) return words_image(host_.data(), cfg_.bytes);
-		auto out = ctx_.read(device_);
-		return words_image(out.data(), out.size());
+		return { };
 	}
 
-private:
-	Context& ctx_;
-	transfer::Config cfg_;
-	std::vector<uint32_t> host_;
-	HeapPool gpu_;
-	gpu::GpuRange device_{};
-	std::unique_ptr<gpu::UploadQueue> uploads_;
-	gpu::GpuHeap staging_{};
-	gpu::CommandPool* pool_ = nullptr;
-};
+	nab::Image Transfer::readback() {
+		validate_invariants(*this);
 
-}  // namespace
+		if (!config.upload) { return words_image(host_words.data(), config.bytes); }
+		const std::vector<uint8_t> readback_bytes = read_buffer(context, device_range);
+		return words_image(readback_bytes.data(), readback_bytes.size());
+	}
 
-std::unique_ptr<Test> create_create_destroy(Context& ctx, const Params& params) {
-	return std::make_unique<CreateDestroy>(ctx, params);
-}
+	// --- helpers ---
 
-std::unique_ptr<Test> create_transfer(Context& ctx, const Params& params) {
-	return std::make_unique<Transfer>(ctx, params);
-}
+	static void destroy_create_destroy(CreateDestroy& state) {
+		if (state.texture_allocator != nullptr) {
+			for (gpu::PlacedTexture& placed : state.textures) {
+				if (placed.texture != nullptr) {
+					state.texture_allocator->free(placed);
+					placed = { };
+				}
+			}
+		}
+		state.texture_allocator.reset();
+		state.buffer_allocator.reset();
+		if (state.texture_heap.owner != nullptr) {
+			gpu::destroy_texture_heap(state.texture_heap);
+			state.texture_heap = { };
+		}
+		if (state.buffer_heap.owner != nullptr) {
+			gpu::destroy_gpu_heap(state.buffer_heap);
+			state.buffer_heap = { };
+		}
+		if (state.texture_slot_count > 0) {
+			release_slots(state.context.texture_slots, state.texture_slot, state.texture_slot_count);
+			state.texture_slot_count = 0;
+		}
 
-}  // namespace nab::nga
+		NAB_ASSERT(state.texture_heap.owner == nullptr, "destroyed texture heap must have null owner");
+		NAB_ASSERT(state.buffer_heap.owner == nullptr, "destroyed buffer heap must have null owner");
+	}
+
+	static void validate_invariants(const CreateDestroy& state) {
+		nga::validate_invariants(state.context);
+		NAB_ASSERT(state.config.count > 0, "create_destroy resource count must be positive");
+		NAB_ASSERT(state.allocations.size() == state.config.count, "allocation vector size must match count");
+		NAB_ASSERT(state.textures.size() == state.config.count, "placed texture vector size must match count");
+		if (state.config.texture) {
+			NAB_ASSERT(state.texture_allocator != nullptr, "texture mode requires a TextureAllocator");
+			NAB_ASSERT(state.texture_heap.owner != nullptr, "texture mode requires a live TextureHeap");
+			NAB_ASSERT(state.texture_slot_count == state.config.count, "texture mode requires descriptor slots");
+		} else {
+			NAB_ASSERT(state.buffer_allocator != nullptr, "buffer mode requires a HeapAllocator");
+			NAB_ASSERT(state.buffer_heap.owner != nullptr, "buffer mode requires a live GpuHeap");
+		}
+	}
+
+	static void setup_create_destroy_textures(CreateDestroy& state) {
+		NAB_ASSERT(state.config.texture, "texture setup requires texture mode");
+		NAB_ASSERT(state.config.edge > 0, "texture edge must be positive");
+
+		state.texture_slot = allocate_slots(state.context.texture_slots, state.config.count);
+		state.texture_slot_count = state.config.count;
+		const uint64_t heap_alignment = gpu::get_device_caps(state.context.device).texture_heap_alignment;
+		const gpu::SizeAlign size_align = gpu::get_texture_size_align(state.context.device, state.texture_descriptor);
+		if (size_align.size == 0) { fail("get_texture_size_align"); }
+		const uint64_t aligned_size = (size_align.size + heap_alignment - 1) / heap_alignment * heap_alignment;
+		state.texture_heap = gpu::create_texture_heap(state.context.device, 2 * state.config.count * aligned_size);
+		if (state.texture_heap.owner == nullptr) { fail("create_texture_heap"); }
+		state.texture_allocator = std::make_unique<gpu::TextureAllocator>(state.context.device, state.texture_heap, state.config.count);
+
+		NAB_ASSERT(state.texture_allocator != nullptr, "created texture allocator must be non-null");
+	}
+
+	static void setup_create_destroy_buffers(CreateDestroy& state) {
+		NAB_ASSERT(!state.config.texture, "buffer setup requires buffer mode");
+		NAB_ASSERT(state.config.bytes > 0, "buffer byte size must be positive");
+
+		state.buffer_heap = gpu::create_gpu_heap(state.context.device, 2 * state.config.count * state.config.bytes, gpu::MemoryType::gpu_only);
+		if (state.buffer_heap.owner == nullptr) { fail("create_gpu_heap"); }
+		state.buffer_allocator = std::make_unique<gpu::HeapAllocator>(state.buffer_heap.range, state.config.count);
+
+		NAB_ASSERT(state.buffer_allocator != nullptr, "created heap allocator must be non-null");
+	}
+
+	static void destroy_transfer(Transfer& state) {
+		finish_context(state.context);
+		if (state.upload_queue != nullptr) {
+			state.upload_queue->destroy();
+			state.upload_queue.reset();
+		}
+		if (state.command_pool != nullptr) {
+			gpu::destroy_command_pool(state.command_pool);
+			state.command_pool = nullptr;
+		}
+		if (state.staging_heap.owner != nullptr) {
+			gpu::destroy_gpu_heap(state.staging_heap);
+			state.staging_heap = { };
+		}
+		destroy_heap_pool(state.gpu_pool);
+
+		NAB_ASSERT(state.command_pool == nullptr, "destroyed transfer command pool must be null");
+		NAB_ASSERT(state.staging_heap.owner == nullptr, "destroyed staging heap must have null owner");
+	}
+
+	static void validate_invariants(const Transfer& state) {
+		nga::validate_invariants(state.context);
+		nga::validate_invariants(state.gpu_pool);
+		NAB_ASSERT(state.config.bytes > 0, "transfer byte size must be positive");
+		NAB_ASSERT(state.host_words.size() * sizeof(uint32_t) == state.config.bytes, "host buffer size must match config bytes");
+		NAB_ASSERT(state.device_range.gpu != nullptr, "device transfer range must be non-null");
+		if (state.upload_queue != nullptr) {
+			NAB_ASSERT(state.upload_queue->valid(), "fallback UploadQueue must be initialized");
+		} else {
+			NAB_ASSERT(state.staging_heap.owner != nullptr, "direct transfer requires a live staging heap");
+			NAB_ASSERT(state.command_pool != nullptr, "direct transfer requires a command pool");
+		}
+	}
+
+	static void record_direct_upload(Transfer& state) {
+		NAB_ASSERT(state.staging_heap.range.cpu != nullptr, "upload staging heap must be CPU-mapped");
+		NAB_ASSERT(state.command_pool != nullptr, "upload requires a command pool");
+
+		std::memcpy(state.staging_heap.range.cpu, state.host_words.data(), state.config.bytes);
+		gpu::reset_command_pool(state.command_pool);
+		gpu::CommandBuffer* const commands = check(gpu::begin_commands(state.command_pool), "begin_commands");
+		gpu::copy_memory(commands, { state.staging_heap.range.gpu, state.config.bytes }, state.device_range);
+		gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::all_commands, gpu::Access::transfer_read | gpu::Access::shader_read);
+		gpu::end_commands(commands);
+		wait_timeline(state.context, submit_commands(state.context, commands));
+	}
+
+	static void record_direct_readback(Transfer& state) {
+		NAB_ASSERT(state.staging_heap.range.cpu != nullptr, "readback staging heap must be CPU-mapped");
+		NAB_ASSERT(state.command_pool != nullptr, "readback requires a command pool");
+
+		gpu::reset_command_pool(state.command_pool);
+		gpu::CommandBuffer* const commands = check(gpu::begin_commands(state.command_pool), "begin_commands");
+		gpu::copy_memory(commands, state.device_range, { state.staging_heap.range.gpu, state.config.bytes });
+		gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write, gpu::Stage::host, gpu::Access::host_read);
+		gpu::end_commands(commands);
+		wait_timeline(state.context, submit_commands(state.context, commands));
+		std::memcpy(state.host_words.data(), state.staging_heap.range.cpu, state.config.bytes);
+	}
+
+} // namespace nab::nga

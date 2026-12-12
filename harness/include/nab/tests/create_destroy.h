@@ -1,29 +1,26 @@
 #pragma once
-// Resource churn: each frame creates `count` resources and destroys them again, on the CPU only.
-//   buffer   GPU-private memory of `bytes` a shader can read and write (no-api: gpuMalloc with
-//            MEMORY_GPU; Vulkan: a VMA storage buffer; WebGPU: a storage buffer)
-//   texture  an `edge`^2 RGBA8 sampled texture and what it takes to sample it: Vulkan's image view,
-//            WebGPU's texture view, no-api's heap descriptor
-// The time is CPU time per frame; nothing is submitted. Verification creates one more resource of
-// the same kind, uploads a known pattern into it and reads it back.
+/// Resource churn: each frame creates `count` resources and destroys them on the CPU only.
+/// - `buffer`: GPU-private storage memory of `bytes` (no-api gpuMalloc, Vulkan VMA storage buffer, WebGPU storage buffer).
+/// - `texture`: an `edge`^2 RGBA8 sampled texture and its sampling view or heap descriptor.
+/// Timing measures CPU time per frame without submission; verification creates one extra resource, uploads a known pattern, and reads it back.
 
 #include <nab/tests/common.h>
 
 namespace nab::create_destroy {
 
-inline constexpr const char* kName = "create_destroy";
+	inline constexpr const char* kName = "create_destroy";
 
-struct Config {
-	bool texture = false;
-	uint32_t count = 0;
-	uint64_t bytes = 0;  // buffer size
-	uint32_t edge = 0;   // texture edge in texels
-};
+	struct Config {
+		uint64_t bytes = 0; // buffer size
+		uint32_t count = 0;
+		uint32_t edge = 0; // texture edge in texels
+		bool texture = false;
+	};
 
-// kind buffer|texture (default buffer), count (default 100), bytes (default 65536), edge (default 256)
-Config parse(const Params& params);
+	// Reads kind (buffer default or texture), count (default 100), bytes (default 65536), and edge (default 256).
+	[[nodiscard]] Config parse(const Params& params);
 
-// Contents of the verification resource: bytes / 4 words for a buffer, edge^2 RGBA8 texels for a texture
-std::vector<uint32_t> pattern(const Config& c);
+	// Verification payload: bytes / 4 words for buffers, or edge^2 RGBA8 texels for textures.
+	[[nodiscard]] std::vector<uint32_t> pattern(const Config& config);
 
-}  // namespace nab::create_destroy
+} // namespace nab::create_destroy

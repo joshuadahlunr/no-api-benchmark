@@ -1,0 +1,25 @@
+---
+Language: Cpp
+BasedOnStyle: WebKit
+BreakBeforeBraces: Attach
+ColumnLimit: 500
+UseTab: ForContinuationAndIndentation
+IndentWidth: 4
+TabWidth: 4
+NamespaceIndentation: All
+AllowShortBlocksOnASingleLine: Always
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: All
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLambdasOnASingleLine: All
+AllowShortLoopsOnASingleLine: true
+AllowShortNamespacesOnASingleLine: true
+AllowShortRecordOnASingleLine: Always
+AlignEscapedNewlines: DontAlign
+BreakTemplateDeclarations: No
+PackConstructorInitializers: CurrentLine
+ReflowComments: Never
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+...

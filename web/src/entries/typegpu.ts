@@ -7,40 +7,58 @@ import { ALL_TESTS, type Backend, type BackendOptions, type Params, type Test, U
 import { createWebGPUContext } from '../harness/wgpu.ts';
 import { createTypeGpuCompute } from '../backends/typegpu/compute.ts';
 import {
-  createTypeGpuBindingChanges,
-  createTypeGpuCreateDestroy,
-  createTypeGpuDrawcalls,
-  createTypeGpuPipelineCreate,
-  createTypeGpuPostprocess,
-  createTypeGpuTransfer,
+	createTypeGpuBindingChanges,
+	createTypeGpuCreateDestroy,
+	createTypeGpuDrawcalls,
+	createTypeGpuPipelineCreate,
+	createTypeGpuPostprocess,
+	createTypeGpuTransfer,
 } from '../backends/typegpu/microbenchmarks.ts';
 import { createTypeGpuRasterScene } from '../backends/typegpu/sponza.ts';
 
 async function createBackend(options: BackendOptions): Promise<Backend> {
-  const ctx = await createWebGPUContext(options, 'typegpu 0.12.12');
-  const root = tgpu.initFromDevice({ device: ctx.device });
+	const context = await createWebGPUContext(options, 'typegpu 0.12.12');
+	const root = tgpu.initFromDevice({ device: context.device });
 
-  return {
-    name: () => 'typegpu',
-    deviceInfo: () => ctx.info,
-    tests: () => [...ALL_TESTS],
-    async createTest(test: string, params: Params): Promise<Test> {
-      if (test === 'drawcalls') return createTypeGpuDrawcalls(root, ctx, params);
-      if (test === 'binding_changes') return createTypeGpuBindingChanges(root, ctx, params);
-      if (test === 'postprocess') return createTypeGpuPostprocess(root, ctx, params);
-      if (test === 'create_destroy') return createTypeGpuCreateDestroy(root, ctx, params);
-      if (test === 'transfer') return createTypeGpuTransfer(root, ctx, params);
-      if (test === 'pipeline_create') return createTypeGpuPipelineCreate(root, ctx, params);
-      if (isComputeTest(test)) return createTypeGpuCompute(root, ctx, test, params);
-      if (test === 'sponza') return createTypeGpuRasterScene(root, ctx, 'sponza', params);
-      if (test === 'bistro') return createTypeGpuRasterScene(root, ctx, 'bistro', params);
-      throw new Unsupported(`typegpu backend does not implement '${test}'`);
-    },
-    destroy() {
-      root.destroy();
-      ctx.destroy();
-    },
-  };
+	return {
+		name: () => 'typegpu',
+		deviceInfo: () => context.info,
+		tests: () => [...ALL_TESTS],
+		async createTest(test: string, params: Params): Promise<Test> {
+			if (test === 'drawcalls') {
+				return createTypeGpuDrawcalls(root, context, params);
+			}
+			if (test === 'binding_changes') {
+				return createTypeGpuBindingChanges(root, context, params);
+			}
+			if (test === 'postprocess') {
+				return createTypeGpuPostprocess(root, context, params);
+			}
+			if (test === 'create_destroy') {
+				return createTypeGpuCreateDestroy(root, context, params);
+			}
+			if (test === 'transfer') {
+				return createTypeGpuTransfer(root, context, params);
+			}
+			if (test === 'pipeline_create') {
+				return createTypeGpuPipelineCreate(root, context, params);
+			}
+			if (isComputeTest(test)) {
+				return createTypeGpuCompute(root, context, test, params);
+			}
+			if (test === 'sponza') {
+				return createTypeGpuRasterScene(root, context, 'sponza', params);
+			}
+			if (test === 'bistro') {
+				return createTypeGpuRasterScene(root, context, 'bistro', params);
+			}
+			throw new Unsupported(`typegpu backend does not implement '${test}'`);
+		},
+		destroy() {
+			root.destroy();
+			context.destroy();
+		},
+	};
 }
 
 runBrowserBackend(createBackend, 'esbuild + unplugin-typegpu (TypeScript -> WGSL/JS)');
