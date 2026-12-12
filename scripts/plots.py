@@ -100,6 +100,11 @@ ABLATION_LABEL = {
     "addradd": "64-bit address add",
     "rootbuf": "per-call root buffers",
     "samplerlookup": "sampler lookup buffer",
+    "nobatch": "unbatched direct draws",
+    "autosync": "automatic per-submit sync",
+    "nomonocache": "no monotexture cache",
+    "monoswitch": "multi-monobuffer switch",
+    "heapcopy": "descriptor heap copy",
 }
 
 
@@ -326,7 +331,7 @@ FIG_A_COLUMNS = [
     ("gpu", "gpt2", {"tokens": "64"}, "GPT-2"),
 ]
 FIG_A_BLOCKS = {"cpu": "API overhead: CPU time", "gpu": "GPU work: GPU time"}
-FIG_A_HIDDEN = {"addradd"}  # ablation suffixes left out of Fig. A
+FIG_A_HIDDEN = {"addradd", "monoswitch", "heapcopy"}  # ablation suffixes left out of Fig. A
 
 
 def column_label(test: str, params: tuple) -> str:

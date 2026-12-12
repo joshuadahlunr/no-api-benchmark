@@ -27,6 +27,8 @@ endfunction()
 
 if(NAB_NOAPI_ABLATIONS)
 	nab_noapi_vulkan_backend(-addradd ABLATION_ADDRESS_ADD)
+	nab_noapi_vulkan_backend(-nobatch ABLATION_NO_DRAW_BATCHING)
+	nab_noapi_vulkan_backend(-heapcopy ABLATION_DESCRIPTOR_HEAP_COPY)
 else()
 	nab_noapi_vulkan_backend("" "")
 endif()
