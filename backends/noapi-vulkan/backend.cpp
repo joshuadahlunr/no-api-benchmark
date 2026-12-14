@@ -203,6 +203,13 @@ namespace nab {
 					.meshShader = VK_TRUE,
 				};
 				if (physical_device.enable_extension_features_if_present(mesh_features)) { (void)physical_device.enable_extension_if_present("VK_EXT_mesh_shader"); }
+				if (physical_device.enable_extension_if_present(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)) {
+					const VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR unified_layouts {
+						.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR,
+						.unifiedImageLayouts = VK_TRUE,
+					};
+					(void)physical_device.enable_extension_features_if_present(unified_layouts);
+				}
 			};
 
 			NAB_ASSERT(requirements.api_minor == kVulkanApiMinor, "Vulkan requirements must target 1.4");

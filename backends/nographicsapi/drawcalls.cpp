@@ -28,12 +28,16 @@
 
 namespace nab::nga {
 
-	// Must match DrawRoot in shaders/drawcalls.slang.
-	struct DrawRoot {
-		const float* vertices;
-		const drawcalls::Object* objects;
-	};
-	static_assert(sizeof(DrawRoot) == 16);
+	namespace {
+
+		// Must match DrawRoot in shaders/drawcalls.slang.
+		struct DrawRoot {
+			const float* vertices;
+			const drawcalls::Object* objects;
+		};
+		static_assert(sizeof(DrawRoot) == 16);
+
+	} // namespace
 
 	enum class DrawVariant {
 		NATIVE,

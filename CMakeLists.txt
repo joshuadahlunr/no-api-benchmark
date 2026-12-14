@@ -22,7 +22,7 @@ if(NAB_BUILD_GROUP STREQUAL "noapi-ablations")
 	set(NAB_NOAPI_ABLATIONS ON)
 endif()
 # Apply LTO uniformly across every benchmarked framework.
-option(NAB_ENABLE_LTO "Build every benchmarked library and backend with LTO" OFF)
+option(NAB_ENABLE_LTO "Build every benchmarked library and backend with LTO" ON)
 option(NAB_ENABLE_ASSERTS "Keep NAB_ASSERT checks active even in Release builds" OFF)
 
 # Emscripten builds the browser WebGPU rows; configure with emcmake.

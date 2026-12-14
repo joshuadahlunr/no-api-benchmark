@@ -96,6 +96,21 @@
 		onAbort: what => report(1, "abort: " + what),
 	};
 
+	// Wait for headless Chrome's GPU process to stabilize Vulkan before timing module load.
+	if (navigator.gpu) {
+		for (let attempt = 0; attempt < 6; attempt++) {
+			try {
+				const probeAdapter = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+				if (probeAdapter) {
+					const probeDevice = await probeAdapter.requestDevice();
+					probeDevice.destroy();
+					break;
+				}
+			} catch (_) {}
+			await new Promise(resolve => setTimeout(resolve, 100));
+		}
+	}
+
 	tScriptStart = performance.now();
 	const script = document.createElement("script");
 	if (!config.is_wasm) script.type = "module";

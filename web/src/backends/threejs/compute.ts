@@ -261,11 +261,13 @@ function buildReduceFinalNode(input: KernelBuildInput): TslNode {
 function buildScanBlockNode(kernelId: KernelId, input: KernelBuildInput): TslNode {
 	const isInPlace = kernelId === KernelId.ScanBlockInPlace;
 	const isSums = kernelId === KernelId.ScanSums;
-	let inputBuffer = slotBuffer(input, 0).u32RO;
+	let inputBuffer: TslNode;
 	if (isSums) {
 		inputBuffer = slotBuffer(input, 2).u32RW;
 	} else if (isInPlace) {
 		inputBuffer = slotBuffer(input, 1).u32RW;
+	} else {
+		inputBuffer = slotBuffer(input, 0).u32RO;
 	}
 	const outputBuffer = isSums ? slotBuffer(input, 2).u32RW : slotBuffer(input, 1).u32RW;
 	const sumsBuffer = slotBuffer(input, 2).u32RW;

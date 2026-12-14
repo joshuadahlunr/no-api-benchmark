@@ -558,6 +558,8 @@ def main() -> int:
 	headed = options.headed or options.keep_open
 	if not headed:
 		flags.append("--headless=new")
+		if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+			flags.append("--disable-vulkan-surface")
 
 	report = run_browser(chrome, flags, url, server, options)
 	if report is None:

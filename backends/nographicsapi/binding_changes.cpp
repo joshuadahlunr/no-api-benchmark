@@ -19,15 +19,19 @@
 
 namespace nab::nga {
 
-	// Must match DrawRoot in shaders/binding_changes.slang.
-	struct DrawRoot {
-		const float* vertices;
-		const drawcalls::Object* object;
-		uint32_t texture;
-		uint32_t sampler;
-		uint32_t padding[2];
-	};
-	static_assert(sizeof(DrawRoot) == 32);
+	namespace {
+
+		// Must match DrawRoot in shaders/binding_changes.slang.
+		struct DrawRoot {
+			const float* vertices;
+			const drawcalls::Object* object;
+			uint32_t texture;
+			uint32_t sampler;
+			uint32_t padding[2];
+		};
+		static_assert(sizeof(DrawRoot) == 32);
+
+	} // namespace
 
 	struct UploadedBuffers {
 		gpu::GpuRange vertices { };
