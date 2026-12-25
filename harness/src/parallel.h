@@ -15,10 +15,9 @@ namespace nab {
 		NAB_ASSERT(workers_max > 0, "worker limit must be positive");
 
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-		const unsigned workers = 1;
+		for (size_t i = 0; i < count; ++i) { process(i); }
 #else
 		const unsigned workers = std::max(1u, std::min(workers_max, std::thread::hardware_concurrency()));
-#endif
 		if (workers == 1) {
 			for (size_t i = 0; i < count; ++i) { process(i); }
 			return;
@@ -31,6 +30,7 @@ namespace nab {
 			});
 		}
 		for (std::thread& thread : threads) { thread.join(); }
+#endif
 	}
 
 } // namespace nab

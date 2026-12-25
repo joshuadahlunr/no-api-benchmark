@@ -41,7 +41,8 @@ def patched_submodules() -> dict[str, list[str]]:
 	"""
 	output = {}
 	for path in (ROOT / "third_party").iterdir():
-		patches = sorted((ROOT / "patches").glob(f"{path.name}-*.patch"))
+		prefix = path.name.lower()
+		patches = sorted((ROOT / "patches").glob(f"{prefix}-*.patch"))
 		if not patches or not git("status", "--porcelain", "--untracked-files=no", cwd=path):
 			continue
 		# Compare diff hunks without blob index lines that depend on commit hashes.
@@ -49,7 +50,7 @@ def patched_submodules() -> dict[str, list[str]]:
 			return [line for line in text.splitlines() if not line.startswith("index ")]
 		actual = subprocess.run(["git", "diff"], cwd=path, capture_output=True, text=True).stdout
 		if hunks(actual) == hunks("".join(patch.read_text() for patch in patches)):
-			output[f"third_party/{path.name}"] = [patch.stem.removeprefix(path.name + "-") for patch in patches]
+			output[f"third_party/{path.name}"] = [patch.stem.removeprefix(prefix + "-") for patch in patches]
 	return output
 
 
