@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import csv
 import gzip
 import json
@@ -77,21 +78,17 @@ def stripped_size(binary: pathlib.Path) -> int | None:
 		return pathlib.Path(temporary_file.name).stat().st_size
 
 
-def esbuild_framework_input_bytes(meta_path: pathlib.Path, package_prefix: str) -> tuple[int, int]:
-	"""Returns (framework bytesInOutput, application bytesInOutput) parsed from an esbuild metafile."""
+def esbuild_npm_input_bytes(meta_path: pathlib.Path) -> int:
+	"""Returns the output bytes contributed by all npm dependencies, parsed from an esbuild metafile."""
 	if not meta_path.exists():
-		return 0, 0
+		return 0
 	meta = json.loads(meta_path.read_text())
-	framework_bytes = 0
-	application_bytes = 0
-	for output_info in meta.get("outputs", {}).values():
-		for input_path, input_info in output_info.get("inputs", {}).items():
-			byte_count = int(input_info.get("bytesInOutput", 0))
-			if f"node_modules/{package_prefix}" in input_path or "node_modules/" in input_path:
-				framework_bytes += byte_count
-			else:
-				application_bytes += byte_count
-	return framework_bytes, application_bytes
+	return sum(
+		int(input_info.get("bytesInOutput", 0))
+		for output_info in meta.get("outputs", {}).values()
+		for input_path, input_info in output_info.get("inputs", {}).items()
+		if "node_modules/" in input_path
+	)
 
 
 def find_native_slang_lib() -> pathlib.Path | None:
@@ -177,7 +174,6 @@ def browser_backend_specs(
 			"kind": "js",
 			"js": ROOT / "build-js" / "bin" / "nab-typegpu.js",
 			"meta": ROOT / "build-js" / "meta-typegpu.json",
-			"pkg": "typegpu",
 			"loc": count_loc([ROOT / "web" / "src" / "backends" / "typegpu", ROOT / "web" / "src" / "entries" / "typegpu.ts"]),
 			"shared_loc": shared_js_wgpu_loc,
 			"shader_loc": "inline ('use gpu')",
@@ -188,7 +184,6 @@ def browser_backend_specs(
 			"kind": "js",
 			"js": ROOT / "build-js" / "bin" / "nab-webgpu-js.js",
 			"meta": ROOT / "build-js" / "meta-webgpu-js.json",
-			"pkg": "",
 			"loc": count_loc([ROOT / "web" / "src" / "backends" / "webgpu-js", ROOT / "web" / "src" / "entries" / "webgpu-js.ts"]),
 			"shared_loc": shared_js_wgpu_loc,
 			"shader_loc": str(shared_slang_loc),
@@ -199,7 +194,6 @@ def browser_backend_specs(
 			"kind": "js",
 			"js": ROOT / "build-js" / "bin" / "nab-threejs.js",
 			"meta": ROOT / "build-js" / "meta-threejs.json",
-			"pkg": "three",
 			"loc": count_loc([ROOT / "web" / "src" / "backends" / "threejs", ROOT / "web" / "src" / "entries" / "threejs.ts"]),
 			"shared_loc": shared_js_wgpu_loc,
 			"shader_loc": "inline (TSL + engine)",
@@ -279,11 +273,10 @@ def measure_backend_row(
 		if js_path.exists():
 			js_bytes = js_path.read_bytes()
 			js_gzip = gzip_size(js_bytes)
-			framework_bytes, _ = esbuild_framework_input_bytes(spec["meta"], spec["pkg"])
 			row["js_raw_bytes"] = len(js_bytes)
 			row["js_gzip_bytes"] = js_gzip
 			row["raw_bytes"] = len(js_bytes)
-			row["stripped_or_framework_bytes"] = framework_bytes
+			row["stripped_or_framework_bytes"] = esbuild_npm_input_bytes(spec["meta"])
 			row["gzip_bytes"] = js_gzip
 	return row
 
@@ -312,7 +305,9 @@ def collect_backend_rows() -> list[dict]:
 		shared_slang_loc,
 		dawn_wasm,
 	)
-	return [measure_backend_row(spec, slang_so_raw, slang_so_gzip, dawn_wasm_raw, dawn_wasm_gzip) for spec in specs]
+	# Compressing the artifacts dominates this script, and zlib releases the interpreter lock.
+	with concurrent.futures.ThreadPoolExecutor() as pool:
+		return list(pool.map(lambda spec: measure_backend_row(spec, slang_so_raw, slang_so_gzip, dawn_wasm_raw, dawn_wasm_gzip), specs))
 
 
 def attach_timing_metrics(rows: list[dict], result_paths: list[pathlib.Path]) -> None:

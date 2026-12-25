@@ -287,7 +287,6 @@ export interface PlanStep {
 	params: [number, number, number, number];
 	groupsX: number;
 	groupsY: number;
-	barrierBefore: boolean;
 }
 
 export interface ComputePlan {
@@ -416,8 +415,8 @@ function parseBinaryPlan(buffer: ArrayBuffer): ComputePlan {
 		];
 		const groupsX = reader.readU32();
 		const groupsY = reader.readU32();
-		const barrierBefore = reader.readU32() !== 0;
-		steps.push({ kernel, slots, params: stepParams, groupsX, groupsY, barrierBefore });
+		reader.readU32(); // barrier_before: unused because WebGPU synchronizes dispatches itself
+		steps.push({ kernel, slots, params: stepParams, groupsX, groupsY });
 	}
 	return { buffers, steps, kernels, result, resultBytes };
 }
@@ -460,7 +459,6 @@ function buildDispatchChainPlan(params: Params): ComputePlan {
 			params: [i, 0, 0, 0],
 			groupsX: 1,
 			groupsY: 1,
-			barrierBefore: dependent && i > 0,
 		});
 	}
 	return finalizeComputePlan(buffers, steps, 0, words * 4);
@@ -478,8 +476,8 @@ function buildReducePlan(params: Params): ComputePlan {
 		{ bytes: 256, init: null },
 	];
 	const steps: PlanStep[] = [
-		{ kernel: KernelId.ReducePartial, slots: [0, 1, -1, -1], params: [count, 0, 0, 0], groupsX: partials, groupsY: 1, barrierBefore: false },
-		{ kernel: KernelId.ReduceFinal, slots: [-1, 1, 2, -1], params: [partials, 0, 0, 0], groupsX: 1, groupsY: 1, barrierBefore: true },
+		{ kernel: KernelId.ReducePartial, slots: [0, 1, -1, -1], params: [count, 0, 0, 0], groupsX: partials, groupsY: 1 },
+		{ kernel: KernelId.ReduceFinal, slots: [-1, 1, 2, -1], params: [partials, 0, 0, 0], groupsX: 1, groupsY: 1 },
 	];
 	return finalizeComputePlan(buffers, steps, 2, 4);
 }
@@ -493,9 +491,9 @@ function buildScanPlan(params: Params): ComputePlan {
 		{ bytes: Math.max(blocks, 64) * 4, init: null },
 	];
 	const steps: PlanStep[] = [
-		{ kernel: KernelId.ScanBlock, slots: [0, 1, 2, -1], params: [count, 0, 0, 0], groupsX: blocks, groupsY: 1, barrierBefore: false },
-		{ kernel: KernelId.ScanSums, slots: [-1, -1, 2, -1], params: [blocks, 0, 0, 0], groupsX: 1, groupsY: 1, barrierBefore: true },
-		{ kernel: KernelId.ScanAdd, slots: [-1, 1, 2, -1], params: [count, 0, 0, 0], groupsX: blocks, groupsY: 1, barrierBefore: true },
+		{ kernel: KernelId.ScanBlock, slots: [0, 1, 2, -1], params: [count, 0, 0, 0], groupsX: blocks, groupsY: 1 },
+		{ kernel: KernelId.ScanSums, slots: [-1, -1, 2, -1], params: [blocks, 0, 0, 0], groupsX: 1, groupsY: 1 },
+		{ kernel: KernelId.ScanAdd, slots: [-1, 1, 2, -1], params: [count, 0, 0, 0], groupsX: blocks, groupsY: 1 },
 	];
 	return finalizeComputePlan(buffers, steps, 1, count * 4);
 }
@@ -523,11 +521,11 @@ function buildSortPlan(params: Params): ComputePlan {
 		const inputSlot = pass === 0 ? 0 : 1 + ((pass - 1) % 2);
 		const outputSlot = 1 + (pass % 2);
 		const shift = pass * SORT_BITS;
-		steps.push({ kernel: KernelId.SortHistogram, slots: [inputSlot, 3, -1, -1], params: [count, shift, tiles, 0], groupsX: tiles, groupsY: 1, barrierBefore: pass > 0 });
-		steps.push({ kernel: KernelId.ScanBlockInPlace, slots: [-1, 3, 4, -1], params: [histogram, 0, 0, 0], groupsX: blocks, groupsY: 1, barrierBefore: true });
-		steps.push({ kernel: KernelId.ScanSums, slots: [-1, -1, 4, -1], params: [blocks, 0, 0, 0], groupsX: 1, groupsY: 1, barrierBefore: true });
-		steps.push({ kernel: KernelId.ScanAdd, slots: [-1, 3, 4, -1], params: [histogram, 0, 0, 0], groupsX: blocks, groupsY: 1, barrierBefore: true });
-		steps.push({ kernel: KernelId.SortScatter, slots: [inputSlot, 3, -1, outputSlot], params: [count, shift, tiles, 0], groupsX: tiles, groupsY: 1, barrierBefore: true });
+		steps.push({ kernel: KernelId.SortHistogram, slots: [inputSlot, 3, -1, -1], params: [count, shift, tiles, 0], groupsX: tiles, groupsY: 1 });
+		steps.push({ kernel: KernelId.ScanBlockInPlace, slots: [-1, 3, 4, -1], params: [histogram, 0, 0, 0], groupsX: blocks, groupsY: 1 });
+		steps.push({ kernel: KernelId.ScanSums, slots: [-1, -1, 4, -1], params: [blocks, 0, 0, 0], groupsX: 1, groupsY: 1 });
+		steps.push({ kernel: KernelId.ScanAdd, slots: [-1, 3, 4, -1], params: [histogram, 0, 0, 0], groupsX: blocks, groupsY: 1 });
+		steps.push({ kernel: KernelId.SortScatter, slots: [inputSlot, 3, -1, outputSlot], params: [count, shift, tiles, 0], groupsX: tiles, groupsY: 1 });
 	}
 	return finalizeComputePlan(buffers, steps, 1 + ((SORT_PASSES - 1) % 2), count * 4);
 }
@@ -545,7 +543,7 @@ function buildSgemmPlan(params: Params): ComputePlan {
 		{ bytes: matrixBytes, init: null },
 	];
 	const steps: PlanStep[] = [
-		{ kernel: KernelId.Sgemm, slots: [0, 1, 2, -1], params: [edge, 0, 0, 0], groupsX: tiles, groupsY: tiles, barrierBefore: false },
+		{ kernel: KernelId.Sgemm, slots: [0, 1, 2, -1], params: [edge, 0, 0, 0], groupsX: tiles, groupsY: tiles },
 	];
 	return finalizeComputePlan(buffers, steps, 2, matrixBytes);
 }
@@ -605,7 +603,6 @@ export interface SceneDraw {
 export interface SceneTexture {
 	width: number;
 	height: number;
-	srgb: boolean;
 	vkFormat: number;
 	blockWidth: number;
 	blockHeight: number;
@@ -634,6 +631,15 @@ export interface LoadedRasterScene {
 	skyLevels: Uint8Array[];
 }
 
+/// The part of a loaded scene that frames read.
+/// Tests keep only this, because the other fields are views that pin the whole downloaded scene file.
+export type SceneFrameData = Pick<LoadedRasterScene, 'draws' | 'opaqueDraws' | 'samples' | 'width' | 'height' | 'constantsF32'>;
+
+export function sceneFrameData(scene: LoadedRasterScene): SceneFrameData {
+	const { draws, opaqueDraws, samples, width, height, constantsF32 } = scene;
+	return { draws, opaqueDraws, samples, width, height, constantsF32: constantsF32.slice() };
+}
+
 function readSceneDraws(reader: BinaryReader, drawsCount: number): SceneDraw[] {
 	const draws: SceneDraw[] = new Array(drawsCount);
 	for (let i = 0; i < drawsCount; i++) {
@@ -653,7 +659,7 @@ function readSceneTextures(reader: BinaryReader, texturesCount: number): SceneTe
 	for (let i = 0; i < texturesCount; i++) {
 		const width = reader.readU32();
 		const height = reader.readU32();
-		const srgb = reader.readU32() !== 0;
+		reader.readU32(); // srgb: unused by the browser backends
 		const vkFormat = reader.readU32();
 		const blockWidth = reader.readU32();
 		const blockHeight = reader.readU32();
@@ -663,7 +669,7 @@ function readSceneTextures(reader: BinaryReader, texturesCount: number): SceneTe
 		for (let mip = 0; mip < levelsCount; mip++) {
 			levels[mip] = reader.readBlob();
 		}
-		textures[i] = { width, height, srgb, vkFormat, blockWidth, blockHeight, blockBytes, levels };
+		textures[i] = { width, height, vkFormat, blockWidth, blockHeight, blockBytes, levels };
 	}
 	return textures;
 }

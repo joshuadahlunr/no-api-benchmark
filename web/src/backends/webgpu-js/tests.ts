@@ -11,6 +11,8 @@ import {
 	INDIRECT_CMD_BYTES,
 	INDICES_PER_DRAW,
 	type LoadedRasterScene,
+	sceneFrameData,
+	type SceneFrameData,
 	loadPreparedScene,
 	makeBindingTexture,
 	makeDrawcallsIndirect,
@@ -28,16 +30,7 @@ import {
 import { type FrameResult, type GpuSample, type Params, type Test, Unsupported } from '../../harness/types.ts';
 import { alignUp, Frames, readTextureRgba8, type WebGPUContext } from '../../harness/wgpu.ts';
 import * as wgsl from '../../../../build-js/shaders/wgsl.ts';
-
-function uploadBuffer(context: WebGPUContext, bytes: ArrayBufferView, usage: GPUBufferUsageFlags): GPUBuffer {
-	const size = alignUp(Math.max(4, bytes.byteLength), 4);
-	const buffer = context.device.createBuffer({
-		size,
-		usage: usage | GPUBufferUsage.COPY_DST,
-	});
-	context.queue.writeBuffer(buffer, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	return buffer;
-}
+import { uploadBuffer } from './util.ts';
 
 // ---------------------------------------------------------------------------
 // drawcalls
@@ -512,7 +505,7 @@ interface ScenePipelines {
 }
 
 interface RasterSceneState {
-	scene: LoadedRasterScene;
+	scene: SceneFrameData;
 	vertices: GPUBuffer;
 	indices: GPUBuffer;
 	targets: SceneRenderTargets;
@@ -1228,7 +1221,7 @@ function recordShadowPass(
 }
 
 function buildMainColorAttachments(
-	scene: LoadedRasterScene,
+	scene: SceneFrameData,
 	targets: SceneRenderTargets,
 ): GPURenderPassColorAttachment[] {
 	if (scene.samples > 1 && targets.hdrMsaa && targets.ambientMsaa) {
@@ -1364,7 +1357,7 @@ function createRasterSceneState(
 	const gpuDrivenResources = gpuDriven
 		? createGpuDrivenResources(context, tracker, scene, constants, gpuTextures, targets.shadowColor.view, bindings.shadowSampler, bindings.materialSampler, sky.view)
 		: null;
-	return { scene, vertices, indices, targets, bindings, pipelines, postPasses, gpuDriven: gpuDrivenResources };
+	return { scene: sceneFrameData(scene), vertices, indices, targets, bindings, pipelines, postPasses, gpuDriven: gpuDrivenResources };
 }
 
 export async function createRasterSceneTest(
@@ -1403,7 +1396,7 @@ function buildWebGPURasterScene(
 
 			const startTime = performance.now();
 			if (cullMode === 'cpu') {
-				bistroCullCpu(scene.constantsF32, scene.draws, shadowList, mainList);
+				bistroCullCpu(state.scene.constantsF32, state.scene.draws, shadowList, mainList);
 			}
 			const encoder = frames.begin();
 			if (state.gpuDriven) {
@@ -1418,7 +1411,7 @@ function buildWebGPURasterScene(
 			return { cpu_ns, gpu };
 		},
 		drain: () => frames.drain(),
-		readback: () => readTextureRgba8(context, state.targets.color.texture, scene.width, scene.height),
+		readback: () => readTextureRgba8(context, state.targets.color.texture, state.scene.width, state.scene.height),
 		destroy() {
 			frames.destroy();
 			for (const texture of tracker.textures) {

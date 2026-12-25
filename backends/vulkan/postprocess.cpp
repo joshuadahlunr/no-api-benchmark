@@ -158,13 +158,7 @@ namespace nab::vk {
 		NAB_VK(vkCreateDescriptorPool(device, &pool_info, nullptr, &test.descriptor_pool));
 
 		for (uint32_t i = 0; i < 2; ++i) {
-			const VkDescriptorSetAllocateInfo allocate_info {
-				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-				.descriptorPool = test.descriptor_pool,
-				.descriptorSetCount = 1,
-				.pSetLayouts = &test.set_layout,
-			};
-			NAB_VK(vkAllocateDescriptorSets(device, &allocate_info, &test.descriptor_sets[i]));
+			test.descriptor_sets[i] = allocate_descriptor_set(*test.context, test.descriptor_pool, test.set_layout);
 			const VkDescriptorImageInfo image_info {
 				.imageView = test.targets[i].view,
 				.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,

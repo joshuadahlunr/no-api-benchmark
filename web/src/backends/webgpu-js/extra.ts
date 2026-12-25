@@ -30,13 +30,7 @@ import {
 	wordsImage,
 } from '../../harness/wgpu.ts';
 import * as wgsl from '../../../../build-js/shaders/wgsl.ts';
-
-function uploadBuffer(context: WebGPUContext, bytes: ArrayBufferView, usage: GPUBufferUsageFlags): GPUBuffer {
-	const size = alignUp(Math.max(4, bytes.byteLength), 4);
-	const buffer = context.device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
-	context.queue.writeBuffer(buffer, 0, bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	return buffer;
-}
+import { uploadBuffer } from './util.ts';
 
 // ---------------------------------------------------------------------------
 // postprocess
@@ -630,6 +624,8 @@ export async function createComputeTest(
 	const layoutFor = createComputeLayoutLookup(context, paramsLayout);
 	const { stepPipelines, stepGroups } = createComputeStepBindings(context, plan, buffers, layoutFor);
 	const { stride, paramsBuffer, paramsGroup } = createComputeParamsResources(context, plan, paramsLayout);
+	// Destructured so the test's closures do not keep the plan's initial buffer contents alive.
+	const { steps, result, resultBytes } = plan;
 	const frames = new Frames(context);
 	const dynamicOffset = new Uint32Array(1);
 	context.checkErrors();
@@ -646,7 +642,6 @@ export async function createComputeTest(
 			});
 			let boundPipeline: GPUComputePipeline | null = null;
 			let boundGroup: GPUBindGroup | null = null;
-			const steps = plan.steps;
 			for (let i = 0; i < steps.length; i++) {
 				const pipeline = stepPipelines[i];
 				if (pipeline !== boundPipeline) {
@@ -670,7 +665,7 @@ export async function createComputeTest(
 		},
 		drain: () => frames.drain(),
 		async readback(): Promise<Image> {
-			const bytes = await readBufferBytes(context, buffers[plan.result], plan.resultBytes);
+			const bytes = await readBufferBytes(context, buffers[result], resultBytes);
 			return wordsImage(bytes);
 		},
 		destroy() {

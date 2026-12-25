@@ -47,7 +47,7 @@ namespace nab::ktx2 {
 		if (vk_format >= 131 && vk_format <= 146) { // VK_FORMAT_BC1_RGB_UNORM_BLOCK .. VK_FORMAT_BC7_SRGB_BLOCK
 			const bool eight_byte_block = vk_format <= 134 || vk_format == 139 || vk_format == 140; // BC1, BC4
 			const bool srgb = vk_format == 132 || vk_format == 134 || vk_format == 136 || vk_format == 138 || vk_format == 146;
-			const FormatInfo info { 4, 4, eight_byte_block ? 8u : 16u, true, srgb };
+			const FormatInfo info { 4, 4, eight_byte_block ? 8u : 16u, srgb };
 
 			validate_invariants(info);
 			return info;
@@ -55,7 +55,7 @@ namespace nab::ktx2 {
 		if (vk_format >= 147 && vk_format <= 156) { // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK .. VK_FORMAT_EAC_R11G11_SNORM_BLOCK
 			const bool eight_byte_block = vk_format <= 150 || vk_format == 153 || vk_format == 154; // ETC2 RGB8 and RGB8A1, EAC R11
 			const bool srgb = vk_format == 148 || vk_format == 150 || vk_format == 152;
-			const FormatInfo info { 4, 4, eight_byte_block ? 8u : 16u, true, srgb };
+			const FormatInfo info { 4, 4, eight_byte_block ? 8u : 16u, srgb };
 
 			validate_invariants(info);
 			return info;
@@ -80,7 +80,7 @@ namespace nab::ktx2 {
 			static_assert(kAstcExtents.size() == (184 - 157 + 1) / 2);
 			const uint32_t astc_offset = vk_format - 157;
 			const BlockExtent extent = kAstcExtents[astc_offset / 2];
-			const FormatInfo info { extent.width, extent.height, 16, true, astc_offset % 2 == 1 };
+			const FormatInfo info { extent.width, extent.height, 16, astc_offset % 2 == 1 };
 
 			validate_invariants(info);
 			return info;
@@ -214,7 +214,7 @@ namespace nab::ktx2 {
 		for (const UncompressedFormatEntry& entry : kUncompressedFormats) {
 			if (entry.vk_format == vk_format) {
 				NAB_ASSERT(entry.block_bytes > 0, "uncompressed format byte size must be positive");
-				return FormatInfo { 1, 1, entry.block_bytes, false, entry.srgb };
+				return FormatInfo { 1, 1, entry.block_bytes, entry.srgb };
 			}
 		}
 		return std::nullopt;

@@ -15,11 +15,8 @@
 #include <nab/tests/sponza.h>
 
 #include "json.h"
+#include "png.h"
 #include "verify.h"
-
-#include <stb_image.h>
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include <stb_image_write.h>
 
 #include <algorithm>
 #include <cmath>
@@ -30,7 +27,6 @@
 #include <format>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -79,8 +75,6 @@ static void write_compute_plan(const std::string& test, const nab::Params& param
 static void run_verify_command(const PrepOptions& options);
 [[nodiscard]] static nab::VerifyResult verify_tier3_scene(const std::string& test, const nab::Params& params, const nab::Image& image, const nab::Image* reference_image);
 [[nodiscard]] static LumaStats compute_luma_stats(const nab::Image& image);
-[[nodiscard]] static std::optional<nab::Image> load_committed_reference(nab::sponza::RasterScene scene, const nab::sponza::Config& config);
-[[nodiscard]] static nab::Image load_png_image(const std::string& path);
 [[nodiscard]] static Tier3Comparison compare_tier3_structure(const nab::Image& image, const nab::Image& reference);
 [[nodiscard]] static BinaryWriter open_binary_writer(const std::string& output_path);
 template <typename Scalar> static void write_scalar(BinaryWriter& writer, Scalar value);
@@ -288,25 +282,24 @@ static void run_verify_command(const PrepOptions& options) {
 	NAB_ASSERT(!options.test.empty(), "verify command requires a test name");
 	NAB_ASSERT(!options.rgba_path.empty(), "verify command requires an RGBA input path");
 
-	std::ifstream input(options.rgba_path, std::ios::binary);
+	std::ifstream input(options.rgba_path, std::ios::binary | std::ios::ate);
 	if (!input) { throw std::runtime_error("cannot read " + options.rgba_path); }
-	std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+	std::vector<uint8_t> bytes(static_cast<size_t>(input.tellg()));
+	input.seekg(0);
+	if (!input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) { throw std::runtime_error("cannot read " + options.rgba_path); }
 	const size_t expected_bytes = static_cast<size_t>(options.width) * options.height * 4;
 	if (bytes.size() != expected_bytes) { throw std::runtime_error(std::format("rgba byte count {} != {}x{}x4", bytes.size(), options.width, options.height)); }
 	const nab::Image image { options.width, options.height, std::move(bytes) };
-	if (!options.dump_image_path.empty()) {
-		const int wrote = stbi_write_png(options.dump_image_path.c_str(), static_cast<int>(image.width), static_cast<int>(image.height), 4, image.rgba.data(), static_cast<int>(image.width * 4));
-		if (wrote == 0) { throw std::runtime_error("cannot write --dump-image " + options.dump_image_path); }
-	}
+	if (!options.dump_image_path.empty()) { nab::write_png(options.dump_image_path, image); }
 
 	nab::VerifyResult result { false, "" };
 	if (options.verify_output) {
-		nab::Image reference;
-		const nab::Image* reference_image = nullptr;
+		std::optional<nab::Image> reference;
 		if (!options.reference_path.empty()) {
-			reference = load_png_image(options.reference_path);
-			reference_image = &reference;
+			reference = nab::load_png(options.reference_path);
+			if (!reference.has_value()) { throw std::runtime_error("cannot read --reference " + options.reference_path); }
 		}
+		const nab::Image* reference_image = reference.has_value() ? &*reference : nullptr;
 		const bool is_raster_scene = options.test == nab::sponza::kName || options.test == nab::bistro::kName;
 		if (options.tier3 && is_raster_scene) {
 			result = verify_tier3_scene(options.test, options.params, image, reference_image);
@@ -341,7 +334,7 @@ static nab::VerifyResult verify_tier3_scene(const std::string& test, const nab::
 	std::optional<nab::Image> committed;
 	const nab::Image* reference = reference_image;
 	if (reference == nullptr) {
-		committed = load_committed_reference(scene, config);
+		committed = nab::load_png(nab::raster_reference_path(test, config.height, config.samples));
 		if (committed.has_value()) { reference = &(*committed); }
 	}
 	if (reference == nullptr || reference->width != image.width || reference->height != image.height) { return { true, std::format("Tier-3 scene render verified ({}x{}, mean luma {:.1f}, stddev {:.1f})", image.width, image.height, luma.mean, luma.stddev) }; }
@@ -370,46 +363,6 @@ static LumaStats compute_luma_stats(const nab::Image& image) {
 
 	NAB_ASSERT(stddev >= 0.0, "luminance standard deviation must be non-negative");
 	return { mean, stddev };
-}
-
-static std::optional<nab::Image> load_committed_reference(nab::sponza::RasterScene scene, const nab::sponza::Config& config) {
-	NAB_ASSERT(config.height > 0, "scene height must be positive");
-	NAB_ASSERT(config.samples > 0, "scene sample count must be positive");
-
-	const char* prefix = scene == nab::sponza::RasterScene::bistro ? "bistro" : "sponza";
-	const std::string path = config.samples == 4 ? std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, prefix, config.height) : std::format("{}/tests/reference/{}-{}-{}x.png", NAB_SOURCE_DIR, prefix, config.height, config.samples);
-	int width = 0;
-	int height = 0;
-	int channels = 0;
-	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
-	if (pixels == nullptr || width <= 0 || height <= 0) {
-		if (pixels != nullptr) { stbi_image_free(pixels); }
-		return std::nullopt;
-	}
-	NAB_DEFER(stbi_image_free(pixels));
-
-	const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-	return nab::Image { static_cast<uint32_t>(width), static_cast<uint32_t>(height), std::vector<uint8_t>(pixels, pixels + byte_count) };
-}
-
-static nab::Image load_png_image(const std::string& path) {
-	NAB_ASSERT(!path.empty(), "reference PNG path must be non-empty");
-
-	int width = 0;
-	int height = 0;
-	int channels = 0;
-	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
-	if (pixels == nullptr || width <= 0 || height <= 0) {
-		if (pixels != nullptr) { stbi_image_free(pixels); }
-		throw std::runtime_error("cannot read --reference " + path);
-	}
-	NAB_DEFER(stbi_image_free(pixels));
-
-	const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-	nab::Image image { static_cast<uint32_t>(width), static_cast<uint32_t>(height), std::vector<uint8_t>(pixels, pixels + byte_count) };
-
-	NAB_ASSERT(image.rgba.size() == byte_count, "loaded reference image byte count must match dimensions");
-	return image;
 }
 
 static Tier3Comparison compare_tier3_structure(const nab::Image& image, const nab::Image& reference) {

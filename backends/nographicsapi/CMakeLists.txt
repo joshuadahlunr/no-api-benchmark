@@ -30,7 +30,7 @@ nab_slang_spirv_nga(nab-nographicsapi SOURCE shaders/postprocess.slang ENTRY fsS
 nab_slang_spirv_nga(nab-nographicsapi SOURCE shaders/pipeline_create.slang ENTRY csSalted     STAGE compute  SYMBOL pipeline_create_csSalted)
 nab_slang_spirv_nga(nab-nographicsapi SOURCE shaders/pipeline_create.slang ENTRY vsFullscreen STAGE vertex   SYMBOL pipeline_create_vsFullscreen)
 nab_slang_spirv_nga(nab-nographicsapi SOURCE shaders/pipeline_create.slang ENTRY fsSalted     STAGE fragment SYMBOL pipeline_create_fsSalted)
-foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
+foreach(kernel IN LISTS NAB_KERNEL_ENTRIES)
 	nab_slang_spirv_nga(nab-nographicsapi SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
 endforeach()
 foreach(entry vsMain vsShadow vsFullscreen vsBistro)

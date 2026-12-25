@@ -49,7 +49,7 @@ namespace nab::dawn {
 		constexpr WGPUTextureFormat kDepthFormat = WGPUTextureFormat_Depth32Float;
 		constexpr WGPUTextureFormat kHdrFormat = WGPUTextureFormat_RGBA16Float;
 		constexpr uint32_t kBloomLevels = 6;
-		constexpr uint32_t kBuckets = 12; // matches shaders/bistro.slang's kBistroBuckets
+		constexpr uint32_t kBuckets = 12; // matches the texture array bindings in shaders/bistro.slang
 		constexpr uint32_t kVkFormatR16G16B16A16Sfloat = 97;
 		constexpr uint32_t kVkFormatBc1RgbaUnorm = 133;
 		constexpr uint32_t kVkFormatBc7RgbaUnormSrgb = 146;
@@ -223,7 +223,6 @@ namespace nab::dawn {
 	[[nodiscard]] static WGPUTextureUsage array_source_usage(const Sponza& state);
 	[[nodiscard]] static Target create_target(wgpudev::Device& device, uint32_t width, uint32_t height, WGPUTextureFormat format, WGPUTextureUsage usage, uint32_t mip_count = 1, uint32_t sample_count = 1);
 	static void release_target(Target& target);
-	static void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder);
 	[[nodiscard]] static WGPURenderPipeline create_scene_pipeline(wgpudev::Device& device, const RenderPipelineSpec& spec);
 	[[nodiscard]] static WGPURenderPassEncoder begin_scene_pass(WGPUCommandEncoder encoder, const RenderPassSpec& spec);
 	static void create_scene_buffers_and_samplers(Sponza& state, const scene::Scene& scene, const sponza::FrameConstants& constants);
@@ -496,19 +495,6 @@ namespace nab::dawn {
 		NAB_ASSERT(target.view == nullptr, "released target view must be null");
 	}
 
-	static void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder) {
-		wgpudev::validate_invariants(device);
-		NAB_ASSERT(encoder != nullptr, "command encoder to submit must be non-null");
-
-		NAB_DEFER(wgpuCommandEncoderRelease(encoder));
-		const WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
-		if (commands == nullptr) { throw std::runtime_error("wgpuCommandEncoderFinish failed"); }
-		NAB_DEFER(wgpuCommandBufferRelease(commands));
-		wgpuQueueSubmit(device.queue, 1, &commands);
-
-		NAB_ASSERT(commands != nullptr, "finished command buffer must be non-null");
-	}
-
 	static WGPURenderPipeline create_scene_pipeline(wgpudev::Device& device, const RenderPipelineSpec& spec) {
 		wgpudev::validate_invariants(device);
 		NAB_ASSERT(spec.layout != nullptr, "scene pipeline layout must be non-null");
@@ -626,15 +612,7 @@ namespace nab::dawn {
 		for (size_t i = 0; i < scene.materials.size(); ++i) { std::memcpy(spaced.data() + (i * state.material_stride_bytes), &scene.materials[i], sizeof(scene::Material)); }
 		state.materials = create_buffer(*state.device, spaced.size(), WGPUBufferUsage_Uniform, spaced.data());
 
-		WGPUSamplerDescriptor nearest = WGPU_SAMPLER_DESCRIPTOR_INIT;
-		nearest.magFilter = WGPUFilterMode_Nearest;
-		nearest.minFilter = WGPUFilterMode_Nearest;
-		nearest.mipmapFilter = WGPUMipmapFilterMode_Nearest;
-		nearest.addressModeU = WGPUAddressMode_ClampToEdge;
-		nearest.addressModeV = WGPUAddressMode_ClampToEdge;
-		nearest.addressModeW = WGPUAddressMode_ClampToEdge;
-		state.shadow_sampler = wgpuDeviceCreateSampler(state.device->device, &nearest);
-		if (state.shadow_sampler == nullptr) { throw std::runtime_error("wgpuDeviceCreateSampler failed"); }
+		state.shadow_sampler = create_nearest_sampler(*state.device);
 
 		WGPUSamplerDescriptor linear = WGPU_SAMPLER_DESCRIPTOR_INIT;
 		linear.magFilter = WGPUFilterMode_Linear;

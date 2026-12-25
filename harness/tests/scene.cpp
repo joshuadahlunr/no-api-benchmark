@@ -3,6 +3,8 @@
 #include <nab/assert.h>
 #include <nab/ktx2.h>
 
+#include "parallel.h"
+
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
 #define STB_IMAGE_IMPLEMENTATION
@@ -18,7 +20,7 @@
 #include <map>
 #include <stdexcept>
 #include <string_view>
-#include <thread>
+#include <utility>
 
 namespace nab::scene {
 
@@ -31,7 +33,7 @@ namespace nab::scene {
 
 	static Texture make_solid_texture(uint8_t red, uint8_t green, uint8_t blue);
 	static std::vector<Texture> decode_images(const cgltf_data& data, const std::string& directory);
-	static void load_materials(const cgltf_data& data, const std::vector<Texture>& images, Scene& scene);
+	static void load_materials(const cgltf_data& data, std::vector<Texture> images, Scene& scene);
 	static void load_geometry(const cgltf_data& data, const std::string& path, Scene& scene);
 	static void validate_invariants(const Scene& scene);
 
@@ -66,8 +68,7 @@ namespace nab::scene {
 		scene.textures.push_back(make_solid_texture(128, 128, 255)); // kDefaultNormal
 
 		const std::string directory = std::filesystem::path(path).parent_path().string();
-		const std::vector<Texture> images = decode_images(*data, directory);
-		load_materials(*data, images, scene);
+		load_materials(*data, decode_images(*data, directory), scene);
 		load_geometry(*data, path, scene);
 		if (scene.draws.empty()) { throw std::runtime_error(path + ": no triangles"); }
 
@@ -144,22 +145,7 @@ namespace nab::scene {
 	static std::vector<Texture> decode_images(const cgltf_data& data, const std::string& directory) {
 		std::vector<Texture> images(data.images_count);
 		std::vector<std::string> errors(data.images_count);
-		const auto decode_worker = [&](uint32_t worker_index, uint32_t stride) {
-			for (size_t i = worker_index; i < data.images_count; i += stride) { errors[i] = decode_single_image(data.images[i], directory, images[i]); }
-		};
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-		decode_worker(0, 1);
-#else
-		const uint32_t workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-		if (workers <= 1) {
-			decode_worker(0, 1);
-		} else {
-			std::vector<std::thread> threads;
-			threads.reserve(workers);
-			for (uint32_t worker = 0; worker < workers; ++worker) { threads.emplace_back(decode_worker, worker, workers); }
-			for (std::thread& thread : threads) { thread.join(); }
-		}
-#endif
+		parallel_for(data.images_count, 16, [&](size_t i) { errors[i] = decode_single_image(data.images[i], directory, images[i]); });
 		for (const std::string& error : errors) {
 			if (!error.empty()) { throw std::runtime_error(error); }
 		}
@@ -168,7 +154,7 @@ namespace nab::scene {
 		return images;
 	}
 
-	static uint32_t resolve_texture(const cgltf_data& data, const std::vector<Texture>& images, const cgltf_texture_view& view, uint32_t fallback, ColorSpace color_space, std::map<size_t, uint32_t>& image_to_texture, Scene& scene) {
+	static uint32_t resolve_texture(const cgltf_data& data, std::vector<Texture>& images, const cgltf_texture_view& view, uint32_t fallback, ColorSpace color_space, std::map<size_t, uint32_t>& image_to_texture, Scene& scene) {
 		// KTX2 images arrive via KHR_texture_basisu when no fallback source is present.
 		const cgltf_image* source = nullptr;
 		if (view.texture != nullptr) { source = view.texture->image != nullptr ? view.texture->image : view.texture->basisu_image; }
@@ -177,12 +163,13 @@ namespace nab::scene {
 		NAB_ASSERT(image_index < images.size(), "glTF texture image pointer must lie within images array");
 
 		const auto [iterator, added] = image_to_texture.try_emplace(image_index, static_cast<uint32_t>(scene.textures.size()));
-		if (added) { scene.textures.push_back(images[image_index]); }
+		// try_emplace admits each image once, so its pixels can move into the scene.
+		if (added) { scene.textures.push_back(std::move(images[image_index])); }
 		if (color_space == ColorSpace::SRGB) { scene.textures[iterator->second].srgb = true; }
 		return iterator->second;
 	}
 
-	static void load_materials(const cgltf_data& data, const std::vector<Texture>& images, Scene& scene) {
+	static void load_materials(const cgltf_data& data, std::vector<Texture> images, Scene& scene) {
 		NAB_ASSERT(scene.textures.size() >= 2, "default white and normal textures must be registered first");
 
 		std::map<size_t, uint32_t> image_to_texture;

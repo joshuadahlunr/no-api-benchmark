@@ -147,24 +147,6 @@ namespace nab::vk {
 
 	// --- helpers ---
 
-	[[nodiscard]] static VkDescriptorSet allocate_descriptor_set(const Context& context, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
-		validate_invariants(context);
-		NAB_ASSERT(pool != VK_NULL_HANDLE, "descriptor pool must be non-null");
-		NAB_ASSERT(layout != VK_NULL_HANDLE, "descriptor set layout must be non-null");
-
-		const VkDescriptorSetAllocateInfo allocate_info {
-			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-			.descriptorPool = pool,
-			.descriptorSetCount = 1,
-			.pSetLayouts = &layout,
-		};
-		VkDescriptorSet set = VK_NULL_HANDLE;
-		NAB_VK(vkAllocateDescriptorSets(context.device, &allocate_info, &set));
-
-		NAB_ASSERT(set != VK_NULL_HANDLE, "allocated descriptor set must be non-null");
-		return set;
-	}
-
 	static void init_resources(BindingChanges& test) {
 		NAB_ASSERT(test.context != nullptr, "binding_changes test must reference a live context");
 		NAB_ASSERT(test.config.distinct > 0, "distinct resource count must be positive");

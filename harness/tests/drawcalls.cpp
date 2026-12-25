@@ -1,10 +1,10 @@
 #include <nab/tests/drawcalls.h>
 
+#include "image_compare.h"
 #include "verify.h"
 
 #include <algorithm>
 #include <cmath>
-#include <format>
 #include <stdexcept>
 
 namespace nab::drawcalls {
@@ -119,26 +119,10 @@ namespace nab {
 
 	VerifyResult verify_drawcalls(const Params& params, const Image& image) {
 		const drawcalls::Config config = drawcalls::parse(params);
-		if (image.width != config.width || image.height != config.height) { return { false, std::format("render target is {}x{}, expected {}x{}", image.width, image.height, config.width, config.height) }; }
-		NAB_ASSERT(image.rgba.size() == static_cast<size_t>(config.width) * config.height * 4, "RGBA byte buffer must match render target dimensions");
-
-		uint64_t mismatches = 0;
-		std::string first_mismatch;
-		for (uint32_t py = 0; py < config.height; ++py) {
-			for (uint32_t px = 0; px < config.width; ++px) {
-				const uint32_t object = (py / config.cell_px) * config.grid + (px / config.cell_px);
-				const uint32_t expected = object < config.draws ? drawcalls::color_of(object) : drawcalls::kClearColor;
-				const uint8_t* pixel = &image.rgba[(static_cast<size_t>(py) * config.width + px) * 4];
-				const uint32_t actual = static_cast<uint32_t>(pixel[0]) | (static_cast<uint32_t>(pixel[1]) << 8) | (static_cast<uint32_t>(pixel[2]) << 16) | (static_cast<uint32_t>(pixel[3]) << 24);
-				if (actual != expected) {
-					if (mismatches == 0) { first_mismatch = std::format("first at ({}, {}): got {:08x}, expected {:08x}", px, py, actual, expected); }
-					++mismatches;
-				}
-			}
-		}
-		const uint64_t total_pixels = static_cast<uint64_t>(config.width) * config.height;
-		if (mismatches > 0) { return { false, std::format("{} of {} pixels wrong; {}", mismatches, total_pixels, first_mismatch) }; }
-		return { true, std::format("all {} pixels match", total_pixels) };
+		return compare_image(image, config.width, config.height, [&config](uint32_t px, uint32_t py) {
+			const uint32_t object = (py / config.cell_px) * config.grid + (px / config.cell_px);
+			return object < config.draws ? drawcalls::color_of(object) : drawcalls::kClearColor;
+		});
 	}
 
 } // namespace nab

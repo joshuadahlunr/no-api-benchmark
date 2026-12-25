@@ -123,7 +123,6 @@ namespace nab::nga {
 		gpu::Texture* texture = nullptr;
 		const scene::Texture* source = nullptr;
 		gpu::TextureDesc descriptor { };
-		uint32_t slot = 0;
 		uint32_t mip_count = 0;
 	};
 
@@ -310,7 +309,7 @@ namespace nab::nga {
 		if (test->config.samples != 1) { throw Unsupported("NoGraphicsAPI has no multisampling: its textures and PSOs have no sample count (run samples=1)"); }
 		test->gpu_driven = scene_kind == sponza::RasterScene::bistro && bistro::parse_variant(params) == bistro::Variant::gpu;
 		test->cpu_culled = scene_kind == sponza::RasterScene::bistro && !test->gpu_driven;
-		test->frames = create_frames(context, TimestampMode::ENABLED, HeapBindMode::BIND_ON_BEGIN);
+		test->frames = create_frames(context, HeapBindMode::BIND_ON_BEGIN);
 		test->gpu_pool = create_heap_pool(context.device, gpu::MemoryType::gpu_only);
 		test->cpu_pool = create_heap_pool(context.device, gpu::MemoryType::cpu_visible);
 		test->texture_pool = create_texture_pool(context.device);
@@ -547,7 +546,7 @@ namespace nab::nga {
 				};
 				gpu::Texture* const texture = create_pooled_texture(state.texture_pool, descriptor);
 				gpu::write_texture_descriptor(state.context.texture_heap, slot, texture, gpu::TextureDescriptorType::sampled);
-				pending_textures.push_back({ texture, &source, descriptor, slot, 0 });
+				pending_textures.push_back({ texture, &source, descriptor, 0 });
 				return;
 			}
 			const uint32_t mip_count = scene::mip_count(source.width, source.height);
@@ -560,7 +559,7 @@ namespace nab::nga {
 			};
 			gpu::Texture* const texture = create_pooled_texture(state.texture_pool, descriptor);
 			gpu::write_texture_descriptor(state.context.texture_heap, slot, texture, gpu::TextureDescriptorType::sampled);
-			pending_textures.push_back({ texture, &source, descriptor, slot, mip_count });
+			pending_textures.push_back({ texture, &source, descriptor, mip_count });
 		};
 		for (uint32_t i = 0; i < scene.textures.size(); ++i) { queue_texture(scene.textures[i], state.first_texture_slot + i); }
 		queue_texture(sky, state.sky_slot);

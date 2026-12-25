@@ -23,8 +23,8 @@ CACHE = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".ca
 INDEX = "https://googlechromelabs.github.io/chrome-for-testing/"
 
 
-def cft_platform() -> str:
-	"""Returns the Chrome for Testing platform identifier for the current host."""
+def cft_platform() -> str | None:
+	"""Returns the Chrome for Testing platform identifier for the current host, or None when it has no build."""
 	machine = platform.machine().lower()
 	if sys.platform.startswith("linux") and machine in ("x86_64", "amd64"):
 		return "linux64"
@@ -32,7 +32,7 @@ def cft_platform() -> str:
 		return "mac-arm64" if machine == "arm64" else "mac-x64"
 	if sys.platform == "win32":
 		return "win64"
-	sys.exit(f"Chrome for Testing has no build for {sys.platform}/{machine}")
+	return None
 
 
 def fetch_json(name: str) -> dict:
@@ -49,6 +49,15 @@ def chrome_binary_path(destination: pathlib.Path, platform_name: str) -> pathlib
 	return destination / f"chrome-{platform_name}" / executable_name
 
 
+def pinned_binary() -> pathlib.Path | None:
+	"""Returns the downloaded pinned Chrome executable, or None when it is missing or has no build for this host."""
+	platform_name = cft_platform()
+	if platform_name is None:
+		return None
+	binary = chrome_binary_path(CACHE / PIN.read_text().strip(), platform_name)
+	return binary if binary.exists() else None
+
+
 def main() -> int:
 	"""CLI entry point for pinning and downloading Chrome for Testing."""
 	parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -59,14 +68,15 @@ def main() -> int:
 		version = fetch_json("last-known-good-versions.json")["channels"]["Stable"]["version"]
 		PIN.write_text(version + "\n")
 		print(f"pinned Chrome for Testing {version} in {PIN}")
-	version = PIN.read_text().strip()
-	platform_name = cft_platform()
-	destination = CACHE / version
-	binary = chrome_binary_path(destination, platform_name)
-	if binary.exists():
+	if binary := pinned_binary():
 		print(binary)
 		return 0
 
+	version = PIN.read_text().strip()
+	platform_name = cft_platform()
+	if platform_name is None:
+		sys.exit(f"Chrome for Testing has no build for {sys.platform}/{platform.machine()}")
+	destination = CACHE / version
 	versions = fetch_json("known-good-versions-with-downloads.json")["versions"]
 	entry = next((item for item in versions if item["version"] == version), None)
 	if entry is None:
@@ -84,7 +94,7 @@ def main() -> int:
 			mode = info.external_attr >> 16
 			if mode:
 				os.chmod(destination / info.filename, mode)
-	print(binary)
+	print(chrome_binary_path(destination, platform_name))
 	return 0
 
 

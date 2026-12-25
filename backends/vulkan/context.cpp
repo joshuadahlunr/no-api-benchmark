@@ -25,17 +25,7 @@ namespace nab::vk {
 		NAB_DEFER(if (!committed) { release_context(context); });
 
 		const vkdev::Requirements requirements = build_device_requirements();
-		context.device_state = vkdev::create_device(options, requirements);
-		context.instance = context.device_state.instance;
-		context.physical_device = context.device_state.physical_device;
-		context.device = context.device_state.device;
-		context.queue = context.device_state.queue;
-		context.queue_family = context.device_state.queue_family;
-		context.properties = context.device_state.properties;
-		context.features = context.device_state.features;
-		context.timestamp_period_ns = context.device_state.timestamp_period_ns;
-		context.timestamp_mask = context.device_state.timestamp_mask;
-		context.info = context.device_state.info;
+		static_cast<vkdev::Device&>(context) = vkdev::create_device(options, requirements);
 
 		const VmaVulkanFunctions functions {
 			.vkGetInstanceProcAddr = vkGetInstanceProcAddr,
@@ -86,7 +76,7 @@ namespace nab::vk {
 	}
 
 	void validate_invariants(const Context& context) {
-		vkdev::validate_invariants(context.device_state);
+		vkdev::validate_invariants(context);
 		NAB_ASSERT(context.instance != VK_NULL_HANDLE, "Vulkan instance must be initialized");
 		NAB_ASSERT(context.physical_device != VK_NULL_HANDLE, "Vulkan physical device must be initialized");
 		NAB_ASSERT(context.device != VK_NULL_HANDLE, "Vulkan logical device must be initialized");
@@ -303,12 +293,14 @@ namespace nab::vk {
 		return target;
 	}
 
-	Image create_image(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage) {
+	Image create_image(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t mip_levels, uint32_t sample_count) {
 		validate_invariants(context);
 		NAB_ASSERT(width > 0, "image width must be positive");
 		NAB_ASSERT(height > 0, "image height must be positive");
 		NAB_ASSERT(format != VK_FORMAT_UNDEFINED, "image format must be defined");
 		NAB_ASSERT(usage != 0, "image usage must be non-zero");
+		NAB_ASSERT(mip_levels > 0, "image mip count must be positive");
+		NAB_ASSERT(sample_count > 0, "image sample count must be positive");
 
 		Image result;
 		bool committed = false;
@@ -322,9 +314,9 @@ namespace nab::vk {
 			.imageType = VK_IMAGE_TYPE_2D,
 			.format = format,
 			.extent = { width, height, 1 },
-			.mipLevels = 1,
+			.mipLevels = mip_levels,
 			.arrayLayers = 1,
-			.samples = VK_SAMPLE_COUNT_1_BIT,
+			.samples = static_cast<VkSampleCountFlagBits>(sample_count),
 			.tiling = VK_IMAGE_TILING_OPTIMAL,
 			.usage = usage,
 			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -332,12 +324,13 @@ namespace nab::vk {
 		const VmaAllocationCreateInfo allocation_info { .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE };
 		NAB_VK(vmaCreateImage(context.allocator, &image_info, &allocation_info, &result.image, &result.allocation, nullptr));
 
+		const VkImageAspectFlags aspect = format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 		const VkImageViewCreateInfo view_info {
 			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
 			.image = result.image,
 			.viewType = VK_IMAGE_VIEW_TYPE_2D,
 			.format = format,
-			.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+			.subresourceRange = { aspect, 0, mip_levels, 0, 1 },
 		};
 		NAB_VK(vkCreateImageView(context.device, &view_info, nullptr, &result.view));
 		committed = true;
@@ -494,6 +487,24 @@ namespace nab::vk {
 		return sampler;
 	}
 
+	VkDescriptorSet allocate_descriptor_set(const Context& context, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
+		validate_invariants(context);
+		NAB_ASSERT(pool != VK_NULL_HANDLE, "descriptor pool must be non-null");
+		NAB_ASSERT(layout != VK_NULL_HANDLE, "descriptor set layout must be non-null");
+
+		const VkDescriptorSetAllocateInfo allocate_info {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = pool,
+			.descriptorSetCount = 1,
+			.pSetLayouts = &layout,
+		};
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		NAB_VK(vkAllocateDescriptorSets(context.device, &allocate_info, &set));
+
+		NAB_ASSERT(set != VK_NULL_HANDLE, "allocated descriptor set must be non-null");
+		return set;
+	}
+
 	VkShaderModule create_shader(const Context& context, const unsigned char* spirv, size_t size_bytes) {
 		validate_invariants(context);
 		NAB_ASSERT(spirv != nullptr, "SPIR-V pointer must be non-null");
@@ -646,7 +657,7 @@ namespace nab::vk {
 		if (context.pipeline_cache != VK_NULL_HANDLE) { vkDestroyPipelineCache(context.device, context.pipeline_cache, nullptr); }
 		if (context.one_shot_pool != VK_NULL_HANDLE) { vkDestroyCommandPool(context.device, context.one_shot_pool, nullptr); }
 		if (context.allocator != nullptr) { vmaDestroyAllocator(context.allocator); }
-		vkdev::destroy_device(context.device_state);
+		vkdev::destroy_device(context);
 		context = { };
 
 		NAB_ASSERT(context.device == VK_NULL_HANDLE, "released Vulkan device must be null");

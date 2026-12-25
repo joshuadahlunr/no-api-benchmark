@@ -1,5 +1,7 @@
 #include "vk_device.h"
 
+#include <nab/vulkan_info.h>
+
 #include <VkBootstrap.h>
 
 #include <algorithm>
@@ -106,9 +108,7 @@ namespace nab::vkdev {
 
 	// --- helpers ---
 
-	static constexpr uint32_t kNvidiaVendorId = 0x10DEu;
 #if defined(_WIN32)
-	static constexpr uint32_t kIntelVendorId = 0x8086u;
 #endif
 
 	static constexpr std::array<int, 5> kDeviceTypeRank = {
@@ -132,28 +132,6 @@ namespace nab::vkdev {
 		NAB_ASSERT(rank >= 0, "device type rank must be non-negative");
 		NAB_ASSERT(rank <= 4, "device type rank must not exceed CPU fallback rank");
 		return rank;
-	}
-
-	static std::string version_string(uint32_t packed_version) {
-		const std::string formatted = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(packed_version), VK_API_VERSION_MINOR(packed_version), VK_API_VERSION_PATCH(packed_version));
-
-		NAB_ASSERT(!formatted.empty(), "formatted Vulkan version must be non-empty");
-		return formatted;
-	}
-
-	// Decode vendor-specific Vulkan driverVersion bit layouts.
-	static std::string driver_version_string(uint32_t vendor_id, uint32_t driver_version) {
-		if (vendor_id == kNvidiaVendorId) {
-			// NVIDIA encodes driver versions as 10.8.8.6 bits.
-			return std::format("{}.{}.{}.{}", driver_version >> 22, (driver_version >> 14) & 0xffu, (driver_version >> 6) & 0xffu, driver_version & 0x3fu);
-		}
-#if defined(_WIN32)
-		if (vendor_id == kIntelVendorId) {
-			// Intel on Windows encodes driver versions as 18.14 bits.
-			return std::format("{}.{}", driver_version >> 14, driver_version & 0x3fffu);
-		}
-#endif
-		return version_string(driver_version);
 	}
 
 	static VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT /*message_type*/, const VkDebugUtilsMessengerCallbackDataEXT* callback_data, void* /*userdata*/) {
@@ -270,7 +248,7 @@ namespace nab::vkdev {
 		NAB_ASSERT(valid_bits <= 64, "timestamp valid bit count cannot exceed 64");
 
 		const TimestampConfig config {
-			.mask = valid_bits >= 64 ? ~0ull : ((1ull << valid_bits) - 1),
+			.mask = vkinfo::timestamp_mask(valid_bits),
 			.period_ns = static_cast<double>(properties.limits.timestampPeriod),
 		};
 
@@ -292,14 +270,14 @@ namespace nab::vkdev {
 
 		DeviceInfo info;
 		info.api = "vulkan";
-		info.api_version = version_string(properties.apiVersion);
+		info.api_version = vkinfo::version_string(properties.apiVersion);
 		info.device_name = properties.deviceName;
 		info.driver_name = driver.driverName;
 		info.driver_info = driver.driverInfo;
-		info.driver_version = driver_version_string(properties.vendorID, properties.driverVersion);
+		info.driver_version = vkinfo::driver_version_string(properties.vendorID, properties.driverVersion);
 		info.vendor_id = properties.vendorID;
 		info.device_id = properties.deviceID;
-		info.extra["loader_version"] = version_string(volkGetInstanceVersion());
+		info.extra["loader_version"] = vkinfo::version_string(volkGetInstanceVersion());
 		info.extra["multi_draw_indirect"] = features.multiDrawIndirect != VK_FALSE ? "true" : "false";
 
 		NAB_ASSERT(info.api == "vulkan", "populated device info API must be vulkan");

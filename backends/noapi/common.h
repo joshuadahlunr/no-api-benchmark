@@ -53,7 +53,7 @@ namespace nab::noapi {
 		uint32_t height = 0;
 	};
 
-	[[nodiscard]] Texture create_texture(GpuQueue* queue, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage);
+	[[nodiscard]] Texture create_texture(GpuQueue* queue, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage, FORMAT format = FORMAT_RGBA8_UNORM, uint32_t mips = 1, uint32_t samples = 1);
 	void free_texture(GpuQueue* queue, Texture& texture);
 	// Uploads tightly packed RGBA8 pixels synchronously via staging and gpuCopyToTexture.
 	void upload_texture(GpuQueue* queue, const Texture& texture, const void* rgba);

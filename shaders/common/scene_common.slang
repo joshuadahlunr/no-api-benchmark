@@ -46,8 +46,6 @@ struct SceneMaterial {
 	uint padding;
 }
 
-static const uint kSceneAlphaMask = 1;
-static const uint kSceneDoubleSided = 2;
 static const uint kSceneBaseColorLinear = 4;  // sampled from an sRGB format, already linear
 static const uint kSceneOcclusionInRed = 8;   // the metallic-roughness texture's red channel is ambient occlusion
 static const uint kSceneNormalGreenDown = 16; // the normal map is DirectX's way up

@@ -51,11 +51,11 @@ def fetch_file(name: str, asset: dict, relative_path: str, digest: str) -> bool:
 	return True
 
 
-def fetch(name: str, asset: dict) -> bool:
-	"""Downloads and verifies all files for a single asset in parallel."""
+def fetch(assets: dict[str, dict]) -> bool:
+	"""Downloads and verifies every file of the given assets through one shared worker pool."""
+	jobs = [(name, asset, *item) for name, asset in assets.items() for item in sorted(asset["files"].items())]
 	with concurrent.futures.ThreadPoolExecutor(8) as pool:
-		results = pool.map(lambda item: fetch_file(name, asset, *item), sorted(asset["files"].items()))
-		return all(list(results))
+		return all(list(pool.map(lambda job: fetch_file(*job), jobs)))
 
 
 def main() -> int:
@@ -72,7 +72,7 @@ def main() -> int:
 	unknown = [name for name in arguments.assets if name not in manifest]
 	if unknown:
 		sys.exit(f"unknown asset(s) {unknown}; known: {', '.join(manifest)}")
-	all_verified = all([fetch(name, manifest[name]) for name in (arguments.assets or manifest)])
+	all_verified = fetch({name: manifest[name] for name in (arguments.assets or manifest)})
 	print("all assets present and verified" if all_verified else "some files failed verification", file=sys.stderr)
 	return 0 if all_verified else 1
 

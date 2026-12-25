@@ -1,5 +1,7 @@
 #include "context.h"
 
+#include <nab/vulkan_info.h>
+
 #include <NoGraphicsAPIUtility/texture_upload.hpp>
 #include <NoGraphicsAPIUtility/upload_queue.hpp>
 
@@ -27,7 +29,6 @@ namespace nab::nga {
 
 	[[nodiscard]] static std::string take_errors();
 	[[nodiscard]] static uint64_t align_up(uint64_t value, uint64_t alignment);
-	[[nodiscard]] static uint64_t compute_timestamp_mask(uint32_t valid_bits);
 	[[nodiscard]] static gpu::Device* create_nga_device(const BackendOptions& options);
 	static void release_context_handles(Context& context);
 	static void describe_vulkan_device(DeviceInfo& info, const char* device_name);
@@ -229,7 +230,7 @@ namespace nab::nga {
 		const gpu::DeviceCaps& capabilities = gpu::get_device_caps(context.device);
 		if (!options.device.empty() && std::string(capabilities.device_name).find(options.device) == std::string::npos) { throw std::runtime_error(std::format("NoGraphicsAPI chose '{}', which does not match --device {}; it has no device selection", capabilities.device_name, options.device)); }
 		context.timestamp_period_ns = capabilities.timestamp_period_ns;
-		context.timestamp_mask = compute_timestamp_mask(capabilities.timestamp_valid_bits);
+		context.timestamp_mask = vkinfo::timestamp_mask(capabilities.timestamp_valid_bits);
 		context.device_name = capabilities.device_name;
 		context.mesh_shaders = capabilities.indirect_mesh_draw;
 		context.texture_slots = create_slot_allocator(kTextureSlotCapacity);
@@ -487,13 +488,12 @@ namespace nab::nga {
 		nga::validate_invariants(*uploader.context);
 	}
 
-	Frames create_frames(Context& context, TimestampMode timestamp_mode, HeapBindMode heap_bind_mode) {
+	Frames create_frames(Context& context, HeapBindMode heap_bind_mode) {
 		validate_invariants(context);
 
 		Frames frames { };
 		frames.context = &context;
-		const bool can_timestamp = context.timestamp_period_ns > 0.0 && context.timestamp_mask != 0;
-		frames.timestamps_enabled = timestamp_mode == TimestampMode::ENABLED && can_timestamp;
+		frames.timestamps_enabled = context.timestamp_period_ns > 0.0 && context.timestamp_mask != 0;
 		frames.bind_heaps_enabled = heap_bind_mode == HeapBindMode::BIND_ON_BEGIN;
 
 		bool committed = false;
@@ -605,12 +605,6 @@ namespace nab::nga {
 		gpu::barrier(commands, gpu::Stage::compute, gpu::Access::shader_write, gpu::Stage::compute, gpu::Access::shader_read | gpu::Access::shader_write);
 	}
 
-	void barrier_color_to_sampled(gpu::CommandBuffer* commands) {
-		NAB_ASSERT(commands != nullptr, "color-to-sampled barrier requires a command buffer");
-
-		gpu::barrier(commands, gpu::Stage::color_output, gpu::Access::color_write, gpu::Stage::fragment, gpu::Access::shader_read);
-	}
-
 	void barrier_all(gpu::CommandBuffer* commands) {
 		NAB_ASSERT(commands != nullptr, "full barrier requires a command buffer");
 
@@ -655,21 +649,6 @@ namespace nab::nga {
 		return aligned;
 	}
 
-	static uint64_t compute_timestamp_mask(uint32_t valid_bits) {
-		if (valid_bits == 0) { return 0ull; }
-		if (valid_bits >= 64) { return ~0ull; }
-		const uint64_t mask = (1ull << valid_bits) - 1;
-
-		NAB_ASSERT(mask != 0, "positive timestamp bit width must produce non-zero mask");
-		return mask;
-	}
-
-	static std::string format_driver_version(uint32_t vendor_id, uint32_t raw_version) {
-		constexpr uint32_t kNvidiaVendorId = 0x10deu;
-		if (vendor_id == kNvidiaVendorId) { return std::format("{}.{}.{}.{}", (raw_version >> 22) & 0x3ffu, (raw_version >> 14) & 0xffu, (raw_version >> 6) & 0xffu, raw_version & 0x3fu); }
-		return std::format("{}.{}.{}", VK_API_VERSION_MAJOR(raw_version), VK_API_VERSION_MINOR(raw_version), VK_API_VERSION_PATCH(raw_version));
-	}
-
 	/// Reads Vulkan driver properties for the named physical device through a temporary instance.
 	/// Called lazily outside startup timing because NoGraphicsAPI exposes only the device name.
 	static void describe_vulkan_device(DeviceInfo& info, const char* device_name) {
@@ -699,10 +678,10 @@ namespace nab::nga {
 			vkGetPhysicalDeviceProperties2(physical_device, &properties2);
 			if (std::strcmp(properties2.properties.deviceName, device_name) != 0) { continue; }
 			const VkPhysicalDeviceProperties& properties = properties2.properties;
-			info.api_version = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(properties.apiVersion), VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
+			info.api_version = vkinfo::version_string(properties.apiVersion);
 			info.vendor_id = properties.vendorID;
 			info.device_id = properties.deviceID;
-			info.driver_version = format_driver_version(properties.vendorID, properties.driverVersion);
+			info.driver_version = vkinfo::driver_version_string(properties.vendorID, properties.driverVersion);
 			info.driver_name = driver.driverName;
 			info.driver_info = driver.driverInfo;
 			break;

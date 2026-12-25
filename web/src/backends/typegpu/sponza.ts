@@ -16,6 +16,8 @@ import {
 	bistroCullCpu,
 	INDIRECT_CMD_BYTES,
 	type LoadedRasterScene,
+	sceneFrameData,
+	type SceneFrameData,
 	loadPreparedScene,
 	mipCount,
 	vkFormatToWebGPU,
@@ -1450,7 +1452,7 @@ type BistroGpuResources = ReturnType<typeof buildBistroGpuResources>;
 // --- Frame recording and test factory ---
 
 interface SceneRuntime {
-	scene: LoadedRasterScene;
+	scene: SceneFrameData;
 	mode: SceneMode;
 	geometry: GeometryBuffers;
 	targets: SceneTargets;
@@ -1656,7 +1658,7 @@ function createSceneRuntime(
 			: null;
 
 	return {
-		scene,
+		scene: sceneFrameData(scene),
 		mode,
 		geometry,
 		targets,
@@ -1694,7 +1696,7 @@ function buildTypeGpuScene(root: TgpuRoot, context: WebGPUContext, scene: Loaded
 
 			const startMs = performance.now();
 			if (mode === 'bistro-cpu') {
-				bistroCullCpu(scene.constantsF32, scene.draws, shadowList, mainList);
+				bistroCullCpu(runtime.scene.constantsF32, runtime.scene.draws, shadowList, mainList);
 			}
 
 			const rawEncoder = frames.begin();
@@ -1718,7 +1720,7 @@ function buildTypeGpuScene(root: TgpuRoot, context: WebGPUContext, scene: Loaded
 			return { cpu_ns, gpu };
 		},
 		drain: () => frames.drain(),
-		readback: () => readTextureRgba8(context, runtime.targets.rawColorTexture, scene.width, scene.height),
+		readback: () => readTextureRgba8(context, runtime.targets.rawColorTexture, runtime.scene.width, runtime.scene.height),
 		destroy() {
 			frames.destroy();
 			for (const item of destroyables) {

@@ -2,6 +2,7 @@
 function(nab_noapi_tests target)
 	set(noapi_directory "${PROJECT_SOURCE_DIR}/backends/noapi")
 	target_sources(${target} PRIVATE
+		${noapi_directory}/backend.cpp
 		${noapi_directory}/common.cpp
 		${noapi_directory}/compute.cpp
 		${noapi_directory}/drawcalls.cpp

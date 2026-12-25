@@ -61,7 +61,7 @@ namespace nab::nga {
 
 		auto test = std::make_unique<Postprocess>(context);
 		test->config = postprocess::parse(params);
-		test->frames = create_frames(context, TimestampMode::ENABLED, HeapBindMode::BIND_ON_BEGIN);
+		test->frames = create_frames(context, HeapBindMode::BIND_ON_BEGIN);
 		test->cpu_pool = create_heap_pool(context.device, gpu::MemoryType::cpu_visible);
 		test->texture_pool = create_texture_pool(context.device, 64ull << 20);
 

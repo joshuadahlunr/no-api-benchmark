@@ -1,15 +1,15 @@
 #include <nab/tests/bistro.h>
 #include <nab/tests/sponza.h>
 
+#include "png.h"
 #include "verify.h"
-
-#include <stb_image.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <stdexcept>
 
 namespace nab {
@@ -435,24 +435,14 @@ namespace nab {
 		const double mean = sum / (static_cast<double>(image.rgba.size() / 4) * 3.0);
 		if (mean < 8.0 || mean > 247.0) { return { false, std::format("mean brightness {:.1f} of 255: nothing rendered", mean) }; }
 
-		Image committed;
+		std::optional<Image> committed;
 		double min_psnr = kMinPsnrSameRun;
 		const char* against = "the reference backend's image";
 		if (reference == nullptr) {
-			// 4x MSAA references omit a suffix while other sample counts append -<N>x.
-			const std::string path = samples == 4 ? std::format("{}/tests/reference/{}-{}.png", NAB_SOURCE_DIR, test, height) : std::format("{}/tests/reference/{}-{}-{}x.png", NAB_SOURCE_DIR, test, height, samples);
-			int ref_width = 0;
-			int ref_height = 0;
-			int channels = 0;
-			stbi_uc* pixels = stbi_load(path.c_str(), &ref_width, &ref_height, &channels, 4);
-			if (pixels == nullptr) { return { false, std::format("no --reference given and {} is missing", path) }; }
-			NAB_DEFER(stbi_image_free(pixels));
-			committed = {
-				static_cast<uint32_t>(ref_width),
-				static_cast<uint32_t>(ref_height),
-				std::vector<uint8_t>(pixels, pixels + static_cast<size_t>(ref_width) * static_cast<size_t>(ref_height) * 4),
-			};
-			reference = &committed;
+			const std::string path = raster_reference_path(test, height, samples);
+			committed = load_png(path);
+			if (!committed.has_value()) { return { false, std::format("no --reference given and {} is missing", path) }; }
+			reference = &*committed;
 			min_psnr = kMinPsnrCommitted;
 			against = "the committed reference";
 		}

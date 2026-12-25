@@ -74,7 +74,7 @@ namespace nab::nga {
 
 		auto test = std::make_unique<BindingChanges>(context);
 		test->config = binding_changes::parse(params);
-		test->frames = create_frames(context, TimestampMode::ENABLED, HeapBindMode::BIND_ON_BEGIN);
+		test->frames = create_frames(context, HeapBindMode::BIND_ON_BEGIN);
 		test->gpu_pool = create_heap_pool(context.device, gpu::MemoryType::gpu_only);
 		test->cpu_pool = create_heap_pool(context.device, gpu::MemoryType::cpu_visible);
 		test->texture_pool = create_texture_pool(context.device, 64ull << 20);

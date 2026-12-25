@@ -17,7 +17,6 @@ namespace nab::ktx2 {
 		uint32_t block_width = 1;
 		uint32_t block_height = 1;
 		uint32_t block_bytes = 0;
-		bool compressed = false;
 		bool srgb = false;
 	};
 

@@ -24,7 +24,6 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-STATUS_EXIT = {0: "ok", 2: "verify_failed", 3: "unsupported"}
 
 
 def git(*arguments: str, cwd: pathlib.Path = ROOT) -> str:

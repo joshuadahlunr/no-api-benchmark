@@ -81,8 +81,6 @@ namespace nab::scene {
 		std::vector<Texture> textures;
 		std::array<float, 3> bmin { };
 		std::array<float, 3> bmax { };
-
-		[[nodiscard]] uint64_t triangles() const { return indices.size() / 3; }
 	};
 
 	inline constexpr uint32_t kDefaultWhite = 0; // texture index 0 in every scene

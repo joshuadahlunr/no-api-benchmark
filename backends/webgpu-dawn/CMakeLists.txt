@@ -40,6 +40,6 @@ nab_slang_wgsl(nab-webgpu-dawn SOURCE shaders/bistro.slang ENTRY fsMasked STAGE 
 nab_slang_wgsl(nab-webgpu-dawn SOURCE shaders/bistro_cull.slang ENTRY csCull STAGE compute SYMBOL bistro_cs_cull)
 nab_slang_wgsl(nab-webgpu-dawn SOURCE shaders/mipgen.slang ENTRY vsFullscreen STAGE vertex   SYMBOL mipgen_vs)
 nab_slang_wgsl(nab-webgpu-dawn SOURCE shaders/mipgen.slang ENTRY fsDownsample STAGE fragment SYMBOL mipgen_fs)
-foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
+foreach(kernel IN LISTS NAB_KERNEL_ENTRIES)
 	nab_slang_wgsl(nab-webgpu-dawn SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
 endforeach()

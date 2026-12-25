@@ -198,15 +198,6 @@ namespace nab {
 		validate_invariants(writer);
 	}
 
-	inline void json_null(JsonWriter& writer) {
-		validate_invariants(writer);
-
-		json_value_prefix(writer);
-		writer.output += "null";
-
-		validate_invariants(writer);
-	}
-
 	template <typename Value> inline void json_field(JsonWriter& writer, std::string_view key, const Value& value) {
 		json_key(writer, key);
 		json_value(writer, value);

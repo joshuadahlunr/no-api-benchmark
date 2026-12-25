@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -158,11 +159,13 @@ namespace nab::noapi {
 		return output;
 	}
 
-	Texture create_texture(GpuQueue* queue, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage) {
+	Texture create_texture(GpuQueue* queue, uint32_t width, uint32_t height, TEXTURE_USAGE_FLAGS usage, FORMAT format, uint32_t mips, uint32_t samples) {
 		NAB_ASSERT(queue != nullptr, "queue must be non-null");
 		NAB_ASSERT(width > 0, "texture width must be positive");
 		NAB_ASSERT(height > 0, "texture height must be positive");
 		NAB_ASSERT(usage != 0, "texture usage flags must be non-zero");
+		NAB_ASSERT(mips > 0, "texture mip count must be positive");
+		NAB_ASSERT(samples > 0, "texture sample count must be positive");
 
 		Texture texture;
 		texture.width = width;
@@ -170,7 +173,9 @@ namespace nab::noapi {
 		const GpuTextureDesc descriptor {
 			.type = TEXTURE_2D,
 			.dimensions = { width, height, 1 },
-			.format = FORMAT_RGBA8_UNORM,
+			.mipCount = mips,
+			.sampleCount = samples,
+			.format = format,
 			.usage = usage,
 		};
 		texture.memory = static_cast<gpu*>(gpuMalloc(queue, gpuTextureSizeAlign(queue, descriptor), MEMORY_TEXTURE));
@@ -178,7 +183,7 @@ namespace nab::noapi {
 		NAB_DEFER(if (!committed && texture.memory != nullptr) { gpuFree(queue, texture.memory); });
 
 		texture.texture = texture.memory != nullptr ? gpuCreateTexture(queue, descriptor, texture.memory) : nullptr;
-		if (texture.texture == nullptr) { throw std::runtime_error("gpuCreateTexture failed"); }
+		if (texture.texture == nullptr) { throw std::runtime_error(std::format("gpuCreateTexture failed for a {}x{} texture of format {} with {} mips and usage {:#x}", width, height, static_cast<int>(format), mips, static_cast<unsigned>(usage))); }
 		committed = true;
 
 		validate_invariants(texture);

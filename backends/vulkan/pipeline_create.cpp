@@ -176,14 +176,7 @@ namespace nab::vk {
 		NAB_VK(vkCreateDescriptorPool(test.context->device, &pool_info, nullptr, &descriptor_pool));
 		NAB_DEFER(vkDestroyDescriptorPool(test.context->device, descriptor_pool, nullptr));
 
-		const VkDescriptorSetAllocateInfo allocate_info {
-			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-			.descriptorPool = descriptor_pool,
-			.descriptorSetCount = 1,
-			.pSetLayouts = &test.set_layout,
-		};
-		VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
-		NAB_VK(vkAllocateDescriptorSets(test.context->device, &allocate_info, &descriptor_set));
+		const VkDescriptorSet descriptor_set = allocate_descriptor_set(*test.context, descriptor_pool, test.set_layout);
 
 		const VkDescriptorBufferInfo buffer_info { buffer.buffer, 0, VK_WHOLE_SIZE };
 		const VkWriteDescriptorSet write {

@@ -43,6 +43,6 @@ nab_slang_spirv(nab-lightweightvk SOURCE shaders/scene_post.slang ENTRY fsCompos
 foreach(entry fsGtao fsBloomDown fsBloomUp)
 	nab_slang_spirv(nab-lightweightvk SOURCE shaders/scene_post.slang ENTRY ${entry} STAGE fragment SYMBOL post_${entry} NO_INVERT_Y)
 endforeach()
-foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
+foreach(kernel IN LISTS NAB_KERNEL_ENTRIES)
 	nab_slang_spirv(nab-lightweightvk SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel} NO_INVERT_Y)
 endforeach()

@@ -12,11 +12,6 @@
 
 namespace nab::vk {
 
-	enum class TimestampMode : uint8_t {
-		DISABLED,
-		ENABLED,
-	};
-
 	struct FrameSlot {
 		VkCommandPool pool = VK_NULL_HANDLE;
 		VkCommandBuffer command_buffer = VK_NULL_HANDLE;
@@ -32,10 +27,9 @@ namespace nab::vk {
 		Context* context = nullptr;
 		std::array<FrameSlot, kInFlight> slots { };
 		FrameSlot* current = nullptr;
-		TimestampMode timestamp_mode = TimestampMode::ENABLED;
 	};
 
-	[[nodiscard]] Frames create_frames(Context& context, TimestampMode timestamp_mode = TimestampMode::ENABLED);
+	[[nodiscard]] Frames create_frames(Context& context);
 	void destroy_frames(Frames& frames);
 	// Runs outside the timed region to wait on the slot for index and return any completed GPU sample.
 	[[nodiscard]] std::optional<GpuSample> acquire_frame(Frames& frames, uint64_t index);

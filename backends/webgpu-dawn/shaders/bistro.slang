@@ -7,8 +7,6 @@
 
 import bistro_common;
 
-static const uint kBistroBuckets = 12;  // backends/webgpu-dawn/sponza.cpp's kBuckets
-
 [[vk::binding(0, 0)]] ConstantBuffer<SceneFrame> frame;
 [[vk::binding(1, 0)]] Texture2D<float4> shadowMap;
 [[vk::binding(2, 0)]] SamplerState shadowSampler;    // nearest, clamped

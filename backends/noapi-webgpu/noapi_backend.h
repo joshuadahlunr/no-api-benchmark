@@ -9,20 +9,13 @@
 
 #include <webgpu/noapi.hpp>
 
+#include "../noapi/diagnostics.h"
+
 #include <cstddef>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <vector>
 
 namespace nab::noapi {
-
-	/// Thread-safe record of unsupported-operation diagnostics reported by no-api's callback.
-	/// Held behind a pointer so Context stays movable without invalidating the callback userdata.
-	struct DiagnosticLog {
-		std::mutex mutex;
-		std::vector<std::string> unsupported;
-	};
 
 	struct Context {
 		static constexpr bool kLazyGraphicsPipeline = true;

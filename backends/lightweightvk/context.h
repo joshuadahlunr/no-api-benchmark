@@ -19,11 +19,6 @@
 
 namespace nab::lvkb {
 
-	enum class TimestampMode {
-		DISABLED,
-		ENABLED,
-	};
-
 	struct Context {
 		std::unique_ptr<lvk::IContext> lvk_context;
 		DeviceInfo info;
@@ -66,9 +61,9 @@ namespace nab::lvkb {
 		std::array<FrameSlot, kInFlight> slots { };
 		FrameSlot* current = nullptr;
 		lvk::ICommandBuffer* command_buffer = nullptr;
-		TimestampMode timestamp_mode = TimestampMode::ENABLED;
+		bool timestamps_enabled = false; // false when the device lacks queue timestamps
 
-		explicit Frames(Context& owner_context, TimestampMode mode = TimestampMode::ENABLED);
+		explicit Frames(Context& owner_context);
 		~Frames();
 		Frames(const Frames&) = delete;
 		Frames& operator=(const Frames&) = delete;

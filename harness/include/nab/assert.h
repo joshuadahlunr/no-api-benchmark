@@ -26,7 +26,6 @@
 namespace nab::detail {
 	template <typename Callback> struct ScopeExit {
 		Callback callback;
-		bool active = true;
 
 		explicit ScopeExit(Callback initial_callback) : callback(std::move(initial_callback)) { }
 		ScopeExit(const ScopeExit&) = delete;
@@ -34,11 +33,7 @@ namespace nab::detail {
 		ScopeExit(ScopeExit&&) = delete;
 		ScopeExit& operator=(ScopeExit&&) = delete;
 
-		~ScopeExit() {
-			if (active) callback();
-		}
-
-		void dismiss() noexcept { active = false; }
+		~ScopeExit() { callback(); }
 	};
 
 	template <typename Callback> ScopeExit(Callback) -> ScopeExit<Callback>;

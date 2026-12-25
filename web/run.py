@@ -29,11 +29,12 @@ import tempfile
 import threading
 import urllib.parse
 
+import fetch_chrome
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 ASSETS_DIR = (ROOT / "assets" / "data").resolve()
 CACHE_ROOT = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "nab"
-CHROME_CACHE = CACHE_ROOT / "chrome"
 PREP_CACHE = CACHE_ROOT / "prep"
 
 # Match native Dawn toggles while disabling vsync, frame caps, and background throttling.
@@ -82,9 +83,8 @@ def find_chrome(explicit: str | None) -> str:
 		return explicit
 	if env_chrome := os.environ.get("NAB_CHROME"):
 		return env_chrome
-	pinned = sorted(CHROME_CACHE.glob("*/chrome-*/chrome"))
-	if pinned:
-		return str(pinned[-1])
+	if pinned := fetch_chrome.pinned_binary():
+		return str(pinned)
 	for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "helium", "brave"):
 		if path := shutil.which(name):
 			return path
@@ -457,7 +457,6 @@ def run_browser(chrome: str, flags: list[str], url: str, server: Server, options
 					pass
 				except subprocess.TimeoutExpired:
 					os.killpg(browser.pid, signal.SIGKILL)
-			server.shutdown()
 
 		report = server.report
 		if report is None:

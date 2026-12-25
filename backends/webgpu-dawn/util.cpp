@@ -9,8 +9,6 @@
 
 namespace nab::dawn {
 
-	static void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder);
-
 	WGPUBuffer create_buffer(wgpudev::Device& device, uint64_t size_bytes, WGPUBufferUsage usage, const void* initial_data) {
 		wgpudev::validate_invariants(device);
 		NAB_ASSERT(size_bytes > 0, "buffer size must be positive");
@@ -101,6 +99,19 @@ namespace nab::dawn {
 
 		NAB_ASSERT(shader_module != nullptr, "created shader module must be non-null");
 		return shader_module;
+	}
+
+	void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder) {
+		wgpudev::validate_invariants(device);
+		NAB_ASSERT(encoder != nullptr, "command encoder to submit must be non-null");
+
+		NAB_DEFER(wgpuCommandEncoderRelease(encoder));
+		const WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
+		if (commands == nullptr) { throw std::runtime_error("wgpuCommandEncoderFinish failed"); }
+		NAB_DEFER(wgpuCommandBufferRelease(commands));
+		wgpuQueueSubmit(device.queue, 1, &commands);
+
+		NAB_ASSERT(commands != nullptr, "finished command buffer must be non-null");
 	}
 
 	WGPUSampler create_nearest_sampler(wgpudev::Device& device) {
@@ -363,21 +374,6 @@ namespace nab::dawn {
 
 		for (const FrameSlot& slot : frames.slots) { NAB_ASSERT(!slot.pending, "all frame slots must be idle after drain"); }
 		return samples;
-	}
-
-	// --- helpers ---
-
-	static void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder) {
-		wgpudev::validate_invariants(device);
-		NAB_ASSERT(encoder != nullptr, "command encoder to submit must be non-null");
-
-		NAB_DEFER(wgpuCommandEncoderRelease(encoder));
-		const WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
-		if (commands == nullptr) { throw std::runtime_error("wgpuCommandEncoderFinish failed"); }
-		NAB_DEFER(wgpuCommandBufferRelease(commands));
-		wgpuQueueSubmit(device.queue, 1, &commands);
-
-		NAB_ASSERT(commands != nullptr, "finished command buffer must be non-null");
 	}
 
 } // namespace nab::dawn

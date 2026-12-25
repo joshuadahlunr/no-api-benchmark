@@ -1,5 +1,6 @@
 #include <nab/tests/cornell.h>
 
+#include "parallel.h"
 #include "verify.h"
 
 #include <algorithm>
@@ -10,7 +11,6 @@
 #include <format>
 #include <map>
 #include <stdexcept>
-#include <thread>
 #include <utility>
 
 namespace nab {
@@ -169,39 +169,25 @@ namespace nab {
 
 			std::vector<uint32_t> pixels(static_cast<size_t>(config.size) * config.size);
 			const Tracer tracer { scene.nodes.data(), scene.triangles.data() };
-			const auto run_worker = [&](uint32_t worker_index, uint32_t stride) {
-				for (uint32_t py = worker_index; py < config.size; py += stride) {
-					for (uint32_t px = 0; px < config.size; ++px) {
-						uint32_t rng_state = hash32(py * config.size + px);
-						Vec3 sum = { 0.0f, 0.0f, 0.0f };
-						for (uint32_t sample_index = 0; sample_index < config.spp; ++sample_index) {
-							const Vec3 sample_radiance = trace_sample(tracer, px, py, config.size, config.bounces, rng_state);
-							sum = { sum.x + sample_radiance.x, sum.y + sample_radiance.y, sum.z + sample_radiance.z };
-						}
-						const Vec3 mean = {
-							sum.x / static_cast<float>(config.spp),
-							sum.y / static_cast<float>(config.spp),
-							sum.z / static_cast<float>(config.spp),
-						};
-						const auto gamma = [](float value) { return std::sqrt(std::clamp(value, 0.0f, 1.0f)); };
-						const Vec3 color = { gamma(mean.x), gamma(mean.y), gamma(mean.z) };
-						pixels[static_cast<size_t>(py) * config.size + px] = pack_color(color);
+			parallel_for(config.size, 32, [&](size_t row) {
+				const auto py = static_cast<uint32_t>(row);
+				for (uint32_t px = 0; px < config.size; ++px) {
+					uint32_t rng_state = hash32(py * config.size + px);
+					Vec3 sum = { 0.0f, 0.0f, 0.0f };
+					for (uint32_t sample_index = 0; sample_index < config.spp; ++sample_index) {
+						const Vec3 sample_radiance = trace_sample(tracer, px, py, config.size, config.bounces, rng_state);
+						sum = { sum.x + sample_radiance.x, sum.y + sample_radiance.y, sum.z + sample_radiance.z };
 					}
+					const Vec3 mean = {
+						sum.x / static_cast<float>(config.spp),
+						sum.y / static_cast<float>(config.spp),
+						sum.z / static_cast<float>(config.spp),
+					};
+					const auto gamma = [](float value) { return std::sqrt(std::clamp(value, 0.0f, 1.0f)); };
+					const Vec3 color = { gamma(mean.x), gamma(mean.y), gamma(mean.z) };
+					pixels[static_cast<size_t>(py) * config.size + px] = pack_color(color);
 				}
-			};
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-			run_worker(0, 1);
-#else
-			const uint32_t workers = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
-			if (workers <= 1) {
-				run_worker(0, 1);
-			} else {
-				std::vector<std::thread> threads;
-				threads.reserve(workers);
-				for (uint32_t worker = 0; worker < workers; ++worker) { threads.emplace_back(run_worker, worker, workers); }
-				for (std::thread& thread : threads) { thread.join(); }
-			}
-#endif
+			});
 
 			NAB_ASSERT(pixels.size() == static_cast<size_t>(config.size) * config.size, "rendered image must match size squared");
 			return pixels;

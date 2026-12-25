@@ -29,11 +29,6 @@ namespace nab::nga {
 	inline constexpr uint32_t kSamplerSlotCapacity = 64;
 	inline constexpr uint32_t kFramesInFlight = 2;
 
-	enum class TimestampMode {
-		DISABLED,
-		ENABLED,
-	};
-
 	enum class HeapBindMode {
 		NONE,
 		BIND_ON_BEGIN,
@@ -175,7 +170,7 @@ namespace nab::nga {
 		bool bind_heaps_enabled = false;
 	};
 
-	[[nodiscard]] Frames create_frames(Context& context, TimestampMode timestamp_mode = TimestampMode::ENABLED, HeapBindMode heap_bind_mode = HeapBindMode::NONE);
+	[[nodiscard]] Frames create_frames(Context& context, HeapBindMode heap_bind_mode = HeapBindMode::NONE);
 	void destroy_frames(Frames& frames);
 	// Waits outside the timed region for the slot used by frame `index` and returns its GPU sample if pending.
 	[[nodiscard]] std::optional<GpuSample> acquire_frame(Frames& frames, uint64_t index);
@@ -187,7 +182,6 @@ namespace nab::nga {
 
 	// Barrier shorthands shared by the NoGraphicsAPI tests.
 	void barrier_compute(gpu::CommandBuffer* commands); // compute writes -> compute reads/writes
-	void barrier_color_to_sampled(gpu::CommandBuffer* commands); // render target writes -> fragment reads
 	void barrier_all(gpu::CommandBuffer* commands); // everything before -> everything after
 
 } // namespace nab::nga

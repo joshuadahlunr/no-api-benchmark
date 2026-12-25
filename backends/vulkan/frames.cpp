@@ -9,15 +9,14 @@
 
 namespace nab::vk {
 
-	[[nodiscard]] static std::optional<GpuSample> collect_slot(const Context& context, TimestampMode timestamp_mode, FrameSlot& slot);
+	[[nodiscard]] static GpuSample collect_slot(const Context& context, FrameSlot& slot);
 	static void release_frames(Frames& frames);
 
-	Frames create_frames(Context& context, TimestampMode timestamp_mode) {
+	Frames create_frames(Context& context) {
 		validate_invariants(context);
 
 		Frames frames;
 		frames.context = &context;
-		frames.timestamp_mode = timestamp_mode;
 		bool committed = false;
 		NAB_DEFER(if (!committed) { release_frames(frames); });
 
@@ -66,7 +65,7 @@ namespace nab::vk {
 
 		std::optional<GpuSample> sample;
 		frames.current = &frames.slots[index % Frames::kInFlight];
-		if (frames.current->pending) { sample = collect_slot(*frames.context, frames.timestamp_mode, *frames.current); }
+		if (frames.current->pending) { sample = collect_slot(*frames.context, *frames.current); }
 		frames.current->frame = index;
 
 		NAB_ASSERT(frames.current != nullptr, "acquired frame slot must be active");
@@ -86,10 +85,8 @@ namespace nab::vk {
 			.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 		};
 		NAB_VK(vkBeginCommandBuffer(slot.command_buffer, &begin_info));
-		if (frames.timestamp_mode == TimestampMode::ENABLED) {
-			vkCmdResetQueryPool(slot.command_buffer, slot.queries, 0, 2);
-			vkCmdWriteTimestamp2(slot.command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
-		}
+		vkCmdResetQueryPool(slot.command_buffer, slot.queries, 0, 2);
+		vkCmdWriteTimestamp2(slot.command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
 
 		NAB_ASSERT(slot.command_buffer != VK_NULL_HANDLE, "begun command buffer must be non-null");
 		return slot.command_buffer;
@@ -101,7 +98,7 @@ namespace nab::vk {
 		NAB_ASSERT(!frames.current->pending, "cannot submit a slot that is already pending");
 
 		FrameSlot& slot = *frames.current;
-		if (frames.timestamp_mode == TimestampMode::ENABLED) { vkCmdWriteTimestamp2(slot.command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 1); }
+		vkCmdWriteTimestamp2(slot.command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 1);
 		// Drivers cap command buffer capacity (such as Mesa anv on 1M draws), so report OOM as unsupported.
 		const VkResult end_result = vkEndCommandBuffer(slot.command_buffer);
 		if (end_result == VK_ERROR_OUT_OF_DEVICE_MEMORY || end_result == VK_ERROR_OUT_OF_HOST_MEMORY) { throw Unsupported(std::format("driver cannot record frame in one command buffer (VkResult {})", static_cast<int>(end_result))); }
@@ -129,9 +126,7 @@ namespace nab::vk {
 		for (uint32_t i = 0; i < Frames::kInFlight; ++i) { order[i] = &frames.slots[i]; }
 		std::sort(order.begin(), order.end(), [](const FrameSlot* left, const FrameSlot* right) { return left->frame < right->frame; });
 		for (FrameSlot* slot : order) {
-			if (slot->pending) {
-				if (const std::optional<GpuSample> sample = collect_slot(*frames.context, frames.timestamp_mode, *slot); sample.has_value()) { samples.push_back(*sample); }
-			}
+			if (slot->pending) { samples.push_back(collect_slot(*frames.context, *slot)); }
 		}
 
 		for (const FrameSlot& slot : frames.slots) { NAB_ASSERT(!slot.pending, "drained frame slots must not remain pending"); }
@@ -169,24 +164,20 @@ namespace nab::vk {
 
 	// --- helpers ---
 
-	static std::optional<GpuSample> collect_slot(const Context& context, TimestampMode timestamp_mode, FrameSlot& slot) {
+	static GpuSample collect_slot(const Context& context, FrameSlot& slot) {
 		validate_invariants(context);
 		NAB_ASSERT(slot.pending, "collect_slot requires a pending frame slot");
 		NAB_ASSERT(slot.fence != VK_NULL_HANDLE, "frame slot fence must be non-null");
 
 		NAB_VK(vkWaitForFences(context.device, 1, &slot.fence, VK_TRUE, UINT64_MAX));
 		NAB_VK(vkResetFences(context.device, 1, &slot.fence));
-		std::optional<GpuSample> sample;
-		if (timestamp_mode == TimestampMode::ENABLED) {
-			std::array<uint64_t, 2> timestamps { };
-			NAB_VK(vkGetQueryPoolResults(context.device, slot.queries, 0, 2, sizeof(timestamps), timestamps.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-			const uint64_t ticks = ((timestamps[1] & context.timestamp_mask) - (timestamps[0] & context.timestamp_mask)) & context.timestamp_mask;
-			sample = GpuSample { slot.frame, static_cast<double>(ticks) * context.timestamp_period_ns };
-		}
+		std::array<uint64_t, 2> timestamps { };
+		NAB_VK(vkGetQueryPoolResults(context.device, slot.queries, 0, 2, sizeof(timestamps), timestamps.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+		const uint64_t ticks = ((timestamps[1] & context.timestamp_mask) - (timestamps[0] & context.timestamp_mask)) & context.timestamp_mask;
 		slot.pending = false;
 
 		NAB_ASSERT(!slot.pending, "collected frame slot must be marked idle");
-		return sample;
+		return { slot.frame, static_cast<double>(ticks) * context.timestamp_period_ns };
 	}
 
 	static void release_frames(Frames& frames) {

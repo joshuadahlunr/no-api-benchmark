@@ -41,21 +41,10 @@ namespace nab::vk {
 		uint32_t height = 0;
 	};
 
-	struct Context {
-		vkdev::Device device_state;
-		DeviceInfo info;
-		VkPhysicalDeviceProperties properties { };
-		VkPhysicalDeviceFeatures features { }; // enabled subset rather than full device capabilities
-		VkInstance instance = VK_NULL_HANDLE;
-		VkPhysicalDevice physical_device = VK_NULL_HANDLE;
-		VkDevice device = VK_NULL_HANDLE;
-		VkQueue queue = VK_NULL_HANDLE;
+	struct Context : vkdev::Device {
 		VmaAllocator allocator = nullptr;
 		VkCommandPool one_shot_pool = VK_NULL_HANDLE;
 		VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
-		double timestamp_period_ns = 1.0;
-		uint64_t timestamp_mask = ~0ull;
-		uint32_t queue_family = 0;
 	};
 
 	[[nodiscard]] Context create_context(const BackendOptions& options);
@@ -79,14 +68,16 @@ namespace nab::vk {
 	[[nodiscard]] VkDeviceAddress buffer_address(const Context& context, const Buffer& buffer);
 
 	[[nodiscard]] Image create_render_target(Context& context, uint32_t width, uint32_t height, VkFormat format);
-	// Creates a 2D optimal-tiling image and color view with the requested usage flags.
-	[[nodiscard]] Image create_image(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage);
+	// Creates a 2D optimal-tiling image and a view of all its mips, using the depth aspect for D32 formats.
+	[[nodiscard]] Image create_image(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t mip_levels = 1, uint32_t sample_count = 1);
 	// Uploads RGBA8 texels to a TRANSFER_DST image via staging, leaving it in final_layout.
 	void upload_image(Context& context, const Image& image, const void* rgba, VkImageLayout final_layout);
 	// Copies an RGBA8 TRANSFER_SRC image from layout into tightly packed CPU pixels.
 	[[nodiscard]] nab::Image read_image(Context& context, const Image& image, VkImageLayout layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	[[nodiscard]] VkSampler create_nearest_sampler(Context& context);
 	void destroy_image(Context& context, Image& image);
+
+	[[nodiscard]] VkDescriptorSet allocate_descriptor_set(const Context& context, VkDescriptorPool pool, VkDescriptorSetLayout layout);
 
 	[[nodiscard]] VkShaderModule create_shader(const Context& context, const unsigned char* spirv, size_t size_bytes);
 	/// Creates a compute pipeline from one SPIR-V module using entry point "main".

@@ -82,7 +82,6 @@ namespace nab::dawn {
 	static void record_readback_frame(Transfer& state);
 	static void release_transfer(Transfer& state);
 	static void validate_invariants(const Transfer& state);
-	static void submit_command_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder);
 	[[nodiscard]] static WGPUComputePipeline create_salted_compute_pipeline(const PipelineCreate& state, uint32_t salt);
 	[[nodiscard]] static WGPURenderPipeline create_salted_graphics_pipeline(const PipelineCreate& state, uint32_t salt);
 	[[nodiscard]] static nab::Image readback_graphics_pipeline(const PipelineCreate& state);
@@ -379,7 +378,7 @@ namespace nab::dawn {
 		const WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(state.device->device, nullptr);
 		if (encoder == nullptr) { throw std::runtime_error("wgpuDeviceCreateCommandEncoder failed"); }
 		wgpuCommandEncoderCopyBufferToBuffer(encoder, state.staging_buffer, 0, state.device_buffer, 0, state.config.bytes);
-		submit_command_encoder(*state.device, encoder);
+		submit_encoder(*state.device, encoder);
 		wait_idle(*state.device);
 	}
 
@@ -390,7 +389,7 @@ namespace nab::dawn {
 		const WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(state.device->device, nullptr);
 		if (encoder == nullptr) { throw std::runtime_error("wgpuDeviceCreateCommandEncoder failed"); }
 		wgpuCommandEncoderCopyBufferToBuffer(encoder, state.device_buffer, 0, state.staging_buffer, 0, state.config.bytes);
-		submit_command_encoder(*state.device, encoder);
+		submit_encoder(*state.device, encoder);
 		map_read(*state.device, state.staging_buffer, state.host_words.data(), state.config.bytes);
 	}
 
@@ -416,19 +415,6 @@ namespace nab::dawn {
 		NAB_ASSERT(state.host_words.size() * sizeof(uint32_t) == state.config.bytes, "host buffer size must match transfer bytes");
 		NAB_ASSERT(state.device_buffer != nullptr, "transfer device buffer must be allocated");
 		NAB_ASSERT(state.staging_buffer != nullptr, "transfer staging buffer must be allocated");
-	}
-
-	static void submit_command_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder) {
-		wgpudev::validate_invariants(device);
-		NAB_ASSERT(encoder != nullptr, "command encoder to submit must be non-null");
-
-		NAB_DEFER(wgpuCommandEncoderRelease(encoder));
-		const WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, nullptr);
-		if (commands == nullptr) { throw std::runtime_error("wgpuCommandEncoderFinish failed"); }
-		NAB_DEFER(wgpuCommandBufferRelease(commands));
-		wgpuQueueSubmit(device.queue, 1, &commands);
-
-		NAB_ASSERT(commands != nullptr, "finished command buffer must be non-null");
 	}
 
 	static WGPUComputePipeline create_salted_compute_pipeline(const PipelineCreate& state, uint32_t salt) {
@@ -501,7 +487,7 @@ namespace nab::dawn {
 		wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
 		wgpuRenderPassEncoderEnd(pass);
 		wgpuRenderPassEncoderRelease(pass);
-		submit_command_encoder(*state.device, encoder);
+		submit_encoder(*state.device, encoder);
 
 		nab::Image image = read_texture(*state.device, target);
 
@@ -543,7 +529,7 @@ namespace nab::dawn {
 		wgpuComputePassEncoderDispatchWorkgroups(pass, 1, 1, 1);
 		wgpuComputePassEncoderEnd(pass);
 		wgpuComputePassEncoderRelease(pass);
-		submit_command_encoder(*state.device, encoder);
+		submit_encoder(*state.device, encoder);
 
 		const std::vector<uint8_t> bytes = read_buffer(*state.device, buffer, buffer_bytes);
 

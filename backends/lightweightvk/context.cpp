@@ -1,5 +1,7 @@
 #include "context.h"
 
+#include <nab/vulkan_info.h>
+
 #include <lvk/vulkan/VulkanClasses.h>
 
 #include <algorithm>
@@ -16,9 +18,7 @@ namespace nab::lvkb {
 	[[nodiscard]] static int device_rank(lvk::HWDeviceType device_type);
 	[[nodiscard]] static int select_device_index(const lvk::HWDeviceDesc* devices, uint32_t device_count, const BackendOptions& options);
 	[[nodiscard]] static uint64_t query_timestamp_mask(VkPhysicalDevice physical_device, uint32_t graphics_family);
-	[[nodiscard]] static std::string format_driver_version(uint32_t vendor_id, uint32_t raw_version);
 	[[nodiscard]] static DeviceInfo build_device_info(const lvk::VulkanContext& vulkan_context, const VkPhysicalDeviceProperties& properties);
-	[[nodiscard]] static TimestampMode resolve_timestamp_mode(const Context& context, TimestampMode requested_mode);
 	[[nodiscard]] static std::optional<GpuSample> collect_slot(Frames& frames, FrameSlot& slot);
 
 	void check_result(const lvk::Result& result, const char* operation) {
@@ -151,10 +151,10 @@ namespace nab::lvkb {
 		NAB_ASSERT(context.info.api == "vulkan", "LightweightVK device info API must be vulkan");
 	}
 
-	Frames::Frames(Context& owner_context, TimestampMode mode) : context(owner_context), timestamp_mode(resolve_timestamp_mode(owner_context, mode)) {
+	Frames::Frames(Context& owner_context) : context(owner_context), timestamps_enabled(owner_context.timestamp_mask != 0 && owner_context.timestamp_ns > 0.0) {
 		validate_invariants(context);
 
-		if (timestamp_mode == TimestampMode::ENABLED) {
+		if (timestamps_enabled) {
 			for (FrameSlot& slot : slots) {
 				lvk::Result result;
 				slot.queries = context.lvk_context->createQueryPool(2, "nab timestamps", &result);
@@ -192,7 +192,7 @@ namespace nab::lvkb {
 		NAB_ASSERT(frames.command_buffer == nullptr, "command buffer must not already be active");
 
 		frames.command_buffer = &frames.context.lvk_context->acquireCommandBuffer();
-		if (frames.timestamp_mode == TimestampMode::ENABLED) {
+		if (frames.timestamps_enabled) {
 			frames.command_buffer->cmdResetQueryPool(frames.current->queries, 0, 2);
 			frames.command_buffer->cmdWriteTimestamp(frames.current->queries, 0);
 		}
@@ -206,7 +206,7 @@ namespace nab::lvkb {
 		NAB_ASSERT(frames.current != nullptr, "frame slot must be acquired before submit_frame");
 		NAB_ASSERT(frames.command_buffer != nullptr, "command buffer must be active before submit_frame");
 
-		if (frames.timestamp_mode == TimestampMode::ENABLED) { frames.command_buffer->cmdWriteTimestamp(frames.current->queries, 1); }
+		if (frames.timestamps_enabled) { frames.command_buffer->cmdWriteTimestamp(frames.current->queries, 1); }
 		frames.current->submit_handle = frames.context.lvk_context->submit(*frames.command_buffer);
 		frames.current->pending = true;
 		frames.command_buffer = nullptr;
@@ -237,7 +237,7 @@ namespace nab::lvkb {
 	void validate_invariants(const Frames& frames) {
 		lvkb::validate_invariants(frames.context);
 		NAB_ASSERT(frames.command_buffer == nullptr || frames.current != nullptr, "active command buffer requires an acquired frame slot");
-		if (frames.timestamp_mode == TimestampMode::ENABLED) {
+		if (frames.timestamps_enabled) {
 			NAB_ASSERT(frames.context.timestamp_mask != 0, "enabled timestamps require non-zero timestamp mask");
 			NAB_ASSERT(frames.context.timestamp_ns > 0.0, "enabled timestamps require positive timestamp period");
 			for (const FrameSlot& slot : frames.slots) { NAB_ASSERT(slot.queries.valid(), "enabled timestamps require initialized query pool per slot"); }
@@ -247,8 +247,6 @@ namespace nab::lvkb {
 	}
 
 	// --- helpers ---
-
-	static constexpr uint32_t kNvidiaVendorId = 0x10deu;
 
 	static constexpr std::array<int, 5> kDeviceTypeRank = {
 		4, // unknown (0)
@@ -337,23 +335,7 @@ namespace nab::lvkb {
 		if (graphics_family < family_count) { valid_bits = families[graphics_family].timestampValidBits; }
 
 		NAB_ASSERT(valid_bits <= 64, "timestamp valid bit count cannot exceed 64");
-		if (valid_bits == 0) { return 0ull; }
-		if (valid_bits >= 64) { return ~0ull; }
-		return (1ull << valid_bits) - 1;
-	}
-
-	static std::string format_driver_version(uint32_t vendor_id, uint32_t raw_version) {
-		if (vendor_id == kNvidiaVendorId) {
-			const std::string formatted = std::format("{}.{}.{}.{}", (raw_version >> 22) & 0x3ffu, (raw_version >> 14) & 0xffu, (raw_version >> 6) & 0xffu, raw_version & 0x3fu);
-
-			NAB_ASSERT(!formatted.empty(), "formatted NVIDIA driver version must be non-empty");
-			return formatted;
-		}
-
-		const std::string formatted = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(raw_version), VK_API_VERSION_MINOR(raw_version), VK_API_VERSION_PATCH(raw_version));
-
-		NAB_ASSERT(!formatted.empty(), "formatted driver version must be non-empty");
-		return formatted;
+		return vkinfo::timestamp_mask(valid_bits);
 	}
 
 	static DeviceInfo build_device_info(const lvk::VulkanContext& vulkan_context, const VkPhysicalDeviceProperties& properties) {
@@ -361,11 +343,11 @@ namespace nab::lvkb {
 
 		DeviceInfo info;
 		info.api = "vulkan";
-		info.api_version = std::format("{}.{}.{}", VK_API_VERSION_MAJOR(properties.apiVersion), VK_API_VERSION_MINOR(properties.apiVersion), VK_API_VERSION_PATCH(properties.apiVersion));
+		info.api_version = vkinfo::version_string(properties.apiVersion);
 		info.device_name = properties.deviceName;
 		info.vendor_id = properties.vendorID;
 		info.device_id = properties.deviceID;
-		info.driver_version = format_driver_version(properties.vendorID, properties.driverVersion);
+		info.driver_version = vkinfo::driver_version_string(properties.vendorID, properties.driverVersion);
 		info.driver_name = vulkan_context.vkPhysicalDeviceDriverProperties_.driverName;
 		info.driver_info = vulkan_context.vkPhysicalDeviceDriverProperties_.driverInfo;
 		info.extra["framework"] = "lightweightvk";
@@ -377,21 +359,13 @@ namespace nab::lvkb {
 		return info;
 	}
 
-	static TimestampMode resolve_timestamp_mode(const Context& context, TimestampMode requested_mode) {
-		validate_invariants(context);
-
-		if (requested_mode == TimestampMode::DISABLED) { return TimestampMode::DISABLED; }
-		if (context.timestamp_mask == 0 || context.timestamp_ns <= 0.0) { return TimestampMode::DISABLED; }
-		return TimestampMode::ENABLED;
-	}
-
 	static std::optional<GpuSample> collect_slot(Frames& frames, FrameSlot& slot) {
 		validate_invariants(frames);
 		NAB_ASSERT(slot.pending, "collect_slot requires a pending frame slot");
 
 		frames.context.lvk_context->wait(slot.submit_handle);
 		std::optional<GpuSample> sample;
-		if (frames.timestamp_mode == TimestampMode::ENABLED) {
+		if (frames.timestamps_enabled) {
 			std::array<uint64_t, 2> timestamps { };
 			const bool query_ok = frames.context.lvk_context->getQueryPoolResults(slot.queries, 0, 2, sizeof(timestamps), timestamps.data(), sizeof(uint64_t));
 			if (!query_ok) { throw std::runtime_error("getQueryPoolResults failed"); }

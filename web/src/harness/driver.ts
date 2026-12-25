@@ -33,7 +33,6 @@ interface CliOptions {
 	warmup: number;
 	frames: number;
 	dumpImage: string;
-	reference: string;
 	samples: boolean;
 	verify: boolean;
 	list: boolean;
@@ -64,7 +63,6 @@ function parseCli(argv: string[]): CliOptions {
 		warmup: 100,
 		frames: 1000,
 		dumpImage: '',
-		reference: '',
 		samples: false,
 		verify: true,
 		list: false,
@@ -104,7 +102,7 @@ function parseCli(argv: string[]): CliOptions {
 		} else if (argument === '--dump-image') {
 			options.dumpImage = next();
 		} else if (argument === '--reference') {
-			options.reference = next();
+			next(); // web/run.py reads the reference on the host
 		} else if (argument === '--no-verify') {
 			options.verify = false;
 		} else {

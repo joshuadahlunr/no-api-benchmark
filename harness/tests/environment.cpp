@@ -2,6 +2,8 @@
 
 #include <nab/assert.h>
 
+#include "parallel.h"
+
 #include <stb_image.h>
 
 #include <algorithm>
@@ -12,7 +14,6 @@
 #include <filesystem>
 #include <format>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 namespace nab::environment {
@@ -307,28 +308,6 @@ namespace nab::environment {
 		return static_cast<uint16_t>(half);
 	}
 
-	template <typename RowCallback> static void parallel_rows(uint32_t rows, RowCallback&& process_row) {
-		NAB_ASSERT(rows > 0, "parallel row count must be positive");
-
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-		for (uint32_t py = 0; py < rows; ++py) { process_row(py); }
-#else
-		const uint32_t workers = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-		if (workers <= 1) {
-			for (uint32_t py = 0; py < rows; ++py) { process_row(py); }
-			return;
-		}
-		std::vector<std::thread> threads;
-		threads.reserve(workers);
-		for (uint32_t worker = 0; worker < workers; ++worker) {
-			threads.emplace_back([&, worker] {
-				for (uint32_t py = worker; py < rows; py += workers) { process_row(py); }
-			});
-		}
-		for (std::thread& thread : threads) { thread.join(); }
-#endif
-	}
-
 	// Van der Corput radical inverse mirroring bits about the binary point.
 	static float radical_inverse(uint32_t bits) {
 		bits = (bits << 16u) | (bits >> 16u);
@@ -339,13 +318,45 @@ namespace nab::environment {
 		return static_cast<float>(bits) * 2.3283064365386963e-10f;
 	}
 
-	/// Computes GGX prefiltered radiance around normal for roughness under the n = v split-sum assumption.
-	/// Reads each importance sample from the mip pyramid level covering its solid-angle footprint.
-	static Vec3 prefilter_ggx(const std::vector<HdrImage>& pyramid, Vec3 normal, float roughness) {
+	// One GGX importance sample; everything here depends only on roughness, not on the texel.
+	struct GgxSample {
+		float hx = 0.0f; // half vector in tangent space
+		float hy = 0.0f;
+		float cos_theta = 0.0f;
+		float mip_level = 0.0f;
+	};
+
+	static std::array<GgxSample, kGgxSamples> build_ggx_samples(const std::vector<HdrImage>& pyramid, float roughness) {
 		NAB_ASSERT(!pyramid.empty(), "mip pyramid must not be empty");
-		NAB_ASSERT(roughness >= 0.0f, "roughness must be non-negative");
+		NAB_ASSERT(roughness > 0.0f, "roughness must be positive");
 
 		const float alpha = roughness * roughness;
+		const float texel_solid_angle = 4.0f * kPi / static_cast<float>(static_cast<size_t>(pyramid[0].width) * pyramid[0].height);
+		std::array<GgxSample, kGgxSamples> samples { };
+		for (uint32_t i = 0; i < kGgxSamples; ++i) {
+			const float xi1 = (static_cast<float>(i) + 0.5f) / static_cast<float>(kGgxSamples);
+			const float xi2 = radical_inverse(i);
+			const float cos_theta = std::sqrt((1.0f - xi2) / (1.0f + (alpha * alpha - 1.0f) * xi2));
+			const float sin_theta = std::sqrt(1.0f - cos_theta * cos_theta);
+			const float phi = 2.0f * kPi * xi1;
+			const float ggx_d = alpha * alpha / (kPi * std::pow(cos_theta * cos_theta * (alpha * alpha - 1.0f) + 1.0f, 2.0f));
+			const float pdf = ggx_d / 4.0f; // D * nh / (4 vh), and vh = nh with v = n
+			const float sample_solid_angle = 1.0f / (static_cast<float>(kGgxSamples) * pdf + 1e-6f);
+			samples[i] = {
+				.hx = sin_theta * std::cos(phi),
+				.hy = sin_theta * std::sin(phi),
+				.cos_theta = cos_theta,
+				.mip_level = std::clamp(0.5f * std::log2(sample_solid_angle / texel_solid_angle) + 1.0f, 0.0f, static_cast<float>(pyramid.size() - 1)),
+			};
+		}
+		return samples;
+	}
+
+	/// Computes GGX prefiltered radiance around normal for the samples' roughness under the n = v split-sum assumption.
+	/// Reads each importance sample from the mip pyramid level covering its solid-angle footprint.
+	static Vec3 prefilter_ggx(const std::vector<HdrImage>& pyramid, Vec3 normal, const std::array<GgxSample, kGgxSamples>& samples) {
+		NAB_ASSERT(!pyramid.empty(), "mip pyramid must not be empty");
+
 		const Vec3 up = std::abs(normal.y) < 0.999f ? Vec3 { 0.0f, 1.0f, 0.0f } : Vec3 { 1.0f, 0.0f, 0.0f };
 		Vec3 tangent_x { up.y * normal.z - up.z * normal.y, up.z * normal.x - up.x * normal.z, up.x * normal.y - up.y * normal.x };
 		const float tangent_length = std::sqrt(tangent_x.x * tangent_x.x + tangent_x.y * tangent_x.y + tangent_x.z * tangent_x.z);
@@ -355,32 +366,20 @@ namespace nab::environment {
 			normal.z * tangent_x.x - normal.x * tangent_x.z,
 			normal.x * tangent_x.y - normal.y * tangent_x.x,
 		};
-		const float texel_solid_angle = 4.0f * kPi / static_cast<float>(static_cast<size_t>(pyramid[0].width) * pyramid[0].height);
 		Vec3 sum { };
 		float weight = 0.0f;
-		for (uint32_t i = 0; i < kGgxSamples; ++i) {
-			const float xi1 = (static_cast<float>(i) + 0.5f) / static_cast<float>(kGgxSamples);
-			const float xi2 = radical_inverse(i);
-			const float cos_theta = std::sqrt((1.0f - xi2) / (1.0f + (alpha * alpha - 1.0f) * xi2));
-			const float sin_theta = std::sqrt(1.0f - cos_theta * cos_theta);
-			const float phi = 2.0f * kPi * xi1;
-			const float hx = sin_theta * std::cos(phi);
-			const float hy = sin_theta * std::sin(phi);
+		for (const GgxSample& sample : samples) {
 			const Vec3 half_vec {
-				tangent_x.x * hx + tangent_y.x * hy + normal.x * cos_theta,
-				tangent_x.y * hx + tangent_y.y * hy + normal.y * cos_theta,
-				tangent_x.z * hx + tangent_y.z * hy + normal.z * cos_theta,
+				tangent_x.x * sample.hx + tangent_y.x * sample.hy + normal.x * sample.cos_theta,
+				tangent_x.y * sample.hx + tangent_y.y * sample.hy + normal.y * sample.cos_theta,
+				tangent_x.z * sample.hx + tangent_y.z * sample.hy + normal.z * sample.cos_theta,
 			};
-			const float n_dot_h = cos_theta;
+			const float n_dot_h = sample.cos_theta;
 			const Vec3 light { 2.0f * n_dot_h * half_vec.x - normal.x, 2.0f * n_dot_h * half_vec.y - normal.y, 2.0f * n_dot_h * half_vec.z - normal.z };
 			const float n_dot_l = light.x * normal.x + light.y * normal.y + light.z * normal.z;
 			if (n_dot_l <= 0.0f) { continue; }
-			const float ggx_d = alpha * alpha / (kPi * std::pow(n_dot_h * n_dot_h * (alpha * alpha - 1.0f) + 1.0f, 2.0f));
-			const float pdf = ggx_d / 4.0f; // D * nh / (4 vh), and vh = nh with v = n
-			const float sample_solid_angle = 1.0f / (static_cast<float>(kGgxSamples) * pdf + 1e-6f);
-			const float mip_level = std::clamp(0.5f * std::log2(sample_solid_angle / texel_solid_angle) + 1.0f, 0.0f, static_cast<float>(pyramid.size() - 1));
 			const Uv sample_uv = dir_to_uv(light);
-			const Vec3 radiance = sample_bilinear(pyramid[static_cast<size_t>(std::lround(mip_level))], sample_uv.u, sample_uv.v);
+			const Vec3 radiance = sample_bilinear(pyramid[static_cast<size_t>(std::lround(sample.mip_level))], sample_uv.u, sample_uv.v);
 			sum.x += radiance.x * n_dot_l;
 			sum.y += radiance.y * n_dot_l;
 			sum.z += radiance.z * n_dot_l;
@@ -406,8 +405,10 @@ namespace nab::environment {
 			const uint32_t level_height = std::max(base.height >> level, 1u);
 			std::vector<uint8_t>& level_bytes = texture.levels[level];
 			level_bytes.resize(static_cast<size_t>(level_width) * level_height * 8);
-			const float roughness = static_cast<float>(level) / static_cast<float>(kLevels - 1);
-			parallel_rows(level_height, [&](uint32_t py) {
+			std::array<GgxSample, kGgxSamples> samples { };
+			if (level > 0) { samples = build_ggx_samples(pyramid, static_cast<float>(level) / static_cast<float>(kLevels - 1)); }
+			parallel_for(level_height, 16, [&](size_t row) {
+				const auto py = static_cast<uint32_t>(row);
 				for (uint32_t px = 0; px < level_width; ++px) {
 					Vec3 radiance { };
 					if (level == 0) {
@@ -415,7 +416,7 @@ namespace nab::environment {
 						radiance = { source_rgb[0], source_rgb[1], source_rgb[2] };
 					} else {
 						const Vec3 dir = uv_to_dir((static_cast<float>(px) + 0.5f) / static_cast<float>(level_width), (static_cast<float>(py) + 0.5f) / static_cast<float>(level_height));
-						radiance = prefilter_ggx(pyramid, dir, roughness);
+						radiance = prefilter_ggx(pyramid, dir, samples);
 					}
 					const uint16_t texel[4] = {
 						float_to_half(radiance.x),

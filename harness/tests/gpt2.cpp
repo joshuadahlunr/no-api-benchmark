@@ -134,7 +134,10 @@ namespace nab {
 
 			std::ifstream stream(path, std::ios::binary);
 			if (!stream) { throw std::runtime_error(std::format("cannot open {}", path)); }
-			return { std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>() };
+			std::string bytes(std::filesystem::file_size(path), '\0');
+			stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+			if (!stream) { throw std::runtime_error(std::format("cannot read {}", path)); }
+			return bytes;
 		}
 
 		static void skip_json_space(JsonParser& parser) {

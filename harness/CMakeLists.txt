@@ -2,6 +2,7 @@
 add_library(nab-harness-core STATIC
 	src/host_info.cpp
 	src/ktx2.cpp
+	src/png.cpp
 	src/verify.cpp
 	tests/common.cpp
 	tests/compute_plan.cpp
@@ -31,7 +32,6 @@ nab_enable_warnings(nab-harness-core)
 
 add_library(nab-harness STATIC src/main.cpp)
 target_include_directories(nab-harness PRIVATE src)
-target_include_directories(nab-harness SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 target_link_libraries(nab-harness PUBLIC nab-harness-core)
 nab_enable_warnings(nab-harness)
 
@@ -39,7 +39,6 @@ nab_enable_warnings(nab-harness)
 if(NOT EMSCRIPTEN AND NAB_BUILD_GROUP STREQUAL "core")
 	add_executable(nab-prep src/prep.cpp)
 	target_include_directories(nab-prep PRIVATE src)
-	target_include_directories(nab-prep SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/stb)
 	target_link_libraries(nab-prep PRIVATE nab-harness-core)
 	nab_enable_warnings(nab-prep)
 endif()

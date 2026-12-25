@@ -10,8 +10,6 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
 import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import {
-	type FrameResult,
-	type GpuSample,
 	type Image,
 	type Params,
 	paramChoice,
@@ -19,6 +17,7 @@ import {
 	type Test,
 	Unsupported,
 } from '../../harness/types.ts';
+import { drainFrameSlots, runTimedThreeFrame } from './common.ts';
 import { FrameSlot, readTextureRgba8, type WebGPUContext } from '../../harness/wgpu.ts';
 
 const MAX_ANISOTROPY = 4;
@@ -302,45 +301,8 @@ function createSceneTestRunner(
 	context.checkErrors();
 
 	return {
-		async frame(index: number): Promise<FrameResult> {
-			const gpu: GpuSample[] = [];
-			const slot = slots[index % 2];
-			if (slot.pending) {
-				const previousFrame = slot.frame;
-				const ns = await slot.collect();
-				gpu.push({ frame: previousFrame, ns });
-			}
-			slot.frame = index;
-
-			const startMs = performance.now();
-			nodeFrame.update();
-
-			const beginEncoder = context.device.createCommandEncoder();
-			slot.begin(beginEncoder);
-			context.queue.submit([beginEncoder.finish()]);
-
-			stack.renderPipeline.render();
-
-			const endEncoder = context.device.createCommandEncoder();
-			slot.end(endEncoder);
-			context.queue.submit([endEncoder.finish()]);
-
-			const cpu_ns = (performance.now() - startMs) * 1e6;
-			slot.submitted();
-			return { cpu_ns, gpu };
-		},
-		async drain(): Promise<GpuSample[]> {
-			const samples: GpuSample[] = [];
-			const ordered = [...slots].sort((a, b) => a.frame - b.frame);
-			for (const slot of ordered) {
-				if (slot.pending) {
-					const frameIndex = slot.frame;
-					const ns = await slot.collect();
-					samples.push({ frame: frameIndex, ns });
-				}
-			}
-			return samples;
-		},
+		frame: index => runTimedThreeFrame(context, slots, index, () => nodeFrame.update(), () => stack.renderPipeline.render()),
+		drain: () => drainFrameSlots(slots),
 		async readback(): Promise<Image> {
 			nodeFrame.update();
 			stack.renderPipeline.render();
@@ -426,8 +388,4 @@ export async function createThreeJsSceneTest(
 	await context.queue.onSubmittedWorkDone();
 
 	return createSceneTestRunner(context, renderer, canvas, nodeFrame, stack, ktx2Loader, skyTexture, width, height);
-}
-
-export function createThreeJsSponzaTest(context: WebGPUContext, params: Params): Promise<Test> {
-	return createThreeJsSceneTest(context, 'sponza', params);
 }

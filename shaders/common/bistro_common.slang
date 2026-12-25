@@ -31,8 +31,6 @@ struct DrawArgs {
 	uint firstInstance;
 }
 
-static const uint kBistroCullGroupSize = 64;
-
 // Whether the box is at least partly inside the clip volume of `rows` (x and y in -w..w, z in 0..w),
 // against the planes read off the matrix rows: for each, the box corner furthest along its normal
 bool bistroInside(float4 rows[4], float3 bmin, float3 bmax) {

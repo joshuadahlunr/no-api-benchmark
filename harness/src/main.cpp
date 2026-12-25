@@ -9,12 +9,9 @@
 
 #include "host_info.h"
 #include "json.h"
+#include "png.h"
 #include "stats.h"
 #include "verify.h"
-
-#include <stb_image.h>
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include <stb_image_write.h>
 
 #include <chrono>
 #include <cstdint>
@@ -25,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -87,7 +85,6 @@ static void validate_invariants(const Outcome& outcome);
 [[nodiscard]] static Options parse_arguments(int argc, char** argv);
 [[nodiscard]] static BenchmarkResult run_benchmark(nab::Backend& backend, const Options& options, Clock::time_point process_start, double backend_ns);
 static void verify_and_dump_image(const Options& options, const nab::Image& image, Outcome& outcome);
-[[nodiscard]] static nab::Image load_png_image(const std::string& path);
 [[nodiscard]] static std::string build_result_json(const nab::Backend& backend, const Options& options, const Startup& startup, const Outcome& outcome);
 static void write_device_json(nab::JsonWriter& writer, const nab::DeviceInfo& device);
 static void write_metrics_json(nab::JsonWriter& writer, const Options& options, const Startup& startup, const Outcome& outcome);
@@ -297,43 +294,20 @@ static void verify_and_dump_image(const Options& options, const nab::Image& imag
 	validate_invariants(options);
 	NAB_ASSERT(image.rgba.size() == static_cast<size_t>(image.width) * image.height * 4, "readback image bytes must match RGBA8 dimensions");
 
-	if (!options.dump_image_path.empty()) {
-		const int wrote = stbi_write_png(options.dump_image_path.c_str(), static_cast<int>(image.width), static_cast<int>(image.height), 4, image.rgba.data(), static_cast<int>(image.width * 4));
-		if (wrote == 0) { throw std::runtime_error("cannot write --dump-image " + options.dump_image_path); }
-	}
+	if (!options.dump_image_path.empty()) { nab::write_png(options.dump_image_path, image); }
 	if (!options.verify_output) { return; }
-	nab::Image reference;
-	const nab::Image* reference_image = nullptr;
+	std::optional<nab::Image> reference;
 	if (!options.reference_path.empty()) {
-		reference = load_png_image(options.reference_path);
-		reference_image = &reference;
+		reference = nab::load_png(options.reference_path);
+		if (!reference.has_value()) { throw std::runtime_error("cannot read --reference " + options.reference_path); }
 	}
+	const nab::Image* reference_image = reference.has_value() ? &*reference : nullptr;
 	const nab::VerifyResult verification = nab::verify(options.test, options.params, image, reference_image);
 	outcome.verified = verification.ok;
 	outcome.detail = verification.detail;
 	if (!verification.ok) { outcome.status = "verify_failed"; }
 
 	validate_invariants(outcome);
-}
-
-static nab::Image load_png_image(const std::string& path) {
-	NAB_ASSERT(!path.empty(), "reference PNG path must be non-empty");
-
-	int width = 0;
-	int height = 0;
-	int channels = 0;
-	stbi_uc* pixels = stbi_load(path.c_str(), &width, &height, &channels, 4);
-	if (pixels == nullptr || width <= 0 || height <= 0) {
-		if (pixels != nullptr) { stbi_image_free(pixels); }
-		throw std::runtime_error("cannot read --reference " + path);
-	}
-	NAB_DEFER(stbi_image_free(pixels));
-
-	const size_t byte_count = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-	nab::Image image { static_cast<uint32_t>(width), static_cast<uint32_t>(height), std::vector<uint8_t>(pixels, pixels + byte_count) };
-
-	NAB_ASSERT(image.rgba.size() == byte_count, "loaded reference image byte count must match dimensions");
-	return image;
 }
 
 static std::string build_result_json(const nab::Backend& backend, const Options& options, const Startup& startup, const Outcome& outcome) {

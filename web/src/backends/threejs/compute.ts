@@ -25,7 +25,6 @@ import {
 	min,
 	normalize,
 	Return,
-	round,
 	saturate,
 	sin,
 	sqrt,
@@ -38,8 +37,9 @@ import {
 	workgroupBarrier,
 	workgroupId,
 } from 'three/tsl';
+import { drainFrameSlots, nabHashTsl, nabPackColorTsl, runTimedThreeFrame } from './common.ts';
 import { buildComputePlan, type ComputePlan, KernelId } from '../../harness/data.ts';
-import type { FrameResult, GpuSample, Image, Params, Test } from '../../harness/types.ts';
+import type { Image, Params, Test } from '../../harness/types.ts';
 import { alignUp, FrameSlot, type WebGPUContext, wordsImage } from '../../harness/wgpu.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -59,7 +59,6 @@ const PT_LIGHT_AREA = (0.6 - 0.4) * (0.6 - 0.4);
 
 interface BufferViews {
 	attribute: THREE.StorageBufferAttribute;
-	words: number;
 	u32RO: TslNode;
 	u32RW: TslNode;
 	f32RO: TslNode;
@@ -78,26 +77,6 @@ interface KernelBuildInput {
 	groupsX: number;
 	groupsY: number;
 }
-
-// Hash matching shaders/common/nab_common.slang.
-const nabHashTsl = Fn(([inputWord]: [TslNode]) => {
-	const hash = uint(inputWord).add(uint(0x9e3779b9)).toVar();
-	hash.assign(hash.bitXor(hash.shiftRight(uint(16))).mul(uint(0x7feb352d)));
-	hash.assign(hash.bitXor(hash.shiftRight(uint(15))).mul(uint(0x846ca68b)));
-	return hash.bitXor(hash.shiftRight(uint(16)));
-});
-
-const nabPackColorTsl = Fn(([color]: [TslNode]) => {
-	const quantized = round(saturate(color).mul(255.0));
-	const r = uint(quantized.x);
-	const g = uint(quantized.y);
-	const b = uint(quantized.z);
-	const a = uint(quantized.w);
-	return r
-		.bitOr(g.shiftLeft(uint(8)))
-		.bitOr(b.shiftLeft(uint(16)))
-		.bitOr(a.shiftLeft(uint(24)));
-});
 
 const gptGeluTsl = Fn(([x]: [TslNode]) => {
 	const scaled = clamp(x.add(x.mul(x).mul(x).mul(0.044715)).mul(0.7978845608028654), -15.0, 15.0);
@@ -159,7 +138,6 @@ function makeBufferViews(bytes: number, initial: Uint8Array | null): BufferViews
 	const attribute = new THREE.StorageBufferAttribute(wordArray, 1);
 	return {
 		attribute,
-		words,
 		u32RO: storage(attribute, 'uint', words).toReadOnly(),
 		u32RW: storage(attribute, 'uint', words),
 		f32RO: storage(attribute, 'float', words).toReadOnly(),
@@ -965,51 +943,17 @@ function createComputeTestRunner(
 	buffers: BufferViews[],
 	stepNodes: TslNode[],
 ): Test {
+	// Destructured so the test's closures do not keep the plan's initial buffer contents alive.
+	const { result, resultBytes } = plan;
 	const slots: [FrameSlot, FrameSlot] = [new FrameSlot(context.device), new FrameSlot(context.device)];
 	context.checkErrors();
 
 	return {
-		async frame(index: number): Promise<FrameResult> {
-			const gpu: GpuSample[] = [];
-			const slot = slots[index % 2];
-			if (slot.pending) {
-				const previousFrame = slot.frame;
-				const ns = await slot.collect();
-				gpu.push({ frame: previousFrame, ns });
-			}
-			slot.frame = index;
-
-			const startMs = performance.now();
-
-			const beginEncoder = context.device.createCommandEncoder();
-			slot.begin(beginEncoder);
-			context.queue.submit([beginEncoder.finish()]);
-
-			renderer.compute(stepNodes);
-
-			const endEncoder = context.device.createCommandEncoder();
-			slot.end(endEncoder);
-			context.queue.submit([endEncoder.finish()]);
-
-			const cpu_ns = (performance.now() - startMs) * 1e6;
-			slot.submitted();
-			return { cpu_ns, gpu };
-		},
-		async drain(): Promise<GpuSample[]> {
-			const samples: GpuSample[] = [];
-			const ordered = [...slots].sort((a, b) => a.frame - b.frame);
-			for (const slot of ordered) {
-				if (slot.pending) {
-					const frameIndex = slot.frame;
-					const ns = await slot.collect();
-					samples.push({ frame: frameIndex, ns });
-				}
-			}
-			return samples;
-		},
+		frame: index => runTimedThreeFrame(context, slots, index, () => {}, () => renderer.compute(stepNodes)),
+		drain: () => drainFrameSlots(slots),
 		async readback(): Promise<Image> {
-			const arrayBuffer = await renderer.getArrayBufferAsync(buffers[plan.result].attribute);
-			return wordsImage(new Uint8Array(arrayBuffer, 0, plan.resultBytes));
+			const arrayBuffer = await renderer.getArrayBufferAsync(buffers[result].attribute);
+			return wordsImage(new Uint8Array(arrayBuffer, 0, resultBytes));
 		},
 		destroy() {
 			for (const slot of slots) {

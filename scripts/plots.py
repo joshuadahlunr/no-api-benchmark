@@ -39,11 +39,7 @@ STYLE = {
 	"noapi-vulkan":        ("no-api (Vulkan)",          "#2a78d6", "o", False),
 	"nographicsapi":       ("NoGraphicsAPI",            "#eb6834", "s", False),
 	"lightweightvk":       ("LightweightVK",            "#1baf7a", "^", False),
-	"igl":                 ("IGL",                      "#eda100", "D", False),
-	"sdl3gpu":             ("SDL3 GPU",                 "#e87ba4", "v", False),
-	"nvrhi":               ("NVRHI",                    "#008300", "P", False),
 	"noapi-webgpu":        ("no-api (WebGPU, Dawn)",    "#6250d6", "X", False),
-	"webgpu-wgpu":         ("wgpu-native",              "#e34948", "h", False),
 	"webgpu-dawn":         ("Dawn (raw)",               "#52514e", "s", True),
 	"vulkan":              ("Vulkan 1.3 (raw)",         "#8a8985", "D", True),
 	"vulkan-1.4":          ("Vulkan 1.4 (bindless)",    "#0b0b0b", "o", True),
@@ -54,7 +50,6 @@ STYLE = {
 	"threejs-chrome":      ("Three.js (Chrome, WebGPU)","#b07d12", "h", False),
 }
 ORDER = list(STYLE)
-TIER3_BACKENDS: set[str] = set()  # threejs-chrome covers all 15 tests and appears across all plots
 
 INK = "#0b0b0b"
 INK_SECONDARY = "#52514e"
@@ -745,7 +740,7 @@ def plot_drawcalls_scaling(
 	compile_formats: list[str],
 ) -> None:
 	"""Writes Fig. B draw-call scaling curves across variants to drawcalls_scaling.typ."""
-	rows = [(key, value) for key, value in table.items() if key[1] == "drawcalls" and key[0] not in TIER3_BACKENDS]
+	rows = [(key, value) for key, value in table.items() if key[1] == "drawcalls"]
 	if not rows:
 		return
 	baseline_rows = [(key, value) for key, value in rows if ablation_of(key[0]) is None]
@@ -1087,7 +1082,7 @@ def plot_overhead_heatmap(
 		else:
 			print(f"note: Fig. A column '{label}' has no results; left out", file=sys.stderr)
 	# Ablations are reported in their own Design-section table and full heatmaps, keeping Fig. A focused on baseline APIs.
-	backends = [backend for backend in backends_in(table) if backend not in TIER3_BACKENDS and ablation_of(backend) is None]
+	backends = [backend for backend in backends_in(table) if ablation_of(backend) is None]
 	draw_heatmap(
 		table,
 		backends,
@@ -1133,7 +1128,7 @@ def plot_full_heatmaps(
 		]
 		draw_heatmap(
 			table,
-			[backend for backend in backends_in(table) if backend not in TIER3_BACKENDS],
+			backends_in(table),
 			columns,
 			output_dir / f"overhead_heatmap_full_{metric_label(metric).lower()}",
 			devices,
@@ -1389,7 +1384,7 @@ def plot_overhead_summary(
 	compile_formats: list[str],
 ) -> None:
 	"""Writes three-panel Fig. A geometric mean bar summary (All, CPU, GPU) to overhead_summary.typ."""
-	backends = [backend for backend in backends_in(table) if backend not in TIER3_BACKENDS and ablation_of(backend) is None]
+	backends = [backend for backend in backends_in(table) if ablation_of(backend) is None]
 	if BASELINE not in backends:
 		print(f"no {BASELINE} results; skipping overhead_summary", file=sys.stderr)
 		return

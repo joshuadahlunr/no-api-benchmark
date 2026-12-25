@@ -378,7 +378,6 @@ SceneOutput fragmentMain(float4 position : SV_Position, float3 world : WORLDPOS,
 	} // namespace
 
 	[[nodiscard]] static FORMAT noapi_format(uint32_t vk_format);
-	[[nodiscard]] static Texture create_scene_texture(GpuQueue* queue, uint32_t width, uint32_t height, FORMAT format, TEXTURE_USAGE_FLAGS usage, uint32_t mips = 1, uint32_t samples = 1);
 	[[nodiscard]] static Texture queue_texture(GpuQueue* queue, UploadBatch& batch, const scene::Texture& source);
 	[[nodiscard]] static gpu* allocate_draw_args(GpuQueue* queue, uint32_t count);
 	static void upload_scene_resources(Sponza& state, const scene::Scene& scene, const sponza::FrameConstants& constants, const scene::Texture& sky);
@@ -514,36 +513,6 @@ SceneOutput fragmentMain(float4 position : SV_Position, float3 world : WORLDPOS,
 		throw std::runtime_error(std::format("no-api has no FORMAT for VkFormat {}", vk_format));
 	}
 
-	static Texture create_scene_texture(GpuQueue* queue, uint32_t width, uint32_t height, FORMAT format, TEXTURE_USAGE_FLAGS usage, uint32_t mips, uint32_t samples) {
-		NAB_ASSERT(queue != nullptr, "queue must be non-null");
-		NAB_ASSERT(width > 0, "scene texture width must be positive");
-		NAB_ASSERT(height > 0, "scene texture height must be positive");
-		NAB_ASSERT(mips > 0, "scene texture mip count must be positive");
-		NAB_ASSERT(samples > 0, "scene texture sample count must be positive");
-
-		Texture texture;
-		texture.width = width;
-		texture.height = height;
-		const GpuTextureDesc descriptor {
-			.type = TEXTURE_2D,
-			.dimensions = { width, height, 1 },
-			.mipCount = mips,
-			.sampleCount = samples,
-			.format = format,
-			.usage = usage,
-		};
-		texture.memory = static_cast<gpu*>(gpuMalloc(queue, gpuTextureSizeAlign(queue, descriptor), MEMORY_TEXTURE));
-		bool committed = false;
-		NAB_DEFER(if (!committed && texture.memory != nullptr) { gpuFree(queue, texture.memory); });
-
-		texture.texture = texture.memory != nullptr ? gpuCreateTexture(queue, descriptor, texture.memory) : nullptr;
-		if (texture.texture == nullptr) { throw std::runtime_error(std::format("gpuCreateTexture failed for a {}x{} texture of format {} with {} mips and usage {:#x}", width, height, static_cast<int>(format), mips, static_cast<unsigned>(usage))); }
-		committed = true;
-
-		validate_invariants(texture);
-		return texture;
-	}
-
 	static Texture queue_texture(GpuQueue* queue, UploadBatch& batch, const scene::Texture& source) {
 		NAB_ASSERT(queue != nullptr, "queue must be non-null");
 		validate_invariants(batch);
@@ -561,7 +530,7 @@ SceneOutput fragmentMain(float4 position : SV_Position, float3 world : WORLDPOS,
 				.usage = USAGE_SAMPLED,
 			};
 			if (gpuTextureSizeAlign(queue, probe).size == 0) { throw Unsupported(std::format("device can't sample VkFormat {} textures", source.vk_format)); }
-			const Texture texture = create_scene_texture(queue, source.width, source.height, format, USAGE_SAMPLED | USAGE_TRANSFER_DST, mips);
+			const Texture texture = create_texture(queue, source.width, source.height, USAGE_SAMPLED | USAGE_TRANSFER_DST, format, mips);
 			for (uint32_t mip = 0; mip < mips; ++mip) { batch_add_texture(batch, texture, mip, source.levels[mip].data(), source.levels[mip].size()); }
 
 			validate_invariants(texture);
@@ -569,7 +538,7 @@ SceneOutput fragmentMain(float4 position : SV_Position, float3 world : WORLDPOS,
 		}
 
 		const uint32_t mips = scene::mip_count(source.width, source.height);
-		const Texture texture = create_scene_texture(queue, source.width, source.height, FORMAT_RGBA8_UNORM, USAGE_SAMPLED | USAGE_TRANSFER_DST, mips);
+		const Texture texture = create_texture(queue, source.width, source.height, USAGE_SAMPLED | USAGE_TRANSFER_DST, FORMAT_RGBA8_UNORM, mips);
 		const MipMode mip_mode = mips > 1 ? MipMode::GENERATE : MipMode::PRESERVE;
 		batch_add_texture(batch, texture, 0, source.rgba.data(), source.rgba.size(), mip_mode);
 
@@ -616,22 +585,22 @@ SceneOutput fragmentMain(float4 position : SV_Position, float3 world : WORLDPOS,
 		NAB_ASSERT(state.config.shadow_size > 0, "shadow map size must be positive");
 
 		const TEXTURE_USAGE_FLAGS post_usage = USAGE_COLOR_ATTACHMENT | USAGE_SAMPLED;
-		state.shadow_color = create_scene_texture(state.queue, state.config.shadow_size, state.config.shadow_size, FORMAT_RGBA8_UNORM, post_usage);
-		state.shadow_depth = create_scene_texture(state.queue, state.config.shadow_size, state.config.shadow_size, FORMAT_D32_FLOAT, USAGE_DEPTH_STENCIL_ATTACHMENT);
+		state.shadow_color = create_texture(state.queue, state.config.shadow_size, state.config.shadow_size, post_usage);
+		state.shadow_depth = create_texture(state.queue, state.config.shadow_size, state.config.shadow_size, USAGE_DEPTH_STENCIL_ATTACHMENT, FORMAT_D32_FLOAT);
 		state.color = create_texture(state.queue, state.config.width, state.config.height, USAGE_COLOR_ATTACHMENT | USAGE_TRANSFER_SRC);
-		state.depth = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_D32_FLOAT, USAGE_DEPTH_STENCIL_ATTACHMENT, 1, state.config.samples);
+		state.depth = create_texture(state.queue, state.config.width, state.config.height, USAGE_DEPTH_STENCIL_ATTACHMENT, FORMAT_D32_FLOAT, 1, state.config.samples);
 		if (state.config.samples > 1) {
 			// At 1x MSAA the main pass renders directly into hdr and ambient.
-			state.hdr_msaa = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, state.config.samples);
-			state.ambient_msaa = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_RGBA16_FLOAT, USAGE_COLOR_ATTACHMENT, 1, state.config.samples);
+			state.hdr_msaa = create_texture(state.queue, state.config.width, state.config.height, USAGE_COLOR_ATTACHMENT, FORMAT_RGBA16_FLOAT, 1, state.config.samples);
+			state.ambient_msaa = create_texture(state.queue, state.config.width, state.config.height, USAGE_COLOR_ATTACHMENT, FORMAT_RGBA16_FLOAT, 1, state.config.samples);
 		}
-		state.hdr = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_RGBA16_FLOAT, post_usage);
-		state.ambient = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_RGBA16_FLOAT, post_usage);
-		state.ao = create_scene_texture(state.queue, state.config.width, state.config.height, FORMAT_RGBA8_UNORM, post_usage);
+		state.hdr = create_texture(state.queue, state.config.width, state.config.height, post_usage, FORMAT_RGBA16_FLOAT);
+		state.ambient = create_texture(state.queue, state.config.width, state.config.height, post_usage, FORMAT_RGBA16_FLOAT);
+		state.ao = create_texture(state.queue, state.config.width, state.config.height, post_usage);
 		const uint32_t bloom_width = std::max(state.config.width >> 1, 1u);
 		const uint32_t bloom_height = std::max(state.config.height >> 1, 1u);
-		state.bloom_down = create_scene_texture(state.queue, bloom_width, bloom_height, FORMAT_RGBA16_FLOAT, post_usage, kBloomLevels);
-		for (Texture& target : state.bloom_up) { target = create_scene_texture(state.queue, bloom_width, bloom_height, FORMAT_RGBA16_FLOAT, post_usage, kBloomLevels - 1); }
+		state.bloom_down = create_texture(state.queue, bloom_width, bloom_height, post_usage, FORMAT_RGBA16_FLOAT, kBloomLevels);
+		for (Texture& target : state.bloom_up) { target = create_texture(state.queue, bloom_width, bloom_height, post_usage, FORMAT_RGBA16_FLOAT, kBloomLevels - 1); }
 
 		validate_invariants(state.color);
 		validate_invariants(state.bloom_down);

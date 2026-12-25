@@ -1056,13 +1056,12 @@ function compileComputeSteps(
 	return { ownedUniforms, stepPipelines, stepSlotGroups, stepParamGroups };
 }
 
-function recordComputeSteps(pass: TgpuComputePass, plan: ComputePlan, compiled: CompiledComputeSteps): void {
+function recordComputeSteps(pass: TgpuComputePass, steps: ComputePlan['steps'], compiled: CompiledComputeSteps): void {
 	let boundPipeline: TgpuComputePipeline | null = null;
 	let boundSlots: TgpuBindGroup | null = null;
 	let boundParams: TgpuBindGroup | null = null;
 
-	const count = plan.steps.length;
-	for (let i = 0; i < count; i++) {
+	for (let i = 0; i < steps.length; i++) {
 		const pipeline = compiled.stepPipelines[i];
 		const slotGroup = compiled.stepSlotGroups[i];
 		const paramGroup = compiled.stepParamGroups[i];
@@ -1078,7 +1077,7 @@ function recordComputeSteps(pass: TgpuComputePass, plan: ComputePlan, compiled: 
 			pass.setBindGroup(paramGroup);
 			boundParams = paramGroup;
 		}
-		const step = plan.steps[i];
+		const step = steps[i];
 		pass.dispatchWorkgroups(step.groupsX, step.groupsY, 1);
 	}
 }
@@ -1092,6 +1091,8 @@ export async function createTypeGpuCompute(
 	const plan = await buildComputePlan(test, params);
 	const { rawBuffers, dummies } = allocateComputeBuffers(context, plan);
 	const compiled = compileComputeSteps(root, plan, rawBuffers, dummies);
+	// Destructured so the test's closures do not keep the plan's initial buffer contents alive.
+	const { steps, result, resultBytes } = plan;
 
 	const frames = new Frames(context);
 	context.checkErrors();
@@ -1107,7 +1108,7 @@ export async function createTypeGpuCompute(
 			const pass = encoder.beginComputePass({
 				timestampWrites: frames.passTimestamps(),
 			});
-			recordComputeSteps(pass, plan, compiled);
+			recordComputeSteps(pass, steps, compiled);
 			pass.end();
 			frames.submit();
 			const cpu_ns = (performance.now() - startMs) * 1e6;
@@ -1116,7 +1117,7 @@ export async function createTypeGpuCompute(
 		},
 		drain: () => frames.drain(),
 		async readback(): Promise<Image> {
-			const bytes = await readBufferBytes(context, rawBuffers[plan.result], plan.resultBytes);
+			const bytes = await readBufferBytes(context, rawBuffers[result], resultBytes);
 			return wordsImage(bytes);
 		},
 		destroy() {

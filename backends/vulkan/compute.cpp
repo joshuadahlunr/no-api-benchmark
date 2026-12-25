@@ -389,14 +389,7 @@ namespace nab::vk {
 		NAB_VK(vkCreateDescriptorPool(test.context->device, &pool_info, nullptr, &test.descriptor_pool));
 
 		for (auto& [key, set] : sets) {
-			const VkDescriptorSetLayout set_layout = layouts.at(key.mask).set_layout;
-			const VkDescriptorSetAllocateInfo allocate_info {
-				.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-				.descriptorPool = test.descriptor_pool,
-				.descriptorSetCount = 1,
-				.pSetLayouts = &set_layout,
-			};
-			NAB_VK(vkAllocateDescriptorSets(test.context->device, &allocate_info, &set));
+			set = allocate_descriptor_set(*test.context, test.descriptor_pool, layouts.at(key.mask).set_layout);
 			std::array<VkDescriptorBufferInfo, compute::kSlots> buffer_infos { };
 			std::array<VkWriteDescriptorSet, compute::kSlots> writes { };
 			uint32_t write_count = 0;

@@ -109,10 +109,14 @@ CONFIG = {
 		'ptr', 'gpu', 'vk', 'wgpu', 'spv', 'wgsl', 'ir', 'uv', 'mip', 'id',
 		'i', 'j', 'k', 'x', 'y', 'z', 'r', 'g', 'b', 'a', 'ok', 'op', 'lo', 'hi',
 		'operator', 'begin', 'end', 'data', 'size', 'size_bytes', 'empty',
-		'value_or', 'dismiss', 'ns', 'ms', 'mb', 'kb', 'gb', 'px', 'rgba',
+		'value_or', 'ns', 'ms', 'mb', 'kb', 'gb', 'px', 'rgba',
 		'ao', 'hdr', 'srgb', 'bc', 'etc', 'astc', 'ktx', 'png', 'json', 'csv',
 	},
 }
+
+# Free-standing comment lines, excluding doc comments, banners, and (for CMake) empty comments.
+SLASH_COMMENT = re.compile(r'^\s*//(?![/=-])(.*)$')
+HASH_COMMENT = re.compile(r'^\s*#(?![=-])(.*\S.*)$')
 
 CRYPTIC_NAMES = {
 	'cmd': 'command_buffer',
@@ -366,6 +370,31 @@ def count_words(comment_text):
 	return len(collapsed.split())
 
 
+def check_comment_lines(relative_path, lines, pattern, exempt_prefixes, findings):
+	"""Checks sentence and word limits on every free-standing comment line and contiguous block that pattern matches."""
+	limit = CONFIG['max_comment_words']
+	block_start = None
+	block_words = 0
+	# The trailing blank line closes a block that ends the file.
+	for line_number, line in enumerate([*lines, ''], 1):
+		match = pattern.match(line)
+		comment_text = match.group(1).strip() if match else ''
+		if not match or comment_text.startswith(exempt_prefixes):
+			if block_words > limit:
+				findings.append(f'{relative_path}:{block_start}: CMT-Block: free-standing comment block has {block_words} words (limit {limit})')
+			block_start = None
+			block_words = 0
+			continue
+		words = count_words(comment_text)
+		if words > limit:
+			findings.append(f'{relative_path}:{line_number}: CMT-Words: comment line has {words} words (limit {limit})')
+		if re.search(r'[.!?]\s+[A-Z`]', comment_text):
+			findings.append(f'{relative_path}:{line_number}: CMT-Sentence: put each sentence of a comment on its own line')
+		if block_start is None:
+			block_start = line_number
+		block_words += words
+
+
 def match_function_header(header_text):
 	"""Extracts (name, params) from a flattened C++ function, method, or constructor header ending in `{`."""
 	body = header_text.rstrip()
@@ -417,6 +446,22 @@ def match_function_header(header_text):
 	return name_match.group(1), prefix[open_index + 1:-1]
 
 
+def start_function(header_text, start, header_start, depth, container_count):
+	"""Returns a function record for a namespace- or struct-level definition header, or None for anything else."""
+	parsed = match_function_header(header_text)
+	if not parsed or parsed[0] in CONTROL_KEYWORDS or depth != container_count:
+		return None
+	return {
+		'name': parsed[0],
+		'params': parsed[1],
+		'start': start,
+		'header_start': header_start,
+		'depth': depth,
+		'header': header_text,
+		'lines': [],
+	}
+
+
 def extract_functions(lines, masked_lines):
 	"""Extracts top-level, namespace-level, and struct/class member function spans from C++ lines."""
 	functions = []
@@ -445,17 +490,7 @@ def extract_functions(lines, masked_lines):
 						header_start = pending_header_start or index
 						pending_header = []
 						pending_header_start = None
-						parsed = match_function_header(header_text)
-						if parsed and parsed[0] not in CONTROL_KEYWORDS and depth == len(container_depths):
-							current = {
-								'name': parsed[0],
-								'params': parsed[1],
-								'start': index,
-								'header_start': header_start,
-								'depth': depth,
-								'header': header_text,
-								'lines': [],
-							}
+						current = start_function(header_text, index, header_start, depth, len(container_depths))
 					elif not stripped.endswith('{'):
 						if pending_header_start is None:
 							pending_header_start = index
@@ -466,17 +501,7 @@ def extract_functions(lines, masked_lines):
 						header_start = pending_header_start or index
 						pending_header = []
 						pending_header_start = None
-						parsed = match_function_header(header_text)
-						if parsed and parsed[0] not in CONTROL_KEYWORDS and depth == len(container_depths):
-							current = {
-								'name': parsed[0],
-								'params': parsed[1],
-								'start': index,
-								'header_start': header_start,
-								'depth': depth,
-								'header': header_text,
-								'lines': [],
-							}
+						current = start_function(header_text, index, header_start, depth, len(container_depths))
 					else:
 						pending_header.append(stripped)
 				elif pending_header or stripped.endswith((')', ',', '>')) or stripped.startswith(('template', '[[nodiscard]]', 'static', 'inline', 'virtual', 'explicit')):
@@ -624,17 +649,8 @@ def check_c_cpp_file(relative_path, findings, review_findings, stats):
 	is_header = relative_path.endswith(('.h', '.hpp'))
 
 	seen_includes = set()
-	comment_block_start = None
-	comment_block_words = 0
 	pending_assert_line = None
 	pending_assert_parts = []
-
-	def flush_comment_block():
-		nonlocal comment_block_start, comment_block_words
-		if comment_block_start is not None and comment_block_words > CONFIG['max_comment_words']:
-			findings.append(f'{relative_path}:{comment_block_start}: CMT-Block: free-standing comment block has {comment_block_words} words (limit {CONFIG["max_comment_words"]})')
-		comment_block_start = None
-		comment_block_words = 0
 
 	for line_number, (raw_line, masked_line) in enumerate(zip(lines, masked), 1):
 		if raw_line and raw_line[0] == ' ' and not raw_line.lstrip().startswith('*'):
@@ -672,23 +688,6 @@ def check_c_cpp_file(relative_path, findings, review_findings, stats):
 			if code.count('?') > 1 or '&&' in before_question or '||' in before_question:
 				findings.append(f'{relative_path}:{line_number}: TERN-Compound: unpack nested or compound ternary into named const intermediates')
 
-		comment_match = re.match(r'^\s*//(?!(/|-|=))(.*)$', masked_line)
-		if comment_match:
-			comment_text = comment_match.group(2).strip()
-			if not comment_text.startswith(('bounded:', 'wrapper:', 'clang-format ')):
-				words = count_words(comment_text)
-				if words > CONFIG['max_comment_words']:
-					findings.append(f'{relative_path}:{line_number}: CMT-Words: comment line has {words} words (limit {CONFIG["max_comment_words"]})')
-				if re.search(r'[.!?]\s+[A-Z`]', comment_text):
-					findings.append(f'{relative_path}:{line_number}: CMT-Sentence: put each sentence of a comment on its own line')
-				if comment_block_start is None:
-					comment_block_start = line_number
-				comment_block_words += words
-			else:
-				flush_comment_block()
-		else:
-			flush_comment_block()
-
 		if not stripped.startswith('#'):
 			if re.search(r'\bassert\s*\(', code):
 				findings.append(f'{relative_path}:{line_number}: ASSERT-Message: use NAB_ASSERT(condition, "reason") instead of raw assert')
@@ -709,7 +708,7 @@ def check_c_cpp_file(relative_path, findings, review_findings, stats):
 					pending_assert_line = line_number
 					pending_assert_parts = [line_without_comment]
 
-	flush_comment_block()
+	check_comment_lines(relative_path, masked, SLASH_COMMENT, ('bounded:', 'wrapper:', 'clang-format '), findings)
 	check_sutter_switches(relative_path, masked, findings)
 
 	functions = extract_functions(lines, masked)
@@ -840,15 +839,6 @@ def check_ts_file(relative_path, findings):
 	text = open(os.path.join(ROOT, relative_path), encoding='utf-8').read()
 	lines = text.split('\n')
 	masked = strip_ts_block_comments_and_templates(lines)
-	comment_block_start = None
-	comment_block_words = 0
-
-	def flush_comment_block():
-		nonlocal comment_block_start, comment_block_words
-		if comment_block_start is not None and comment_block_words > CONFIG['max_comment_words']:
-			findings.append(f'{relative_path}:{comment_block_start}: CMT-Block: free-standing comment block has {comment_block_words} words (limit {CONFIG["max_comment_words"]})')
-		comment_block_start = None
-		comment_block_words = 0
 
 	for line_number, (raw_line, masked_line) in enumerate(zip(lines, masked), 1):
 		if raw_line and raw_line[0] == ' ' and not raw_line.lstrip().startswith('*'):
@@ -871,24 +861,7 @@ def check_ts_file(relative_path, findings):
 			if ternary_code.count('?') > 1 or '&&' in before_question or '||' in before_question:
 				findings.append(f'{relative_path}:{line_number}: TERN-Compound: unpack nested or compound ternary into named const intermediates')
 
-		comment_match = re.match(r'^\s*//(?!(/|-|=))(.*)$', masked_line)
-		if comment_match:
-			comment_text = comment_match.group(2).strip()
-			if not comment_text.startswith(('bounded:', 'wrapper:', '@ts-')):
-				words = count_words(comment_text)
-				if words > CONFIG['max_comment_words']:
-					findings.append(f'{relative_path}:{line_number}: CMT-Words: comment line has {words} words (limit {CONFIG["max_comment_words"]})')
-				if re.search(r'[.!?]\s+[A-Z`]', comment_text):
-					findings.append(f'{relative_path}:{line_number}: CMT-Sentence: put each sentence of a comment on its own line')
-				if comment_block_start is None:
-					comment_block_start = line_number
-				comment_block_words += words
-			else:
-				flush_comment_block()
-		else:
-			flush_comment_block()
-
-	flush_comment_block()
+	check_comment_lines(relative_path, masked, SLASH_COMMENT, ('bounded:', 'wrapper:', '@ts-'), findings)
 
 	for function in extract_ts_functions(lines, masked):
 		name = function['name']
@@ -904,45 +877,20 @@ def check_ts_file(relative_path, findings):
 def check_cmake_file(relative_path, findings):
 	"""Runs mechanical STYLE.md checks on a CMake file."""
 	lines = open(os.path.join(ROOT, relative_path), encoding='utf-8').read().split('\n')
-	comment_block_start = None
-	comment_block_words = 0
-
-	def flush_comment_block():
-		nonlocal comment_block_start, comment_block_words
-		if comment_block_start is not None and comment_block_words > CONFIG['max_comment_words']:
-			findings.append(f'{relative_path}:{comment_block_start}: CMT-Block: free-standing comment block has {comment_block_words} words (limit {CONFIG["max_comment_words"]})')
-		comment_block_start = None
-		comment_block_words = 0
 
 	for line_number, line in enumerate(lines, 1):
 		if line and line[0] == ' ':
 			findings.append(f'{relative_path}:{line_number}: INDENT-Spaces: indent with tabs rather than spaces')
 		if re.search(r'#.*\b(?:TODO|FIXME|HACK|XXX)\b', line):
 			findings.append(f'{relative_path}:{line_number}: TODO-Comment: resolve or remove TODO/FIXME comment')
-		comment_match = re.match(r'^\s*#(?![-=])(.*)$', line)
-		if comment_match:
-			comment_text = comment_match.group(1).strip()
-			if comment_text:
-				words = count_words(comment_text)
-				if words > CONFIG['max_comment_words']:
-					findings.append(f'{relative_path}:{line_number}: CMT-Words: comment line has {words} words (limit {CONFIG["max_comment_words"]})')
-				if re.search(r'[.!?]\s+[A-Z`]', comment_text):
-					findings.append(f'{relative_path}:{line_number}: CMT-Sentence: put each sentence of a comment on its own line')
-				if comment_block_start is None:
-					comment_block_start = line_number
-				comment_block_words += words
-			else:
-				flush_comment_block()
-		else:
-			flush_comment_block()
-			command_match = re.match(r'^\t*([A-Za-z_][A-Za-z0-9_]*)(\s*)\(', line)
-			if command_match:
-				command_name, spacing = command_match.group(1), command_match.group(2)
-				is_module_command = command_name.startswith(('FetchContent_', 'ExternalProject_', 'Check'))
-				if (not is_module_command and command_name != command_name.lower()) or spacing:
-					findings.append(f'{relative_path}:{line_number}: CMAKE-Command: write CMake command `{command_name}` in lower case with no space before `(`')
+		command_match = re.match(r'^\t*([A-Za-z_][A-Za-z0-9_]*)(\s*)\(', line)
+		if command_match:
+			command_name, spacing = command_match.group(1), command_match.group(2)
+			is_module_command = command_name.startswith(('FetchContent_', 'ExternalProject_', 'Check'))
+			if (not is_module_command and command_name != command_name.lower()) or spacing:
+				findings.append(f'{relative_path}:{line_number}: CMAKE-Command: write CMake command `{command_name}` in lower case with no space before `(`')
 
-	flush_comment_block()
+	check_comment_lines(relative_path, lines, HASH_COMMENT, (), findings)
 
 
 def check_python_file(relative_path, findings):
@@ -1010,7 +958,7 @@ def normalize_cli_path(raw_path):
 	return os.path.relpath(os.path.normpath(candidate), ROOT).replace('\\', '/')
 
 
-def run_clang_tidy(build_directory, findings, only_files=None):
+def run_clang_tidy(build_directory, findings, completed, only_files=None):
 	"""Runs clang-tidy in parallel over own C++ translation units listed in build_directory/compile_commands.json."""
 	clang_tidy = shutil.which('clang-tidy')
 	if not clang_tidy:
@@ -1024,7 +972,7 @@ def run_clang_tidy(build_directory, findings, only_files=None):
 	entries = json.loads(open(database_path, encoding='utf-8').read())
 	root_norm = os.path.normpath(ROOT)
 	allowed_relative = set(only_files) if only_files else None
-	own_files = []
+	commands_by_file = collections.defaultdict(list)
 	for entry in entries:
 		source_file = os.path.normpath(entry['file'])
 		try:
@@ -1039,13 +987,18 @@ def run_clang_tidy(build_directory, findings, only_files=None):
 		if allowed_relative is not None and relative not in allowed_relative:
 			continue
 		if not matches_any(relative, CONFIG['exclude']):
-			own_files.append(source_file)
+			command = entry.get('command') or ' '.join(entry['arguments'])
+			commands_by_file[source_file].append(command.replace(build_path, '<build>'))
 
-	unique_files = sorted(set(own_files))
+	unique_files = sorted(commands_by_file)
 	if not unique_files:
 		return
 
 	def check_one(source_file):
+		# Harness files compile identically in every build group, so reuse their earlier findings.
+		key = (source_file, *commands_by_file[source_file])
+		if key in completed:
+			return completed[key]
 		result = subprocess.run(
 			[clang_tidy, '-p', build_path, source_file],
 			cwd=ROOT, capture_output=True, text=True,
@@ -1058,6 +1011,7 @@ def run_clang_tidy(build_directory, findings, only_files=None):
 				matched_any = True
 		if result.returncode != 0 and not matched_any:
 			local_findings.append(f'clang-tidy: {source_file} exited with status {result.returncode}')
+		completed[key] = local_findings
 		return local_findings
 
 	workers = min(len(unique_files), os.cpu_count() or 4)
@@ -1122,8 +1076,9 @@ def main():
 	for path in md_files:
 		check_markdown_file(path, findings)
 	only_tidy = c_files if explicit_files else None
+	tidy_completed = {}
 	for build_directory in tidy_directories:
-		run_clang_tidy(build_directory, findings, only_files=only_tidy)
+		run_clang_tidy(build_directory, findings, tidy_completed, only_files=only_tidy)
 
 	for finding in findings:
 		print(finding)

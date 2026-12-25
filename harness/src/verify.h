@@ -26,8 +26,8 @@ namespace nab {
 	[[nodiscard]] VerifyResult verify_pipeline_create(const Params& params, const Image& image);
 	[[nodiscard]] VerifyResult verify_sponza(const Params& params, const Image& image, const Image* reference);
 	[[nodiscard]] VerifyResult verify_bistro(const Params& params, const Image& image, const Image* reference);
-	// Compares PSNR against reference, or against tests/reference/<test>-<height>.png when reference is null.
-	[[nodiscard]] VerifyResult verify_raster_reference(const std::string& test, const Image& image, const Image* reference, uint32_t height);
+	// Compares PSNR against reference, or against the committed raster_reference_path when reference is null.
+	[[nodiscard]] VerifyResult verify_raster_reference(const std::string& test, const Image& image, const Image* reference, uint32_t height, uint32_t samples);
 	[[nodiscard]] VerifyResult verify_cornell(const Params& params, const Image& image);
 	[[nodiscard]] VerifyResult verify_gpt2(const Params& params, const Image& image);
 	[[nodiscard]] VerifyResult verify_kernel(const std::string& test, const Params& params, const Image& image);

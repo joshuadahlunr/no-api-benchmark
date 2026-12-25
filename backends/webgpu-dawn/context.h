@@ -48,6 +48,9 @@ namespace nab::dawn {
 	// Maps a MapRead buffer, copies its bytes into destination, and unmaps it.
 	void map_read(wgpudev::Device& device, WGPUBuffer buffer, void* destination, uint64_t size_bytes);
 
+	// Finishes and submits the encoder, releasing it even on failure.
+	void submit_encoder(wgpudev::Device& device, WGPUCommandEncoder encoder);
+
 	[[nodiscard]] WGPUShaderModule create_shader(wgpudev::Device& device, WGPUStringView code);
 	[[nodiscard]] WGPUSampler create_nearest_sampler(wgpudev::Device& device);
 

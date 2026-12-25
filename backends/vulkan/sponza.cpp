@@ -68,12 +68,6 @@ namespace nab::vk {
 			NONE, // no depth attachment
 		};
 
-		struct Target {
-			VkImage image = VK_NULL_HANDLE;
-			VmaAllocation allocation = nullptr;
-			VkImageView view = VK_NULL_HANDLE;
-		};
-
 		struct ColorAttachment {
 			VkImageView view = VK_NULL_HANDLE;
 			VkImageView resolve = VK_NULL_HANDLE;
@@ -109,7 +103,7 @@ namespace nab::vk {
 
 		struct PendingTextureUpload {
 			const scene::Texture* source = nullptr;
-			Target* destination = nullptr;
+			Image* destination = nullptr;
 			Buffer staging;
 			std::vector<VkBufferImageCopy> copies;
 			uint32_t mip_count = 1;
@@ -117,7 +111,7 @@ namespace nab::vk {
 
 		struct TextureUploadEntry {
 			const scene::Texture* source = nullptr;
-			Target* destination = nullptr;
+			Image* destination = nullptr;
 		};
 
 		struct Sponza final : Test {
@@ -127,7 +121,7 @@ namespace nab::vk {
 			sponza::FrameConstants frame_constants { };
 			std::vector<scene::Draw> draws;
 			std::vector<scene::Material> materials;
-			std::vector<Target> textures;
+			std::vector<Image> textures;
 			std::vector<VkDescriptorSet> material_sets;
 			std::vector<PostPass> post_passes;
 			std::vector<uint32_t> shadow_list;
@@ -137,17 +131,17 @@ namespace nab::vk {
 			Buffer indices;
 			Buffer constants;
 			vk::Image color;
-			Target shadow_color;
-			Target shadow_depth;
-			Target depth;
-			Target sky;
-			Target hdr;
-			Target hdr_msaa;
-			Target ambient;
-			Target ambient_msaa;
-			Target ambient_occlusion;
-			std::array<Target, kBloomLevels> bloom_down;
-			std::array<Target, kBloomLevels> bloom_up; // last up level aliases last down level
+			Image shadow_color;
+			Image shadow_depth;
+			Image depth;
+			Image sky;
+			Image hdr;
+			Image hdr_msaa;
+			Image ambient;
+			Image ambient_msaa;
+			Image ambient_occlusion;
+			std::array<Image, kBloomLevels> bloom_down;
+			std::array<Image, kBloomLevels> bloom_up; // last up level aliases last down level
 			std::array<Extent2D, kBloomLevels> bloom_sizes;
 
 			VkSampler shadow_sampler = VK_NULL_HANDLE;
@@ -201,7 +195,6 @@ namespace nab::vk {
 	} // namespace
 
 	[[nodiscard]] static std::unique_ptr<Test> create_raster_scene(Context& context, const Params& params, sponza::RasterScene scene_kind);
-	static void destroy_target(Context& context, Target& target);
 	static void record_gpu_cull(const Sponza& test, VkCommandBuffer command_buffer);
 	static void record_shadow_pass(const Sponza& test, VkCommandBuffer command_buffer);
 	static void record_main_pass(const Sponza& test, VkCommandBuffer command_buffer);
@@ -245,10 +238,10 @@ namespace nab::vk {
 			for (const VkPipelineLayout layout : { scene_layout, post_layout, gpu_layout, cull_layout }) { vkDestroyPipelineLayout(device, layout, nullptr); }
 			vkDestroyDescriptorPool(device, gpu_pool, nullptr);
 			for (const VkDescriptorSetLayout layout : { post_set_layout, gpu_set_layout, cull_set_layout }) { vkDestroyDescriptorSetLayout(device, layout, nullptr); }
-			for (Target* target : { &sky, &hdr, &hdr_msaa, &ambient, &ambient_msaa, &ambient_occlusion, &shadow_color, &shadow_depth, &depth }) { destroy_target(*context, *target); }
-			for (Target& target : bloom_down) { destroy_target(*context, target); }
-			for (Target& target : bloom_up) { destroy_target(*context, target); }
-			for (Target& texture : textures) { destroy_target(*context, texture); }
+			for (Image* target : { &sky, &hdr, &hdr_msaa, &ambient, &ambient_msaa, &ambient_occlusion, &shadow_color, &shadow_depth, &depth }) { destroy_image(*context, *target); }
+			for (Image& target : bloom_down) { destroy_image(*context, target); }
+			for (Image& target : bloom_up) { destroy_image(*context, target); }
+			for (Image& texture : textures) { destroy_image(*context, texture); }
 			for (Buffer* buffer : {
 					 &gpu_materials,
 					 &draw_materials,
@@ -312,83 +305,6 @@ namespace nab::vk {
 
 	// --- helpers ---
 
-	static void validate_invariants(const Target& target) {
-		NAB_ASSERT(target.image != VK_NULL_HANDLE, "render target image handle must be non-null");
-		NAB_ASSERT(target.allocation != nullptr, "render target VMA allocation must be non-null");
-		NAB_ASSERT(target.view != VK_NULL_HANDLE, "render target image view must be non-null");
-	}
-
-	[[nodiscard]] static Target create_target(Context& context, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t mip_levels = 1, uint32_t sample_count = 1) {
-		validate_invariants(context);
-		NAB_ASSERT(width > 0, "target width must be positive");
-		NAB_ASSERT(height > 0, "target height must be positive");
-		NAB_ASSERT(mip_levels > 0, "target mip count must be positive");
-		NAB_ASSERT(sample_count > 0, "target sample count must be positive");
-
-		Target target;
-		bool committed = false;
-		NAB_DEFER(if (!committed) { destroy_target(context, target); });
-
-		const VkImageCreateInfo image_info {
-			.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-			.imageType = VK_IMAGE_TYPE_2D,
-			.format = format,
-			.extent = { width, height, 1 },
-			.mipLevels = mip_levels,
-			.arrayLayers = 1,
-			.samples = static_cast<VkSampleCountFlagBits>(sample_count),
-			.tiling = VK_IMAGE_TILING_OPTIMAL,
-			.usage = usage,
-			.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		};
-		const VmaAllocationCreateInfo allocation_info { .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE };
-		NAB_VK(vmaCreateImage(context.allocator, &image_info, &allocation_info, &target.image, &target.allocation, nullptr));
-
-		const VkImageAspectFlags aspect = format == kDepthFormat ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-		const VkImageViewCreateInfo view_info {
-			.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-			.image = target.image,
-			.viewType = VK_IMAGE_VIEW_TYPE_2D,
-			.format = format,
-			.subresourceRange = { aspect, 0, mip_levels, 0, 1 },
-		};
-		NAB_VK(vkCreateImageView(context.device, &view_info, nullptr, &target.view));
-		committed = true;
-
-		validate_invariants(target);
-		return target;
-	}
-
-	static void destroy_target(Context& context, Target& target) {
-		NAB_ASSERT(target.view == VK_NULL_HANDLE || context.device != VK_NULL_HANDLE, "destroying a live target view requires a live Vulkan device");
-		NAB_ASSERT(target.image == VK_NULL_HANDLE || context.allocator != nullptr, "destroying a live target image requires a live allocator");
-
-		if (target.view != VK_NULL_HANDLE) { vkDestroyImageView(context.device, target.view, nullptr); }
-		if (target.image != VK_NULL_HANDLE) { vmaDestroyImage(context.allocator, target.image, target.allocation); }
-		target = { };
-
-		NAB_ASSERT(target.image == VK_NULL_HANDLE, "destroyed target image must be null");
-		NAB_ASSERT(target.view == VK_NULL_HANDLE, "destroyed target view must be null");
-	}
-
-	[[nodiscard]] static VkDescriptorSet allocate_descriptor_set(const Context& context, VkDescriptorPool pool, VkDescriptorSetLayout layout) {
-		validate_invariants(context);
-		NAB_ASSERT(pool != VK_NULL_HANDLE, "descriptor pool must be non-null");
-		NAB_ASSERT(layout != VK_NULL_HANDLE, "descriptor set layout must be non-null");
-
-		const VkDescriptorSetAllocateInfo allocate_info {
-			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-			.descriptorPool = pool,
-			.descriptorSetCount = 1,
-			.pSetLayouts = &layout,
-		};
-		VkDescriptorSet set = VK_NULL_HANDLE;
-		NAB_VK(vkAllocateDescriptorSets(context.device, &allocate_info, &set));
-
-		NAB_ASSERT(set != VK_NULL_HANDLE, "allocated descriptor set must be non-null");
-		return set;
-	}
-
 	static void record_mip_blits(VkCommandBuffer command_buffer, const PendingTextureUpload& upload) {
 		NAB_ASSERT(command_buffer != VK_NULL_HANDLE, "mip blit recording requires a non-null command buffer");
 		NAB_ASSERT(upload.source != nullptr, "mip blit upload must reference a source texture");
@@ -445,7 +361,7 @@ namespace nab::vk {
 		});
 	}
 
-	[[nodiscard]] static PendingTextureUpload prepare_texture_upload(Context& context, const scene::Texture& source, Target& destination) {
+	[[nodiscard]] static PendingTextureUpload prepare_texture_upload(Context& context, const scene::Texture& source, Image& destination) {
 		validate_invariants(context);
 		NAB_ASSERT(source.width > 0, "scene texture width must be positive");
 		NAB_ASSERT(source.height > 0, "scene texture height must be positive");
@@ -459,7 +375,7 @@ namespace nab::vk {
 			vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &format_properties);
 			if ((format_properties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0) { throw Unsupported(std::format("device can't sample VkFormat {} textures", source.vk_format)); }
 			upload.mip_count = static_cast<uint32_t>(source.levels.size());
-			destination = create_target(context, source.width, source.height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
+			destination = create_image(context, source.width, source.height, format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
 			size_t total_bytes = 0;
 			for (const std::vector<uint8_t>& level : source.levels) { total_bytes += level.size(); }
 			upload.staging = staging_buffer(context, total_bytes);
@@ -476,7 +392,7 @@ namespace nab::vk {
 			}
 		} else {
 			upload.mip_count = scene::mip_count(source.width, source.height);
-			destination = create_target(context, source.width, source.height, kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
+			destination = create_image(context, source.width, source.height, kColorFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, upload.mip_count);
 			const size_t total_bytes = source.rgba.size();
 			upload.staging = staging_buffer(context, total_bytes);
 			std::memcpy(upload.staging.mapped, source.rgba.data(), total_bytes);
@@ -552,22 +468,22 @@ namespace nab::vk {
 		const uint32_t sample_count = test.config.samples;
 		const VkImageUsageFlags post_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
-		test.shadow_color = create_target(*test.context, shadow_size, shadow_size, kColorFormat, post_usage);
-		test.shadow_depth = create_target(*test.context, shadow_size, shadow_size, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+		test.shadow_color = create_image(*test.context, shadow_size, shadow_size, kColorFormat, post_usage);
+		test.shadow_depth = create_image(*test.context, shadow_size, shadow_size, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 		test.color = create_render_target(*test.context, width, height, kColorFormat);
-		test.depth = create_target(*test.context, width, height, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, sample_count);
+		test.depth = create_image(*test.context, width, height, kDepthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, sample_count);
 		if (sample_count > 1) {
 			// At 1x MSAA the main pass renders straight into hdr and ambient.
-			test.hdr_msaa = create_target(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
-			test.ambient_msaa = create_target(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
+			test.hdr_msaa = create_image(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
+			test.ambient_msaa = create_image(*test.context, width, height, kHdrFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, sample_count);
 		}
-		test.hdr = create_target(*test.context, width, height, kHdrFormat, post_usage);
-		test.ambient = create_target(*test.context, width, height, kHdrFormat, post_usage);
-		test.ambient_occlusion = create_target(*test.context, width, height, kColorFormat, post_usage);
+		test.hdr = create_image(*test.context, width, height, kHdrFormat, post_usage);
+		test.ambient = create_image(*test.context, width, height, kHdrFormat, post_usage);
+		test.ambient_occlusion = create_image(*test.context, width, height, kColorFormat, post_usage);
 		for (uint32_t i = 0; i < kBloomLevels; ++i) {
 			test.bloom_sizes[i] = { std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u) };
-			test.bloom_down[i] = create_target(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage);
-			if (i + 1 < kBloomLevels) { test.bloom_up[i] = create_target(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage); }
+			test.bloom_down[i] = create_image(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage);
+			if (i + 1 < kBloomLevels) { test.bloom_up[i] = create_image(*test.context, test.bloom_sizes[i].width, test.bloom_sizes[i].height, kHdrFormat, post_usage); }
 		}
 		transition_initial_target_layouts(test);
 	}
@@ -576,17 +492,7 @@ namespace nab::vk {
 		NAB_ASSERT(test.context != nullptr, "sampler initialization requires a live context");
 
 		const VkDevice device = test.context->device;
-		const VkSamplerCreateInfo nearest {
-			.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-			.magFilter = VK_FILTER_NEAREST,
-			.minFilter = VK_FILTER_NEAREST,
-			.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
-			.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-			.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-			.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-			.maxLod = 0.0f,
-		};
-		NAB_VK(vkCreateSampler(device, &nearest, nullptr, &test.shadow_sampler));
+		test.shadow_sampler = create_nearest_sampler(*test.context);
 
 		const bool use_anisotropy = test.context->features.samplerAnisotropy != VK_FALSE;
 		const float max_anisotropy = use_anisotropy ? std::min(static_cast<float>(sponza::kMaxAnisotropy), test.context->properties.limits.maxSamplerAnisotropy) : 1.0f;
@@ -713,7 +619,7 @@ namespace nab::vk {
 		if (kBindlessMaterials) {
 			std::vector<VkDescriptorImageInfo> texture_infos;
 			texture_infos.reserve(test.textures.size());
-			for (const Target& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
+			for (const Image& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
 			const VkWriteDescriptorSet texture_write {
 				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
 				.dstSet = test.frame_set,
@@ -939,7 +845,7 @@ namespace nab::vk {
 		NAB_ASSERT(test.opaque_pipeline != VK_NULL_HANDLE, "opaque pipeline must be non-null");
 	}
 
-	static void add_post_pass(Sponza& test, VkPipeline pipeline, std::array<VkImageView, 4> inputs, const Target& target, Extent2D extent, float texel_x = 0.0f, float texel_y = 0.0f) {
+	static void add_post_pass(Sponza& test, VkPipeline pipeline, std::array<VkImageView, 4> inputs, const Image& target, Extent2D extent, float texel_x = 0.0f, float texel_y = 0.0f) {
 		NAB_ASSERT(test.context != nullptr, "post pass setup requires a live context");
 		NAB_ASSERT(pipeline != VK_NULL_HANDLE, "post pass pipeline must be non-null");
 		NAB_ASSERT(target.view != VK_NULL_HANDLE, "post pass target view must be non-null");
@@ -1041,11 +947,10 @@ namespace nab::vk {
 			add_post_pass(test, test.down_pipeline, { source_view }, test.bloom_down[i], test.bloom_sizes[i], 1.0f / static_cast<float>(source_extent.width), 1.0f / static_cast<float>(source_extent.height));
 		}
 		for (uint32_t i = kBloomLevels - 1; i-- > 0;) {
-			const Target& below = i + 2 < kBloomLevels ? test.bloom_up[i + 1] : test.bloom_down[i + 1];
+			const Image& below = i + 2 < kBloomLevels ? test.bloom_up[i + 1] : test.bloom_down[i + 1];
 			add_post_pass(test, test.up_pipeline, { test.bloom_down[i].view, below.view }, test.bloom_up[i], test.bloom_sizes[i], 1.0f / static_cast<float>(test.bloom_sizes[i + 1].width), 1.0f / static_cast<float>(test.bloom_sizes[i + 1].height));
 		}
-		const Target final_target { test.color.image, nullptr, test.color.view };
-		add_post_pass(test, test.composite_pipeline, { test.hdr.view, test.ambient.view, test.ambient_occlusion.view, test.bloom_up[0].view }, final_target, full_extent);
+		add_post_pass(test, test.composite_pipeline, { test.hdr.view, test.ambient.view, test.ambient_occlusion.view, test.bloom_up[0].view }, test.color, full_extent);
 		test.post_passes.back().is_final = true;
 
 		NAB_ASSERT(!test.post_passes.empty(), "scene must register post-processing passes");
@@ -1172,7 +1077,7 @@ namespace nab::vk {
 		const VkDescriptorImageInfo sky_info { .imageView = test.sky.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 		std::vector<VkDescriptorImageInfo> texture_infos;
 		texture_infos.reserve(test.textures.size());
-		for (const Target& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
+		for (const Image& texture : test.textures) { texture_infos.push_back({ .imageView = texture.view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }); }
 		const std::array<VkDescriptorBufferInfo, 6> buffer_infos { {
 			{ test.gpu_materials.buffer, 0, VK_WHOLE_SIZE },
 			{ test.draw_materials.buffer, 0, VK_WHOLE_SIZE },

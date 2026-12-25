@@ -64,7 +64,7 @@ nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY vsMain   STAGE vert
 nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY fsOpaque STAGE fragment SYMBOL bistro_fs_opaque)
 nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY fsMasked STAGE fragment SYMBOL bistro_fs_masked)
 nab_slang_spirv(nab-vulkan SOURCE shaders/bistro.slang ENTRY csCull   STAGE compute  SYMBOL bistro_cs_cull)
-foreach(kernel chainDependent chainIndependent reducePartial reduceFinal scanBlock scanBlockInPlace scanSums scanAdd sortHistogram sortScatter sgemm pathTrace gptEmbed gptLayerNorm gptMatmul gptMatvec gptAttention gptLogits)
+foreach(kernel IN LISTS NAB_KERNEL_ENTRIES)
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel} STAGE compute SYMBOL kernel_${kernel})
 	nab_slang_spirv(nab-vulkan SOURCE shaders/kernels.slang ENTRY ${kernel}Bda STAGE compute SYMBOL kernel_${kernel}Bda)
 endforeach()

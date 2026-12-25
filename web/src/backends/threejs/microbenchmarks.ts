@@ -10,8 +10,6 @@ import {
 	instanceIndex,
 	localId,
 	modelWorldMatrix,
-	round,
-	saturate,
 	screenCoordinate,
 	storage,
 	texture,
@@ -20,6 +18,7 @@ import {
 	vec2,
 	vec4,
 } from 'three/tsl';
+import { drainFrameSlots, nabHashTsl, nabPackColorTsl, runTimedThreeFrame } from './common.ts';
 import {
 	BINDING_TEXTURE_SIZE,
 	type BindingChangesConfig,
@@ -69,31 +68,12 @@ interface ThreeCreateDestroyBackend {
 	get(resource: unknown): { texture?: GPUTexture };
 }
 
-const nabHashTsl = Fn(([inputWord]: [TslNode]) => {
-	const hash = uint(inputWord).add(uint(0x9e3779b9)).toVar();
-	hash.assign(hash.bitXor(hash.shiftRight(uint(16))).mul(uint(0x7feb352d)));
-	hash.assign(hash.bitXor(hash.shiftRight(uint(15))).mul(uint(0x846ca68b)));
-	return hash.bitXor(hash.shiftRight(uint(16)));
-});
-
 const nabUnpackColorTsl = Fn(([packed]: [TslNode]) => {
 	const r = float(packed.bitAnd(uint(0xff)));
 	const g = float(packed.shiftRight(uint(8)).bitAnd(uint(0xff)));
 	const b = float(packed.shiftRight(uint(16)).bitAnd(uint(0xff)));
 	const a = float(packed.shiftRight(uint(24)));
 	return vec4(r, g, b, a).div(255.0);
-});
-
-const nabPackColorTsl = Fn(([color]: [TslNode]) => {
-	const quantized = round(saturate(color).mul(255.0));
-	const r = uint(quantized.x);
-	const g = uint(quantized.y);
-	const b = uint(quantized.z);
-	const a = uint(quantized.w);
-	return r
-		.bitOr(g.shiftLeft(uint(8)))
-		.bitOr(b.shiftLeft(uint(16)))
-		.bitOr(a.shiftLeft(uint(24)));
 });
 
 async function makeRenderer(context: WebGPUContext, width = 1, height = 1): Promise<THREE.WebGPURenderer> {
@@ -146,51 +126,6 @@ function makeUnitQuadGeometry(): THREE.BufferGeometry {
 	geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), 2));
 	geometry.setIndex(new THREE.BufferAttribute(new Uint32Array([0, 1, 2, 2, 1, 3]), 1));
 	return geometry;
-}
-
-async function runTimedThreeFrame(
-	context: WebGPUContext,
-	slots: readonly [FrameSlot, FrameSlot],
-	index: number,
-	advanceFrame: () => void,
-	renderWork: () => void,
-): Promise<FrameResult> {
-	const gpu: GpuSample[] = [];
-	const slot = slots[index % 2];
-	if (slot.pending) {
-		const previousFrame = slot.frame;
-		const ns = await slot.collect();
-		gpu.push({ frame: previousFrame, ns });
-	}
-	slot.frame = index;
-
-	const startMs = performance.now();
-	advanceFrame();
-
-	const beginEncoder = context.device.createCommandEncoder();
-	slot.begin(beginEncoder);
-	context.queue.submit([beginEncoder.finish()]);
-
-	renderWork();
-
-	const endEncoder = context.device.createCommandEncoder();
-	slot.end(endEncoder);
-	context.queue.submit([endEncoder.finish()]);
-
-	const cpu_ns = (performance.now() - startMs) * 1e6;
-	slot.submitted();
-	return { cpu_ns, gpu };
-}
-
-async function drainFrameSlots(slots: readonly [FrameSlot, FrameSlot]): Promise<GpuSample[]> {
-	const samples: GpuSample[] = [];
-	const ordered = [...slots].sort((a, b) => a.frame - b.frame);
-	for (const slot of ordered) {
-		if (slot.pending) {
-			samples.push({ frame: slot.frame, ns: await slot.collect() });
-		}
-	}
-	return samples;
 }
 
 // --- Drawcalls ---
